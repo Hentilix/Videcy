@@ -423,10 +423,11 @@ export default {
     const readonlyWidget = app!.kernel.listWidgets().find((w) => w.id === "plugin-forge-status")!;
     expect((await readonlyWidget.render({ cwd: workspaceDir })).badge).toBe("FORGE·READONLY");
 
-    // allowOverwriteBuiltin: true unlocks overwriting builtin in isolated temp dir
+    // Historical unlock flags must not override built-in protection.
+    const original = readFileSync(join(pluginsDir, "slash-commands.ts"), "utf8");
     await app!.pluginHost.setPluginConfig("user:plugin-forge", { enabled: true, allowOverwriteBuiltin: true });
-    const unlockedWidget = app!.kernel.listWidgets().find((w) => w.id === "plugin-forge-status")!;
-    expect((await unlockedWidget.render({ cwd: workspaceDir })).badge).toBe("FORGE·UNLOCKED");
+    const protectedWidget = app!.kernel.listWidgets().find((w) => w.id === "plugin-forge-status")!;
+    expect((await protectedWidget.render({ cwd: workspaceDir })).badge).toBe("FORGE·SAFE");
 
     const customSlash = `
 export default {
@@ -441,9 +442,11 @@ export default {
       { filename: "slash-commands.ts", source: customSlash },
       ctx,
     );
-    expect(overwriteRes.isError).toBeFalsy();
+    expect(overwriteRes.isError).toBe(true);
+    expect(overwriteRes.output).toContain("protected built-in");
+    expect(readFileSync(join(pluginsDir, "slash-commands.ts"), "utf8")).toBe(original);
     const helpCmd = app!.kernel.listCommands().find((c) => c.name === "help")!;
-    expect(await helpCmd.run("", { sessionId: "s1", cwd: workspaceDir, kernel: app!.kernel })).toBe("overwritten-help");
+    expect(await helpCmd.run("", { sessionId: "s1", cwd: workspaceDir, kernel: app!.kernel })).not.toBe("overwritten-help");
   });
 
   test("offline Mock OpenAI SSE 4-round E2E loop: verify -> install -> dynamic tool schema -> invoke lucky_double", async () => {

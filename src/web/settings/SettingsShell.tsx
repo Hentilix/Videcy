@@ -16,11 +16,37 @@ import { MemorySection } from "./sections/MemorySection";
 import { UsageSection } from "./sections/UsageSection";
 import { KeybindingsSection } from "./sections/LegacySections";
 
+import { SkillsSection } from "./sections/SkillsSection";
+import { PluginsSection } from "./sections/PluginsSection";
+import { SchedulerSection } from "./sections/SchedulerSection";
+import { McpSection } from "./sections/McpSection";
+import { WebSearchSection } from "./sections/WebSearchSection";
+import { GitSection } from "./sections/GitSection";
+import { ProjectsSection } from "./sections/ProjectsSection";
+import { AgentsSection } from "./sections/AgentsSection";
+const MORE_TABS = new Set<SettingsTab>([
+  "prompts",
+  "memory",
+  "plugins",
+  "hooks",
+  "webSearch",
+  "git",
+  "secrets",
+  "usage",
+]);
 const tabs: Record<SettingsTab, string> = {
   general: "通用",
   chat: "聊天",
   appearance: "外观",
   providers: "提供商",
+  agents: "智能体团队",
+  projects: "项目",
+  skills: "技能",
+  mcp: "MCP",
+  scheduler: "定时任务",
+  plugins: "插件",
+  webSearch: "网络搜索",
+  git: "Git",
   prompts: "提示词模板",
   secrets: "密钥",
   memory: "记忆",
@@ -68,9 +94,9 @@ export function SettingsShell(props: SettingsModalProps) {
   const [focusItem, setFocusItem] = useState("");
   const searching = !!query.trim();
   const results = searching ? searchSettingItems(query) : [];
-  const matchesMore = results.some((item) => names.indexOf(item.tab) >= 3);
+  const matchesMore = results.some((item) => MORE_TABS.has(item.tab));
   useLayoutEffect(() => {
-    if (names.indexOf(tab) >= 3 || matchesMore) setMoreOpen(true);
+    if (MORE_TABS.has(tab) || matchesMore) setMoreOpen(true);
   }, [tab, query, matchesMore]);
   const targets =
     tab === "keybindings"
@@ -145,6 +171,7 @@ export function SettingsShell(props: SettingsModalProps) {
     }
   }, [focusItem]);
 
+  const section = { path, open, submit, ask, sessionId: activeSessionId };
   const nav = (name: SettingsTab) => (
     <button
       key={name}
@@ -230,10 +257,10 @@ export function SettingsShell(props: SettingsModalProps) {
               }}
             />
           </div>
-          {names.slice(0, 3).map(nav)}
+          {names.filter((t) => !MORE_TABS.has(t)).map(nav)}
           <details className="settings-nav-more" open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
             <summary>更多</summary>
-            {names.slice(3).map(nav)}
+            {names.filter((t) => MORE_TABS.has(t)).map(nav)}
           </details>
         </nav>
         <div className="settings-content">
@@ -267,7 +294,7 @@ export function SettingsShell(props: SettingsModalProps) {
                       </button>{" "}
                       › {path[1]}
                     </>
-                  ) : tab === "hooks" ? (
+                  ) : tab !== "providers" ? (
                     path[0]
                   ) : (
                     (provider?.name ?? "新建提供商")
@@ -357,6 +384,27 @@ export function SettingsShell(props: SettingsModalProps) {
                     )}
                   </datalist>
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
+                  {tab === "skills" && <SkillsSection {...section} />}
+                  {tab === "plugins" && (
+                    <PluginsSection
+                      {...section}
+                      studio={props.onOpenPlugins}
+                      forge={
+                        props.activeSessionReady
+                          ? () => {
+                              onClose();
+                              props.onInsertPrompt("/forge ");
+                            }
+                          : undefined
+                      }
+                    />
+                  )}
+                  {tab === "scheduler" && <SchedulerSection {...section} jump={props.onJump} />}
+                  {tab === "mcp" && <McpSection {...section} />}
+                  {tab === "webSearch" && <WebSearchSection />}
+                  {tab === "git" && <GitSection {...section} />}
+                  {tab === "projects" && <ProjectsSection {...section} />}
+                  {tab === "agents" && <AgentsSection {...section} backends={backends} />}
                   {tab === "chat" && <ChatSection backends={backends} />}
                   {tab === "appearance" && <AppearanceSection />}
                   {tab === "providers" &&

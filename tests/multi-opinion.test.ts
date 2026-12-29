@@ -19,7 +19,7 @@ beforeEach(async () => {
   probes = [];
   await backend("test:default");
   const source = readFileSync(join("plugins", filename), "utf8");
-  await app.pluginHost.saveAndReloadPlugin(filename, source);
+  await app.pluginHost.saveAndReloadPlugin("fixture-multi-opinion.ts", source);
 });
 
 afterEach(async () => {

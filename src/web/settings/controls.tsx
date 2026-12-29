@@ -1,4 +1,12 @@
-import { createContext, useContext, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import {
+  useReducer,
+  useEffect,
+  createContext,
+  useContext,
+  useState,
+  type InputHTMLAttributes,
+  type ReactNode,
+} from "react";
 import { SETTINGS_DEFAULTS, SETTINGS_ITEM_REGISTRY } from "../../core/settings-schema";
 import type { PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } from "../../core/types";
 
@@ -142,7 +150,7 @@ export function SettingText({ id, hint, placeholder }: RowProps & { placeholder?
         id={"setting-" + field}
         value={initial}
         placeholder={placeholder}
-        list={id === "models.titleInstructions" ? undefined : "utility-models"}
+        list={/Model$|fallbackModels/.test(id) ? "utility-models" : undefined}
         commit={(text) =>
           save(
             Array.isArray(value)
@@ -208,3 +216,31 @@ export function changedFields<T extends Record<string, string | boolean>>(draft:
   return Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== original[key])) as Partial<T>;
 }
 export type Ask = (message: string, action: () => void) => void;
+
+export type SectionProps = {
+  path: string[];
+  open: (...path: string[]) => void;
+  ask: Ask;
+  submit: import("./SettingsShell").Submit;
+  sessionId?: string | null;
+};
+export function useResource<T>(url: string) {
+  const [state, setState] = useState<{ url: string; data?: T; error?: string }>();
+  const [revision, reload] = useReducer((n) => n + 1, 0);
+  useEffect(() => {
+    let active = true;
+    resource<T>(url).then(
+      (data) => {
+        if (active) setState({ url, data });
+      },
+      (err) => {
+        if (active) setState({ url, error: String(err) });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [url, revision]);
+  const current = state?.url === url ? state : undefined;
+  return { data: current?.data, reload, error: current?.error };
+}

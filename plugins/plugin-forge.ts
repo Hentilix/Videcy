@@ -8,7 +8,6 @@ import type {
 
 export interface PluginForgeConfig {
   enabled?: boolean;
-  allowOverwriteBuiltin?: boolean;
   maxSourceBytes?: number;
   verifyTimeoutMs?: number;
 }
@@ -197,17 +196,20 @@ function buildSdkGuide() {
 
 const pluginForgePlugin: VidecyPlugin = {
   name: "user:plugin-forge",
+  configSchema: [
+    { key: "enabled", label: "允许安装", type: "boolean", default: true },
+    { key: "maxSourceBytes", label: "源码字节上限", type: "number", min: 1024, max: 524288, default: 131072 },
+  ],
   description: "Self-Extending Plugin Forge: inspect, dry-run verify, and atomically hot-install local Videcy plugins.",
   setup(ctx) {
     const rawCfg = ctx.getConfig<PluginForgeConfig>();
     const enabled = rawCfg.enabled !== false;
-    const allowOverwriteBuiltin = rawCfg.allowOverwriteBuiltin === true;
     const maxSourceBytes = clampInt(rawCfg.maxSourceBytes, 131_072, 1024, 524_288);
     const verifyTimeoutMs = clampInt(rawCfg.verifyTimeoutMs, 3000, 200, 15_000);
 
     const forgeConfig = {
       enabled,
-      allowOverwriteBuiltin,
+      allowOverwriteBuiltin: false,
       maxSourceBytes,
       verifyTimeoutMs,
     };
@@ -396,14 +398,14 @@ const pluginForgePlugin: VidecyPlugin = {
           return jsonResult({ ok: false, stage: "guard", error: check.error }, true);
         }
         const filename = check.filename;
-        // 3. Protect built-in plugins unless explicitly unlocked
-        if (PROTECTED_BUILTIN_FILES.has(filename) && !allowOverwriteBuiltin) {
+        // 3. Protect built-in plugins
+        if (PROTECTED_BUILTIN_FILES.has(filename)) {
           return jsonResult(
             {
               ok: false,
               stage: "guard",
               filename,
-              error: `Refusing to overwrite protected built-in plugin "${filename}" (allowOverwriteBuiltin is false)`,
+              error: `Refusing to overwrite protected built-in plugin "${filename}"`,
             },
             true,
           );
@@ -564,10 +566,10 @@ const pluginForgePlugin: VidecyPlugin = {
         if (action === "list" || !trimmed) {
           const files = await host.listPluginFiles();
           const statusByName = new Map(ctx.kernel.listPlugins().map((p) => [p.name, p.status]));
-          const mode = enabled ? (allowOverwriteBuiltin ? "UNLOCKED" : "SAFE") : "READONLY";
+          const mode = enabled ? "SAFE" : "READONLY";
           const lines = [
             "### Plugin Forge",
-            `- **Mode**: \`${mode}\` | **Builtin Guard**: \`${allowOverwriteBuiltin ? "unlocked" : "protected"}\``,
+            `- **Mode**: \`${mode}\` | **Builtin Guard**: \`protected\``,
             `- **Plugins Dir**: \`${host.pluginsDir}\``,
             "",
             ...files
@@ -594,17 +596,13 @@ const pluginForgePlugin: VidecyPlugin = {
         const host = getHost();
         const files = host ? await host.listPluginFiles() : [];
         const userCount = files.filter((f) => !PROTECTED_BUILTIN_FILES.has(f.filename)).length;
-        const badge = enabled
-          ? allowOverwriteBuiltin
-            ? "FORGE·UNLOCKED"
-            : "FORGE·SAFE"
-          : "FORGE·READONLY";
+        const badge = enabled ? "FORGE·SAFE" : "FORGE·READONLY";
 
         return {
           badge,
           kv: [
             { label: "Mode", value: enabled ? "Enabled" : "Read-Only" },
-            { label: "Builtin Guard", value: allowOverwriteBuiltin ? "Unlocked" : "Protected" },
+            { label: "Builtin Guard", value: "Protected" },
             { label: "User Plugins", value: String(userCount) },
             { label: "Live Tools", value: String(ctx.kernel.listTools().length) },
           ],

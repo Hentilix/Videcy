@@ -1,5 +1,4 @@
-import { publicBackendId } from "./settings";
-import { redactText, redactToolOutput, snapshotToolInput } from "./redaction";
+import { publicBackendId, redactText, redactToolOutput, snapshotToolInput } from "./redaction";
 import type { MemoryRecord, MemoryListFilter } from "./types";
 import type {
   BranchOrigin, CompactionMeta, CompactSessionOptions, CompactSessionStats,

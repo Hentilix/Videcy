@@ -1,3 +1,6 @@
+import {isPathInside} from "./process";
+import {realpathSync,statSync,readFileSync} from "node:fs";
+import {resolve} from "node:path";
 import {publicBackendId} from "./settings";
 import {parseNewChatModelSpec} from "./settings-schema";
 import {buildSessionContext,estimateTokens} from "./context";
@@ -13,11 +16,13 @@ import type {
   ActiveRunSummary, Disposable, ImageAttachment, QueuedTurn, RunManagerEventMap, RunStreamEvent, SessionRunSnapshot,
 } from "./types";
 
-type PendingTurn = QueuedTurn & { attachments?: ImageAttachment[] };
+type PendingTurn = QueuedTurn & { scheduled?: boolean; allowedMcpServers?: string[]; attachments?: ImageAttachment[] };
 
 export const MAX_KEEP_WORKING_ROUNDS = 3;
 
 export interface RunSubmitInput {
+  scheduled?: boolean;
+  allowedMcpServers?: string[];
   reasoningEffort?: QueuedTurn["reasoningEffort"];
   attachments?: ImageAttachment[];
   sessionId: string;
@@ -167,6 +172,15 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
 }
 
 export class RunManager {
+  // Keep delegated calls (slash commands, web search, memory) under the same job policy.
+  private readonly toolPolicy = new AsyncLocalStorage<{ isolated?: boolean; servers?: string[] }>();
+  isMemoryIsolated() {
+    return this.toolPolicy.getStore()?.isolated === true;
+  }
+  allowsMcp(name: string) {
+    return this.toolPolicy.getStore()?.servers?.includes(name) ?? true;
+  }
+
   private readonly turnContext = new AsyncLocalStorage<{sessionId: string; userMessageId: string; active: boolean;signal:AbortSignal}>();
 
   getActiveTurnContext() {
@@ -241,6 +255,15 @@ export class RunManager {
     // Protect the queue, SSE replay, session title and user message before any of them see the command.
     const command = /^\/(?:remember|lead)(?=\s|$)/i.exec(prompt);
     const values = this.options.getRedactionValues?.() ?? [];
+    if (
+      (input.scheduled !== undefined && typeof input.scheduled !== "boolean") ||
+      (input.allowedMcpServers !== undefined &&
+        (!Array.isArray(input.allowedMcpServers) ||
+          input.allowedMcpServers.some(
+            (name) => typeof name !== "string" || !name.trim() || redactText(name, values) !== name,
+          )))
+    )
+      return { status: 400, error: "无效的任务或 MCP 白名单" } as const;
     if (command?.[0].toLowerCase() === "/lead") {
       // Process only the option prefix. The task itself can contain literal "--role" text.
       const option = /\s+--(?:isolated(?=\s|$)|(role|backend)\s+(?!--)(\S+))/y;
@@ -293,6 +316,8 @@ export class RunManager {
     if (validated.error !== undefined) return { kind: "error", ...validated };
     const { prompt, backendId, model, preset } = validated;
     const item: PendingTurn = {
+      ...(input.scheduled && { scheduled: true }),
+      ...(input.allowedMcpServers && { allowedMcpServers: input.allowedMcpServers.slice() }),
       reasoningEffort: input.reasoningEffort ?? validated.session.reasoningEffort,
       ...(validated.attachments && {attachments:validated.attachments}),
       id: crypto.randomUUID(), sessionId, prompt, backendId, model, presetId: preset?.id, enqueuedAt: Date.now(),
@@ -440,9 +465,23 @@ export class RunManager {
           broadcast(run, {type:"done",finishReason});
           return;
         }
-        const memory=settings?.getMemory();
-        const memories = session.isolated||memory&&(!memory.enabled||!memory.autoRetrieve) ? [] : this.store.listMemories();
         const values = getRedactionValues?.() ?? [];
+        const memory = settings?.getMemory();
+        if (message && preset) this.store.incrementPresetUseCount(preset.id);
+        const recall = !(preset?.isolated || session.isolated || (memory && (!memory.enabled || !memory.autoRetrieve)));
+        const remote = recall && memory?.source.startsWith("mcp:") ? memory.source.slice(4) : undefined;
+        const memories = recall && !remote ? this.store.listMemories() : [];
+        let externalMemory = "";
+        if (remote && memory && (!item.allowedMcpServers || item.allowedMcpServers.includes(remote))) {
+          const mcp = this.kernel.getService<import("../../plugins/mcp-client").McpService>("mcp");
+          if (!mcp) throw Error("MCP 记忆服务不可用");
+          const result = await mcp.callTool(remote, "memory_search", {
+            query: redactText(prompt, values),
+            limit: memory.maxRetrievedMemories,
+          }, signal);
+          if (result.isError) throw Error("MCP 记忆检索失败");
+          externalMemory = redactText(result.text, values).slice(0, memory.maxChars);
+        }
         let safeHistory = values.length ? history.map((m) => redactMessage(m, values)) : history;
         let input = prompt,
           images = attachments;
@@ -473,6 +512,24 @@ export class RunManager {
           memoryBudgetChars: memory?.maxChars,
           redactionValues: values,
         });
+        const workspace = this.store.resolveProjectWorkspace(session.cwd);
+        const pinned: string[] = [];
+        if (workspace?.project.pinnedRefs.length) {
+          const { project, root } = workspace;
+          for (const ref of project.pinnedRefs) {
+            if (ref.kind === "instruction") {
+              pinned.push(ref.value);
+              continue;
+            }
+            if (ref.kind === "skill" && !/^[\w-][\w.-]*$/.test(ref.value)) continue;
+            const path =
+              ref.kind === "skill" ? resolve(root, ".videcy/skills", ref.value, "SKILL.md") : resolve(root, ref.value);
+            if (!isPathInside(root, path)) continue;
+            const stat = statSync(path, { throwIfNoEntry: false });
+            if (!stat?.isFile() || stat.size > 65536 || !isPathInside(root, realpathSync(path))) continue;
+            pinned.push(readFileSync(path, "utf8"));
+          }
+        }
         const injected = extra && redactText(extra.injectedPrompt, values);
         let sawError = false;
         let doneReason: string | undefined;
@@ -503,17 +560,20 @@ export class RunManager {
           signal.throwIfAborted();
           let visible = false;
           const pending: UnifiedEvent[] = [];
-          result = await this.kernel.runTurn(
+          result = await this.toolPolicy.run({isolated:preset?.isolated,servers:item.allowedMcpServers},()=>this.kernel.runTurn(
             {
               sessionId,
               prompt: input,
               attachments: images,
-              reasoningEffort: item.reasoningEffort,
+              scheduled:item.scheduled,allowedMcpServers:item.allowedMcpServers,
+              reasoningEffort: preset?.reasoningEffort??item.reasoningEffort,
               history: safeHistory,
               branch: session.branch,
               presetId: preset?.id,
               systemPrompt: [
                 systemPrompt,
+                pinned.length>0&&redactText("<project_pinned_references>\n"+pinned.join("\n")+"\n</project_pinned_references>",values),
+                externalMemory,
                 injected,
                 session.keepWorking && "若已全部完成，请在回复最后单独一行写 DONE。",
               ]
@@ -548,7 +608,7 @@ export class RunManager {
                   }
                 }
               : undefined,
-          );
+          ));
           const status = result.error?.match(/^HTTP (\d{3})\b/i)?.[1];
           const retry = status
             ? status === "429" || status.startsWith("5")

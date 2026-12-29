@@ -177,7 +177,11 @@ export function createOrchestrationServices({
   }
 
   function start(input: SpawnWorkerInput, fallback: string, cwd: string, parentSessionId?: string): SpawnWorkerResult {
-    const request = turn(input, fallback);
+    const policy = settings.getAgents();
+    if (!policy.enabled || !policy.subAgentsEnabled) throw new OrchestrationError("智能体团队已禁用");
+    const preset = kernel.listPresets().find((p) => p.id === input.presetId);
+    const request = turn(input, preset?.backendId || policy.codingAgentBackendId || fallback);
+    const effort = policy.workerReasoningEffort;
     const title =
       input.title === undefined ? initialSessionTitle(request.prompt) : checkedText(input.title, "title", 200, true);
     const role = input.role === undefined ? undefined : checkedText(input.role, "role", 64, true);
@@ -187,7 +191,10 @@ export function createOrchestrationServices({
       title: safe(title),
       workerRole: role && boundedRedactedText(safe(role),64),
       parentSessionId,
-      isolated: input.isolated,
+      isolated: preset?.isolated || input.isolated,
+      reasoningEffort:
+        preset?.reasoningEffort ??
+        (effort === "inherit" ? (parentSessionId ? session(parentSessionId).reasoningEffort : undefined) : effort),
       cwd,
       backendId: request.backendId,
       model: request.model,
@@ -213,7 +220,9 @@ export function createOrchestrationServices({
   }
 
   const lead: LeadService = {
-    maxWorkersPerLead: MAX_WORKERS_PER_LEAD,
+    get maxWorkersPerLead() {
+      return Math.max(1, Math.min(16, settings.getAgents().maxWorkersPerLead));
+    },
     listWorkers(leadSessionId) {
       available();
       const parent = session(leadSessionId);
@@ -224,17 +233,21 @@ export function createOrchestrationServices({
       });
       return {
         leadSessionId,
-        maxWorkers: MAX_WORKERS_PER_LEAD,
+        maxWorkers: lead.maxWorkersPerLead,
         workers,
-        canSpawn: !parent.parentSessionId && workers.length < MAX_WORKERS_PER_LEAD,
+        canSpawn:
+          settings.getAgents().enabled &&
+          settings.getAgents().subAgentsEnabled &&
+          !parent.parentSessionId &&
+          workers.length < lead.maxWorkersPerLead,
       };
     },
     spawnWorker(leadSessionId, input) {
       available();
       const parent = session(leadSessionId);
       if (parent.parentSessionId) throw new OrchestrationError("子会话禁止再派生子会话（禁止递归套娃）");
-      if (store.countWorkers(leadSessionId) >= MAX_WORKERS_PER_LEAD)
-        throw new OrchestrationError("单个 Lead 会话最多创建 8 个 Worker");
+      if (store.countWorkers(leadSessionId) >= lead.maxWorkersPerLead)
+        throw new OrchestrationError(`单个 Lead 会话最多创建 ${lead.maxWorkersPerLead} 个 Worker`);
       fields(input, [...runFields, "role", "title", "cwd", "isolated"]);
       return start(input, parent.backendId, workspace(input.cwd === undefined ? parent.cwd : input.cwd), leadSessionId);
     },

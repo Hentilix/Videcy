@@ -1,3 +1,5 @@
+import {isValidGitRef} from "../core/settings-schema";
+import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
 import {parseNewChatModelSpec,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
 import {estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
@@ -20,12 +22,12 @@ import { HookRunner, HookError, hookEvent } from "../core/hooks";
 import type { MemoryInput, MemoryService, MemoryListFilter, LifecycleHookRecord } from "../core/types";
 import type { CompactSessionServiceResult,CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, statSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import {realpathSync,lstatSync,mkdirSync, existsSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { publicBackendId, SettingsError, SettingsManager } from "../core/settings";
 import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
-import { PluginHost, PluginHostError } from "../core/plugin-host";
+import { BUILTIN_PLUGIN_FILES,PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
 import { createDeltaRedactor, omitImageData, redactText } from "../core/redaction";
@@ -182,6 +184,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
   const kernel = new VidecyKernel({hookRunner,
     getRedactionValues,
+    isWorkspaceUntrusted:cwd=>store.findProjectByPath(cwd)?.trusted===false,
+    getAgentsPolicy:()=>settings.getAgents(),
     getToolApprovalPolicy: () => settings.getSecurity(),
     async requestToolApproval({sessionId,toolName,inputSummary,signal}) {
       if (closing || !eventStreams.size || signal.aborted) return false;
@@ -386,6 +390,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (!checked.ok) return {ok:false as const,error:redactText(checked.error,values)};
     return redactText(checked.cwd,values) === checked.cwd ? checked : denied;
   }
+  function publicPreset(p:AgentPreset):AgentPreset {return publicData(p)}
   function publicHook(h: LifecycleHookRecord) {
     const values = getRedactionValues();
     return {...h,matcher:h.matcher&&redactText(h.matcher,values),name:redactText(h.name,values),command:h.command && redactText(h.command,values),
@@ -394,12 +399,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   }
   function recall(){
     const m=settings.getMemory();
-    return {memories:m.enabled&&m.autoRetrieve?store.listMemories():[],memoryMaxItems:m.maxRetrievedMemories,memoryBudgetChars:m.maxChars};
+    return {memories:m.source==="builtin"&&m.enabled&&m.autoRetrieve?store.listMemories():[],memoryMaxItems:m.maxRetrievedMemories,memoryBudgetChars:m.maxChars};
   }
   const memory:MemoryService = {
     isEnabled:()=>settings.getMemory().enabled,
     clear:filter=>store.clearMemories(filter),
-    isIsolated: id => !!isolatedSideChat.getStore() || !!store.getSession(id.replace(/^sidechat:/,""))?.isolated,
+    isIsolated: id => runManager.isMemoryIsolated() || !!isolatedSideChat.getStore() || !!store.getSession(id.replace(/^sidechat:/,""))?.isolated,
     list(filter = {}) {
       const values = getRedactionValues();
       return filterAndRankMemories(store.listMemories(),filter,values);
@@ -457,12 +462,25 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       });
     },
   });
+  const presetListeners = new Set<() => void>();
   const runtimeDataDir = options.dbPath === ":memory:" ? undefined : dirname(resolve(options.dbPath));
   await kernel.mountPlugin({
     name: "core:runtime",
     description: "Exposes minimal session lookup and headless turn submission via the runtime service.",
     setup(ctx) {
+      ctx.provideService<AgentPresetService>("agent-presets", {
+        list: () => store.listPresets(),
+        subscribe(fn) {
+          presetListeners.add(fn);
+          return () => {
+            presetListeners.delete(fn);
+          };
+        },
+      });
       ctx.provideService<RuntimeService>("runtime", {
+        settings:{getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
+        allowsMcp:name=>runManager.allowsMcp(name),
+        runUtilityTurn,createSession:input=>store.createSession(input),
         get cwd() {
           return options.cwd;
         },
@@ -523,6 +541,80 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
   const staticDir = options.staticDir ? resolve(options.staticDir) : undefined;
 
+  function git(cwd: string, ...args: string[]) {
+    return Bun.spawnSync(["git", ...args], { cwd, timeout: 15000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+  }
+  function cleanupTrees(sessionId?: string) {
+    const result = { removed: [] as string[], skippedDirty: [] as string[], skippedActive: [] as string[] };
+    const active = store.listSessions({ archived: "all" }).filter((s) => !s.archivedAt || runManager.isRunning(s.id));
+    for (const tree of store.listWorktrees()) {
+      const { path, repoRoot } = tree;
+      if (sessionId && sessionId !== tree.sessionId) continue;
+      if (
+        active.some((s) => isPathInside(path, existsSync(s.cwd) ? realpathSync(s.cwd) : s.cwd) || s.id === tree.sessionId)
+      ) {
+        result.skippedActive.push(path);
+        continue;
+      }
+      if (
+        !lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ||
+        realpathSync(path) !== path ||
+        !existsSync(repoRoot)
+      ) {
+        result.skippedDirty.push(path);
+        continue;
+      }
+      const status = git(path, "status", "--porcelain=v1", "-z", "-uall");
+      const ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z");
+      const branch = git(path, "symbolic-ref", "--short", "HEAD");
+      if (
+        status.exitCode !== 0 ||
+        status.stdout.length ||
+        ignored.exitCode !== 0 ||
+        ignored.stdout.length ||
+        branch.exitCode !== 0 ||
+        branch.stdout.toString().trim() !== tree.branch ||
+        git(repoRoot, "worktree", "remove", "--", path).exitCode !== 0
+      ) {
+        result.skippedDirty.push(path);
+        continue;
+      }
+      store.deleteWorktree(path);
+      result.removed.push(path);
+    }
+    return result;
+  }
+  function mcpConfig(config: unknown, previous?: Record<string, unknown>) {
+    if (!config || typeof config !== "object" || Array.isArray(config)) return config;
+    const copy = structuredClone(config) as import("../../plugins/mcp-client").McpConfig;
+    const old = previous as import("../../plugins/mcp-client").McpConfig | undefined;
+    for (const [name, server] of Object.entries(copy.servers ?? {})) {
+      if (!server || typeof server !== "object") continue;
+      for (const kind of ["env", "headers"] as const) {
+        const fields = server[kind];
+        if (fields === undefined) continue;
+        if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+          if (old) throw new PluginHostError(400, "MCP 环境变量与请求头必须是字符串映射");
+          delete server[kind];
+          continue;
+        }
+        for (const [key, value] of Object.entries(fields)) {
+          if (!old) fields[key] = "[REDACTED]";
+          else if (typeof value !== "string") throw new PluginHostError(400, "MCP 凭据必须是字符串");
+          else if (value === "[REDACTED]") {
+            const saved = old.servers?.[name]?.[kind]?.[key];
+            if (typeof saved !== "string") throw new PluginHostError(400, "无效的凭据占位符");
+            fields[key] = saved;
+          }
+        }
+      }
+    }
+    return copy;
+  }
+  function publicData(data: unknown) {
+    const keys = getRedactionValues();
+    return JSON.parse(JSON.stringify(data, (_, v) => (typeof v === "string" ? redactText(v, keys) : v)));
+  }
   async function handleApi(req: Request, url: URL): Promise<Response> {
     if (closing) return unavailable();
     const { pathname } = url;
@@ -812,7 +904,194 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
     }
 
-    const setting = pathname.match(/^\/api\/settings\/(general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    if (method === "POST" && pathname === "/api/system/open-editor") {
+      const body = await readObjectBody(req);
+      if(closing)return unavailable();
+      if (!body) return json({ error: "请求无效" }, 400);
+      const directory = sessionDirectory(
+        body.sessionId ? store.getSession(String(body.sessionId))?.cwd : (body.cwd ?? options.cwd),
+      );
+      if (!directory.ok) return json({ error: directory.error }, 400);
+      const name = settings.getAgents().externalEditor;
+      const editors = new Map([
+        [
+          "auto",
+          Bun.which("code")
+            ? "code"
+            : process.platform === "darwin"
+              ? "open"
+              : process.platform === "win32"
+                ? "explorer.exe"
+                : "xdg-open",
+        ],
+        ["vscode", "code"],
+        ["cursor", "cursor"],
+        ["zed", "zed"],
+      ]);
+      const editor = editors.get(name) ?? name;
+      const dry = body.dryRun === true || process.env.VIDECY_NO_OPEN === "1";
+      if (redactText(editor, getRedactionValues()) !== editor || (!Bun.which(editor) && (!dry || !editors.has(name))))
+        return json({ error: "找不到编辑器" }, 400);
+      if (!dry) Bun.spawn([editor, directory.cwd], { stdout: "ignore", stderr: "ignore" }).unref();
+      return json({ ok: true, editor, cwd: directory.cwd, spawned: !dry });
+    }
+    const presetRoute = pathname.match(/^\/api\/agents\/presets(?:\/([^/]+))?$/);
+    if (presetRoute) {
+      const id = presetRoute[1];
+      const input = method === "PUT" || (method === "POST" && !id) ? await readObjectBody(req) : {};
+      if (closing) return unavailable();
+      const list = store.listPresets();
+      if (!id && method === "GET") return json({ presets: list.map(publicPreset) });
+      if (!input) return json({ error: "无效的预设" }, 400);
+      const old = list.find((p) => p.id === id);
+      let preset: AgentPreset | undefined;
+      if(id==="restore-builtins"&&method==="POST"){
+        if(list.filter(p=>!p.builtin).length>98)return json({error:"恢复后将超过 100 个预设"},400);
+        store.restoreBuiltins();
+      }
+      else if (id && !old) return json({ error: "预设不存在" }, 404);
+      else if (id && method === "DELETE") store.deletePreset(id);
+      else if ((method === "POST" && !id) || (method === "PUT" && id)) {
+        const key = id ?? input.id;
+        if (
+          typeof key !== "string" || redactText(key,getRedactionValues())!==key ||
+          !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(key) ||
+          (!old &&
+            (list.length >= 100 ||
+              list.some((p) => p.id === key) ||
+              kernel.listPresets().some((p) => p.id === key) ||
+              ["plan", "review"].includes(key)))
+        )
+          return json({ error: "无效或重复的预设 ID" }, 400);
+        const fields = ["name", "instructions", "backendId", "model", "role", "description", "goodAt", "reasoningEffort"];
+        const values = getRedactionValues();
+        for (const [k, v] of Object.entries(input)) {
+          if (k === "id" && v === key) continue;
+          if(k==="reasoningEffort"&&v===null){input[k]=undefined;continue}
+          if (
+            ["isolated", "enabled"].includes(k)
+              ? typeof v !== "boolean"
+              : !fields.includes(k) || typeof v !== "string" || v.includes("\0") || redactText(v, values) !== v
+          )
+            return json({ error: "无效的预设字段" }, 400);
+        }
+        preset = {
+          enabled: true,
+          builtin: false,
+          useCount: 0,
+          createdAt: Date.now(),
+          ...old,
+          ...input,
+          id: key,
+          updatedAt: Date.now(),
+        } as AgentPreset;
+        if (
+          !preset.name?.trim() ||
+          !preset.instructions?.trim() ||
+          (preset.backendId && !hasBackend(preset.backendId)) ||
+          (preset.model && !preset.backendId) ||
+          (preset.reasoningEffort !== undefined && !["high", "medium", "low"].includes(preset.reasoningEffort))
+        )
+          return json({ error: "无效的预设配置" }, 400);
+        store.savePreset(preset);
+      } else return json({ error: "方法不支持" }, 405);
+      for (const refresh of presetListeners) refresh();
+      kernel.emitEvent("settings:updated", { namespaces: ["agents"], updatedAt: Date.now() });
+      return json(
+        { ok: true, preset: preset && publicPreset(preset), presets: store.listPresets().map(publicPreset) },
+        preset && !old ? 201 : 200,
+      );
+    }
+    if (pathname === "/api/projects/worktrees/cleanup" && method === "POST") return json(publicData(cleanupTrees()));
+    const projectRoute = pathname.match(/^\/api\/projects(?:\/([^/]+)(?:\/(open|move-top))?)?$/);
+    if (projectRoute) {
+      const body = method === "GET" || method === "DELETE" ? {} : await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body) return json({ error: "项目参数无效" }, 400);
+      const [, id, action] = projectRoute;
+      const projects = store.listProjects();
+      if (!id && method === "GET") {
+        const q = url.searchParams.get("q")?.toLowerCase() ?? "";
+        const worktrees = store.listWorktrees();
+        const temporaryWorkspaces = settings.getProjects().showTemporaryProjects
+          ? [...new Set(store.listSessions().map((s) => s.cwd))].filter(
+              (path) =>
+                path.toLowerCase().includes(q) &&
+                !projects.some((p) => p.path === path) &&
+                !worktrees.some((w) => w.path === path),
+            )
+          : [];
+        return json(
+          publicData({
+            projects: projects
+              .filter((p) => (p.name + " " + p.path).toLowerCase().includes(q))
+              .map((p) => {
+                const exists = statSync(p.path, { throwIfNoEntry: false })?.isDirectory() === true;
+                return { ...p, exists, isGitRepo: exists && git(p.path, "rev-parse", "--show-toplevel").exitCode === 0 };
+              }),
+            worktrees,
+            temporaryWorkspaces,
+          }),
+        );
+      }
+      const old = projects.find((p) => p.id === id);
+      if (id && !old) return json({ error: "项目不存在" }, 404);
+      if (old && action === "open" && method === "POST") {
+        const checked = sessionDirectory(old.path);
+        if (!checked.ok) return json({ error: checked.error }, 400);
+        const spawned = body.dryRun !== true && process.env.VIDECY_NO_OPEN !== "1";
+        if (spawned)
+          Bun.spawn([
+            process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open",
+            old.path,
+          ]).unref();
+        return json({ ok: true, path: old.path, spawned });
+      }
+      let project: ProjectRecord | undefined;
+      if (old && action === "move-top" && method === "POST") store.moveProjectToTop(old.id);
+      else if (old && !action && method === "DELETE") store.deleteProject(old.id);
+      else if (!action && ((!id && method === "POST") || (old && method === "PUT"))) {
+        const checked = sessionDirectory(old?.path ?? body.path);
+        if (!checked.ok) return json({ error: checked.error }, 400);
+        const path = realpathSync(checked.cwd);
+        if (!old && projects.some((p) => p.path === path)) return json({ error: "项目已注册" }, 409);
+        const allowed = ["name", "visible", "trusted", "baseBranch", "pinnedRefs", "isDefault", ...(!old ? ["path"] : [])];
+        if (Object.keys(body).some((k) => !allowed.includes(k))) return json({ error: "未知的项目参数" }, 400);
+        project = {
+          id: crypto.randomUUID(),
+          isDefault: false,
+          name: basename(path),
+          visible: true,
+          trusted: false,
+          sortOrder: 0,
+          baseBranch: "",
+          pinnedRefs: [],
+          createdAt: Date.now(),
+          ...old,
+          ...body,
+          path,
+          updatedAt: Date.now(),
+        } as ProjectRecord;
+        if (
+          typeof project.name !== "string" ||
+          !project.name.trim() ||
+          [project.trusted, project.visible, project.isDefault].some((v) => typeof v !== "boolean") ||
+          (project.baseBranch !== "" && !isValidGitRef(project.baseBranch)) ||
+          !Array.isArray(project.pinnedRefs) ||
+          project.pinnedRefs.some(
+            (r) =>
+              !r || !["instruction", "file", "skill"].includes(r.kind) || typeof r.value !== "string" || !r.value.trim(),
+          ) ||
+          JSON.stringify(project) !== JSON.stringify(publicData(project)) ||
+          JSON.stringify(project).includes("\\u0000")
+        )
+          return json({ error: "无效的项目配置或包含密钥" }, 400);
+        store.saveProject(project);
+      } else return json({ error: "不支持该操作" }, 405);
+      kernel.emitEvent("settings:updated", { namespaces: ["projects"], updatedAt: Date.now() });
+      return json({ ok: true, project }, old ? 200 : 201);
+    }
+    const setting = pathname.match(/^\/api\/settings\/(agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -824,7 +1103,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           kernel.emitEvent("settings:updated", { namespaces, updatedAt: Date.now() });
           return json(data, status);
         }
-        if (method === "PUT" && !id && ["general","chat","ui","security","models","memory"].includes(section)) {
+        if (method === "PUT" && !id && ["agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
           const result=settings.updateNamespace(section,body,hasBackend);
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
           return updated({ [section]: result });
@@ -1083,10 +1362,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     }
 
     if (method === "POST" && pathname === "/api/sessions") {
-      const body = await readObjectBody<SessionUpdatePatch>(req);
+      const body = await readObjectBody<SessionUpdatePatch & {useWorktree?:boolean}>(req);
       if (closing) return unavailable();
       if (!body) return json({error:"Invalid session"}, 400);
-      const directory = sessionDirectory(body.cwd === undefined ? options.cwd : body.cwd);
+      const projects=settings.getProjects();
+      if(body.useWorktree!==undefined&&typeof body.useWorktree!=="boolean")return json({error:"无效的 Worktree 选项"},400);
+      const directory = sessionDirectory(body.cwd === undefined ? store.listProjects().find(p=>p.isDefault)?.path??(projects.defaultCwd||options.cwd) : body.cwd);
       if (!directory.ok) return json({error: directory.error}, 400);
       if (body.groupName != null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
       if ((body.title !== undefined && typeof body.title !== "string") ||
@@ -1100,6 +1381,35 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const model = body.model ?? (backendId === defaults.backendId ? defaults.model : undefined);
       if (typeof backendId !== "string" || publicBackendId(backendId, values, hasBackend) !== backendId)
         return json({error:"无效的 backendId 或包含密钥"},400);
+      let tree: ManagedWorktreeRecord | undefined;
+      if (body.useWorktree ?? projects.autoWorktree) {
+        const top = git(directory.cwd, "rev-parse", "--show-toplevel");
+        if (top.exitCode === 0) {
+          const repoRoot = realpathSync(top.stdout.toString().trim());
+          const workspace = store.resolveProjectWorkspace(directory.cwd);
+          const project = workspace?.project;
+          const policy = settings.getGit();
+          const id = crypto.randomUUID();
+          const branch = policy.branchPrefix + id;
+          const base = project?.baseBranch || policy.defaultBaseBranch;
+          const root = projects.worktreesDir || join(dirname(repoRoot), ".videcy-worktrees");
+          mkdirSync(root, { recursive: true });
+          const path = join(realpathSync(root), id);
+          if (
+            !isValidGitRef(base) ||
+            !isValidGitRef(branch) ||
+            git(repoRoot, "worktree", "add", "-b", branch, "--", path, base).exitCode !== 0
+          )
+            return json({ error: "Worktree 创建失败，请检查基础分支和目录" }, 400);
+          tree = {
+            repoRoot: workspace?.tree?.repoRoot ?? repoRoot, path, branch, sessionId: null, createdAt: Date.now(),
+            projectId: project?.id,
+            projectRelativePath: workspace?.tree?.projectRelativePath ??
+              (project && isPathInside(repoRoot, project.path) ? relative(repoRoot, project.path) : ""),
+          };
+          directory.cwd = path;
+        } else if (body.useWorktree) return json({ error: "当前目录不是 Git 仓库" }, 400);
+      }
       const session = store.createSession({
         title: body.title && redactText(body.title,values),
         backendId,
@@ -1109,6 +1419,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         cwd: directory.cwd,
         groupName: body.groupName ? redactText(body.groupName,values) : undefined,
       });
+      if(tree)store.saveWorktree({...tree,sessionId:session.id});
       await hookRunner.trigger("session_created",{sessionId:session.id,workspacePath:session.cwd});
       return json({ session:publicSession(session) }, 201);
     }
@@ -1231,6 +1542,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           patch.model = redactText(body.model,values);
         }
         const updated = store.updateSession(sessionId, patch);
+        if(updated&&patch.archived&&settings.getProjects().autoCleanWorktrees)cleanupTrees(sessionId);
         if (updated && patch.title !== undefined) versionsForTitle(sessionId).manualTitleVersion++;
         return json({ session: updated && publicSession(updated,values) });
       }
@@ -1238,6 +1550,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (runManager.isRunning(sessionId)) return conflict();
         const deleted = store.deleteSession(sessionId);
         if (!deleted) return json({ error: "Session not found" }, 404);
+        if(settings.getProjects().autoCleanWorktrees)cleanupTrees(sessionId);
         titleVersions.delete(sessionId);
         return json({ ok: true });
       }
@@ -1434,11 +1747,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
     if (method === "GET" && pathname === "/api/plugins") {
       const files = await pluginHost.listPluginFiles();
+      const configs=pluginHost.listPluginConfigs();
+      const mcp="user:mcp-client";
       return json({
-        plugins: kernel.listPlugins(),
-        configs: pluginHost.listPluginConfigs(),
+        plugins: kernel.listPlugins().map(p=>({...p,protected:BUILTIN_PLUGIN_FILES.has(basename(p.filePath??""))})),
+        configs:publicData(configs[mcp]?{...configs,[mcp]:mcpConfig(configs[mcp])}:configs),
         presets: kernel.listPresets().map((p) => ({
-          ...p,
+          ...publicPreset(p),
           pluginName: kernel.getCapabilityOwner("preset", p.id),
         })),
         files,
@@ -1491,9 +1806,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           if (closing) return unavailable();
           return json({ status }, status.status === "error" ? 422 : 200);
         }
-        const status = await pluginHost.setPluginConfig(name, body.config);
+        if(name==="user:plugin-forge"&&(body.config as {allowOverwriteBuiltin?:unknown})?.allowOverwriteBuiltin===true)
+          return json({error:"内置插件已保护"},403);
+        const mcp=name==="user:mcp-client";
+        const config=mcp?mcpConfig(body.config,pluginHost.getPluginConfig(name)):body.config;
+        const status = await pluginHost.setPluginConfig(name,config);
         if (closing) return unavailable();
-        return json({ name, config: pluginHost.getPluginConfig(name), status }, status.status === "error" ? 422 : 200);
+        return json({ name, config:publicData(mcp?mcpConfig(config):config), status }, status.status === "error" ? 422 : 200);
       } catch (error) {
         if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
         throw error;
@@ -1503,6 +1822,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const pluginFileMatch = pathname.match(/^\/api\/plugins\/file\/([^/]+)$/);
     if (pluginFileMatch) {
       const filename = decodeURIComponent(pluginFileMatch[1]!);
+      if(method!=="GET"&&BUILTIN_PLUGIN_FILES.has(basename(filename.trim()).toLowerCase()))return json({error:"内置插件已保护"},403);
       if (method === "GET") {
         try {
           const file = await pluginHost.readPluginSource(filename);
@@ -1729,13 +2049,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       closing = true;
       const idleClosed = builtin.closePool();
       shutdown.abort();
+      const mcpClosed = kernel.getService<import("../../plugins/mcp-client").McpService>("mcp")?.close?.();
       for (const finish of pendingApprovals.values()) finish(false);
       const draining = [];
       for (const [task, { abort, shutdownMs }] of sideChatTasks) {
         abort.abort();
         draining.push(waitForSideChat(task, shutdownMs));
       }
-      await Promise.all([idleClosed, pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
+      await Promise.all([idleClosed, mcpClosed, pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
       await Promise.allSettled([...bgTasks]);
       for (const close of eventStreams) close();
       await kernel.disposeAll();

@@ -22,7 +22,7 @@ async function createTestApp(workspaceDir: string, pluginsDir?: string): Promise
   const rewritten = source
     .replace("../src/core/process", join(process.cwd(), "src/core/process"))
     .replace("../src/core/types", join(process.cwd(), "src/core/types"));
-  await writeFile(join(pDir, "workspace-artifacts.ts"), rewritten, "utf8");
+  await writeFile(join(pDir, "fixture-workspace-artifacts.ts"), rewritten, "utf8");
 
   const app = await createVidecyApp({
     cwd: workspaceDir,
@@ -279,7 +279,7 @@ describe("workspace-artifacts plugin", () => {
 
     // Hot-reload replacing route set -> old route becomes 404, new route works
     const saveRes = await app.pluginHost.saveAndReloadPlugin(
-      "workspace-artifacts.ts",
+      "fixture-workspace-artifacts.ts",
       `export default {
         name: "workspace-artifacts",
         setup(ctx) {
@@ -338,6 +338,9 @@ describe("workspace-artifacts plugin", () => {
     expect(data.ok).toBe(true);
     expect(data.pluginName).toBe("workspace-artifacts");
     expect(data.capabilities.routes).toEqual([
+      "POST /api/ext/workspace-artifacts/commit-message",
+      "POST /api/ext/workspace-artifacts/apply-ignore",
+      "GET /api/ext/workspace-artifacts/git-info",
       "POST /api/ext/workspace-artifacts/stage",
       "POST /api/ext/workspace-artifacts/commit",
       "GET /api/ext/workspace-artifacts/tree",

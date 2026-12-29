@@ -1,7 +1,9 @@
+import {isPathInside} from "./process";
+import type {AgentPreset,ProjectRecord,ManagedWorktreeRecord} from "./types";
 import type { UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { statSync, realpathSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { redactText } from "./redaction";
 import { mergeUsage,normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
@@ -172,6 +174,9 @@ export class SessionStore {
 
   private initSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS managed_worktrees(path TEXT PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS agent_presets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -270,7 +275,121 @@ export class SessionStore {
     `);
     if(!this.db.query<{name:string},[]>("PRAGMA table_info(hooks)").all().some(c=>c.name==="matcher"))
       this.db.run("ALTER TABLE hooks ADD COLUMN matcher TEXT");
+    this.db.transaction(() => {
+      if (!this.getSetting("agent_presets:seeded")) {
+        this.restoreBuiltins();
+        this.setSetting("agent_presets:seeded", true);
+      }
+    })();
   }
+  listProjects(): ProjectRecord[] {
+    return this.db
+      .query<{ data: string }, []>(
+        "SELECT data FROM projects ORDER BY json_extract(data,'$.sortOrder') DESC,rowid DESC",
+      )
+      .all()
+      .map((row) => JSON.parse(row.data));
+  }
+  findProjectByPath(cwd: string) {
+    return this.resolveProjectWorkspace(cwd)?.project;
+  }
+  resolveProjectWorkspace(cwd: string) {
+    const projects = this.listProjects();
+    if (!projects.length) return;
+    const path = statSync(cwd, { throwIfNoEntry: false })?.isDirectory() ? realpathSync(cwd) : cwd;
+    const tree = this.listWorktrees().find((w) => isPathInside(w.path, path));
+    const root = tree ? join(tree.path, tree.projectRelativePath ?? "") : path;
+    const origin = tree ? join(tree.repoRoot, tree.projectRelativePath ?? "") : path;
+    const project = projects.find((p) => p.id === tree?.projectId) ?? projects
+      .filter((p) => isPathInside(p.path, origin))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+    if (project) return { project, root, tree };
+  }
+  saveProject(p: ProjectRecord) {
+    this.db.transaction(() => {
+      if (p.isDefault) this.setDefaultProject(p.id);
+      this.db.run(
+        "INSERT INTO projects(id,path,data) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        [p.id, p.path, JSON.stringify(p)],
+      );
+    })();
+  }
+  setDefaultProject(id: string) {
+    this.db.run(
+      "UPDATE projects SET data=json_set(data,'$.isDefault',json(CASE WHEN id=? THEN 'true' ELSE 'false' END))",
+      [id],
+    );
+  }
+  moveProjectToTop(id: string) {
+    this.db.run(
+      "UPDATE projects SET data=json_set(data,'$.sortOrder',(SELECT max(json_extract(data,'$.sortOrder'))+1 FROM projects)) WHERE id=?",
+      [id],
+    );
+  }
+  deleteProject(id: string) {
+    this.db.run("DELETE FROM projects WHERE id=?", [id]);
+  }
+  listWorktrees(): ManagedWorktreeRecord[] {
+    return this.db
+      .query<{ data: string }, []>("SELECT data FROM managed_worktrees")
+      .all()
+      .map((row) => JSON.parse(row.data));
+  }
+  saveWorktree(w: ManagedWorktreeRecord) {
+    this.db.run("INSERT INTO managed_worktrees(path,data) VALUES (?,?)", [w.path, JSON.stringify(w)]);
+  }
+  deleteWorktree(path: string) {
+    this.db.run("DELETE FROM managed_worktrees WHERE path=?", [path]);
+  }
+  listPresets(): AgentPreset[] {
+    return this.db
+      .query<{ data: string }, []>("SELECT data FROM agent_presets ORDER BY rowid")
+      .all()
+      .map((row) => JSON.parse(row.data));
+  }
+  savePreset(p: AgentPreset) {
+    this.db.run("INSERT INTO agent_presets(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [
+      p.id,
+      JSON.stringify(p),
+    ]);
+  }
+  deletePreset(id: string) {
+    this.db.run("DELETE FROM agent_presets WHERE id=?", [id]);
+  }
+  incrementPresetUseCount(id: string) {
+    this.db.run(
+      "UPDATE agent_presets SET data=json_set(data,'$.useCount',coalesce(json_extract(data,'$.useCount'),0)+1) WHERE id=?",
+      [id],
+    );
+  }
+  restoreBuiltins() {
+    this.db.transaction(() => {
+      for (const p of [
+        {
+          id: "review",
+          name: "独立评审",
+          instructions:
+            "只读评审，不修改文件。先检查原始证据，按影响排序指出问题，给出反例或复现步骤。区分已验证和推测。",
+        },
+        {
+          id: "plan",
+          name: "实现规划",
+          instructions: "阅读实际代码后给出最小变更清单、实施顺序和可运行的验证命令。只写方案，不修改文件。",
+        },
+      ]) {
+        const old = this.listPresets().find((v) => v.id === p.id);
+        this.savePreset({
+          ...p,
+          builtin: true,
+          enabled: true,
+          useCount: old?.useCount ?? 0,
+          createdAt: old?.createdAt ?? Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
+    })();
+  }
+
 
   clearMemories({scope,workspacePath}:{scope:"all"|MemoryScope;workspacePath?:string}){
     if(scope==="workspace"){

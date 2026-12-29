@@ -1,4 +1,5 @@
-import { snapshotToolInput, redactText } from "./redaction";
+import { statSync } from "node:fs";
+import { publicBackendId, snapshotToolInput, redactText } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
   AcpProviderConfigPatch,AcpProviderDescriptor,AcpProviderStatusView,CloudflareGatewayConfig,
@@ -17,7 +18,7 @@ import type {
 import type { SessionRecord, SettingsNamespace } from "./types";
 import {
   SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS,
-  validateModelsPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
+  validateAgentsPatch,validateProjectsPatch,validateGitPatch,validateWebSearchPatch,validateModelsPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
   validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
 } from "./settings-schema";
 export { SettingsError, DEFAULT_GENERAL_SETTINGS };
@@ -327,10 +328,7 @@ export const PRIVATE_PROVIDER_ENV_KEYS = [
   "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "VIDECY_INSTANCE_TOKEN",
 ] as const;
 
-// Only registered routing IDs may share a substring with a secret.
-export function publicBackendId(id: string, values: readonly string[], hasBackend: (id: string) => boolean) {
-  return hasBackend(id) && !values.includes(id) ? id : redactText(id, values);
-}
+export { publicBackendId };
 
 export class SettingsManager {
   constructor(
@@ -364,10 +362,41 @@ export class SettingsManager {
     const show = (v: string) => publicModelSpec(v, values, hasBackend);
     return {
       ...chat,
+      skillModel: show(chat.skillModel),
       newChatModel: show(chat.newChatModel),
       fallbackModels: chat.fallbackModels.map(show),
       autoCompactSummaryModel: show(chat.autoCompactSummaryModel),
     };
+  }
+  getAgents() {
+    return this.read("agents", { ...SETTINGS_DEFAULTS.agents }, (v) => ({
+      ...SETTINGS_DEFAULTS.agents,
+      ...validateAgentsPatch(v),
+    }));
+  }
+  getProjects() {
+    return this.read("projects", { ...SETTINGS_DEFAULTS.projects }, (v) => ({
+      ...SETTINGS_DEFAULTS.projects,
+      ...validateProjectsPatch(v),
+    }));
+  }
+  getGit() {
+    return this.read("git", { ...SETTINGS_DEFAULTS.git }, (v) => ({
+      ...SETTINGS_DEFAULTS.git,
+      ...validateGitPatch(v),
+    }));
+  }
+  getWebSearch() {
+    return this.read("webSearch", { ...SETTINGS_DEFAULTS.webSearch }, (v) => ({
+      ...SETTINGS_DEFAULTS.webSearch,
+      ...validateWebSearchPatch(v),
+    }));
+  }
+  private publicFields<T extends object>(data: T): T {
+    const copy = { ...data },
+      values = this.collectRedactionValues();
+    for (const [k, v] of Object.entries(copy)) if (typeof v === "string") Reflect.set(copy, k, redactText(v, values));
+    return copy;
   }
   getModels() {
     return this.read("models", SETTINGS_DEFAULTS.models, (v) => ({
@@ -404,11 +433,17 @@ export class SettingsManager {
 
   getPublicSnapshot(hasBackend: (id: string) => boolean): PublicSettingsSnapshot {
     return {
+      agents: this.publicFields(this.getAgents()),
+      projects: this.publicFields(this.getProjects()),
+      git: this.publicFields(this.getGit()),
+      webSearch: this.publicFields(this.getWebSearch()),
       general: this.publicGeneral(this.getGeneral(), hasBackend),
       chat: this.publicChat(this.getChat(), hasBackend),
       ui: this.getUi(),
       security: this.getSecurity(),
-      models:this.publicModels(hasBackend),memory:this.getMemory(),acpProviders:this.listAcpProviders(),
+      models: this.publicModels(hasBackend),
+      memory: this.publicFields(this.getMemory()),
+      acpProviders: this.listAcpProviders(),
       providers: this.listProviders(),
       prompts: this.listPrompts(),
       secrets: this.listSecrets(),
@@ -440,7 +475,10 @@ export class SettingsManager {
 
   updateChat(input: unknown, hasBackend: (id: string) => boolean) {
     const patch = validateChatPatch(input);
-    this.checkSpecs([patch.newChatModel,patch.autoCompactSummaryModel,...patch.fallbackModels??[]],hasBackend);
+    this.checkSpecs(
+      [patch.skillModel, patch.newChatModel, patch.autoCompactSummaryModel, ...(patch.fallbackModels ?? [])],
+      hasBackend,
+    );
     const next = { ...this.getChat(), ...patch };
     this.store.setSetting("settings:chat", next);
     return next;
@@ -459,7 +497,36 @@ export class SettingsManager {
   }
 
   updateNamespace(ns: string, patch: Record<string, unknown>, hasBackend: (id: string) => boolean) {
+    if (["agents", "git", "projects", "webSearch", "memory"].includes(ns)) {
+      const values = this.collectRedactionValues();
+      if (Object.values(patch).some((v) => typeof v === "string" && redactText(v, values) !== v))
+        throw new SettingsError("设置包含密钥");
+    }
     switch (ns) {
+      case "agents": {
+        const next = { ...this.getAgents(), ...validateAgentsPatch(patch) };
+        if (next.codingAgentBackendId && !hasBackend(next.codingAgentBackendId)) throw new SettingsError("后端未注册");
+        this.store.setSetting("settings:agents", next);
+        return this.publicFields(next);
+      }
+      case "projects": {
+        const next = { ...this.getProjects(), ...validateProjectsPatch(patch) };
+        for (const path of [next.defaultCwd, next.worktreesDir])
+          if (path && !statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new SettingsError("目录不存在");
+        this.store.setSetting("settings:projects", next);
+        return this.publicFields(next);
+      }
+      case "git": {
+        const next = { ...this.getGit(), ...validateGitPatch(patch) };
+        this.store.setSetting("settings:git", next);
+        return this.publicFields(next);
+      }
+      case "webSearch": {
+        const next = { ...this.getWebSearch(), ...validateWebSearchPatch(patch) };
+        this.store.setSetting("settings:webSearch", next);
+        return this.publicFields(next);
+      }
+
       case "models": {
         const fields = validateModelsPatch(patch);
         this.checkSpecs([fields.toolModel, fields.visionFallbackModel], hasBackend);
@@ -469,7 +536,7 @@ export class SettingsManager {
       case "memory": {
         const next = { ...this.getMemory(), ...validateMemoryPatch(patch) };
         this.store.setSetting("settings:memory", next);
-        return next;
+        return this.publicFields(next);
       }
       case "general":
         return this.publicGeneral(this.updateGeneral(patch, hasBackend), hasBackend);
@@ -496,7 +563,18 @@ export class SettingsManager {
       if (!Array.isArray(req.targets) || !req.targets.length) throw new SettingsError("缺少重置目标");
       targets = req.targets;
     }
-    const current = { models:this.getModels(),memory:this.getMemory(),general:this.getGeneral(), chat:this.getChat(), security:this.getSecurity(), ui:this.getUi() };
+    const current = {
+      agents: this.getAgents(),
+      projects: this.getProjects(),
+      git: this.getGit(),
+      webSearch: this.getWebSearch(),
+      models: this.getModels(),
+      memory: this.getMemory(),
+      general: this.getGeneral(),
+      chat: this.getChat(),
+      security: this.getSecurity(),
+      ui: this.getUi(),
+    };
     const reset = new Set<SettingsNamespace>();
     for (const target of targets) {
       if (!isRecord(target) || typeof target.namespace !== "string" || !Object.hasOwn(SETTINGS_DEFAULTS,target.namespace))

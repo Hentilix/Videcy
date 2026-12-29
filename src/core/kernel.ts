@@ -117,7 +117,7 @@ function normalizePluginRoute(pluginName: string, route: PluginRoute): Registere
     pluginName,
     method,
     path: normalizedPath,
-    fullPath: `/api/ext/${pluginName}${normalizedPath}`,
+    fullPath: `/api/ext/${pluginName === "user:local-skills" || pluginName === "user:mcp-client" ? pluginName.slice(5) : pluginName}${normalizedPath}`,
     handler: route.handler,
   };
 }
@@ -211,11 +211,30 @@ export function isMutatingTool(name: string) {
   return name.startsWith("mcp__") || ["workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
 }
 
+export function isHighRiskToolCall(name: string, args: unknown) {
+  if (!isPlainObject(args)) return true;
+  if (name === "workspace_run_command")
+    return (
+      typeof args.command !== "string" ||
+      !/^git\s+status(?:\s+(?:-s|-b|--short|--branch|--porcelain))*$/.test(args.command.trim())
+    );
+  if (name === "workspace_write_file")
+    return (
+      typeof args.path !== "string" ||
+      /(^|[\\/])(\.|package\.json$|.*lock(?:\.json)?$|dockerfile$|makefile$|.*\.(?:sh|bat|cmd|ps1|exe)$)/i.test(
+        args.path.trim(),
+      )
+    );
+  return isMutatingTool(name);
+}
+
 interface KernelOptions {
+  getAgentsPolicy?:()=>Pick<import("./types").AgentsSettings,"enabled"|"subAgentsEnabled">;
+  isWorkspaceUntrusted?:(cwd:string)=>boolean;
   hookRunner?:import("./hooks").HookRunner;
   disposeTimeoutMs?: number;
   getRedactionValues?: () => readonly string[];
-  getToolApprovalPolicy?: () => SecuritySettings;
+  getToolApprovalPolicy?: () => Pick<SecuritySettings,"defaultToolMode"|"autoApproveTools">&{highRiskOnly?:boolean};
   requestToolApproval?: (req: { sessionId:string; toolName:string; inputSummary:string; signal:AbortSignal }) => Promise<boolean>;
 }
 
@@ -293,9 +312,10 @@ export class VidecyKernel implements KernelView {
     ) {
       const id = kind + ":" + key;
       const first = !owned.has(id);
+      let active = true;
       if (first) {
         const check = () => {
-          if (registry.has(key)) throw new Error(`Duplicate ${kind}: ${key}`);
+          if (active && registry.has(key)) throw new Error(`Duplicate ${kind}: ${key}`);
         };
         check();
         if (stage && !stage.committed) stage.checks.push(check);
@@ -303,18 +323,24 @@ export class VidecyKernel implements KernelView {
         throw new Error(`Duplicate ${kind}: ${key}`);
       }
       publish(() => {
+        if (!active) return;
         registry.set(key, value);
         owners?.set(key, scope.name);
       });
       if (!first) return;
       owned.add(id);
-      scope.add(() => {
+      const dispose = () => {
+        if (!active) return;
+        active = false;
+        scope.remove(dispose);
         owned.delete(id);
         if (!stage || stage.committed) {
           registry.delete(key);
           owners?.delete(key);
         }
-      });
+      };
+      scope.add(dispose);
+      return dispose;
     }
     return {
       pluginName: scope.name,
@@ -364,7 +390,7 @@ export class VidecyKernel implements KernelView {
           throw new Error("Invalid or duplicate preset: " + preset.id);
         }
         if (preset.model && !preset.backendId) throw new Error("Model requires a backend");
-        register("preset", this.presets, preset.id, preset, this.presetOwners);
+        return register("preset", this.presets, preset.id, preset, this.presetOwners)!;
       },
       registerCommand: (command) => {
         const key = command.name.replace(/^\//, "");
@@ -502,7 +528,7 @@ export class VidecyKernel implements KernelView {
       for (const write of stage.writes) write();
       this.scopes.set(name, scope);
       const status: PluginStatus = {
-        name, filePath, description, dependencies, status: "loaded",
+        name, filePath, description, dependencies, configSchema:plugin.configSchema, status: "loaded",
         loadedAt: Date.now(), disposablesCount: scope.size,
       };
       this.pluginStatuses.set(name, structuredClone(status));
@@ -613,9 +639,14 @@ export class VidecyKernel implements KernelView {
     return Array.from(this.routes.values(), ({ handler: _handler, ...meta }) => ({ ...meta }));
   }
 
+  private teamDisabled() {
+    const policy = this.options.getAgentsPolicy?.();
+    return policy && (!policy.enabled || !policy.subAgentsEnabled);
+  }
   listTools(): ToolMetadata[] {
+    const disabled=this.teamDisabled();
     const enabled=this.getService<MemoryService>("memory")?.isEnabled()!==false;
-    return Array.from(this.tools.values()).filter(t=>enabled||!["memory_search","memory_save","memory_delete"].includes(t.name)).map( ({ execute: _execute, parameters, ...meta }) => ({
+    return Array.from(this.tools.values()).filter(t=>!disabled||!t.name.startsWith("lead_")).filter(t=>enabled||!["memory_search","memory_save","memory_delete"].includes(t.name)).map( ({ execute: _execute, parameters, ...meta }) => ({
       ...meta,
       parameters: structuredClone(parameters),
     }));
@@ -635,6 +666,7 @@ export class VidecyKernel implements KernelView {
       if (memory?.isEnabled() === false) return {output:"长期记忆已禁用", isError:true};
       if (memory?.isIsolated(ctx.sessionId)) return {output:"隔离上下文禁止访问长期记忆", isError:true};
     };
+    if (name.startsWith("lead_") && this.teamDisabled()) return { output: "团队已禁用", isError: true };
     const denied = memoryDenied();
     if (denied) return denied;
     const normalizedArgs = args === undefined ? {} : args;
@@ -643,9 +675,16 @@ export class VidecyKernel implements KernelView {
     }
 
     const policy = isMutatingTool(name) && this.options.getToolApprovalPolicy?.();
-    const needsApproval = policy && policy.defaultToolMode === "ask" && !policy.autoApproveTools;
+    const needsApproval =
+      isMutatingTool(name) &&
+      (this.options.isWorkspaceUntrusted?.(ctx.cwd) ||
+        (policy &&
+          policy.defaultToolMode === "ask" &&
+          !policy.autoApproveTools &&
+          (!policy.highRiskOnly || isHighRiskToolCall(name, normalizedArgs))));
     // Detach approval and execution from caller-owned data. Keep cancellation live.
-    const executionArgs = needsApproval ? structuredClone(normalizedArgs) : normalizedArgs;
+    const executionArgs =
+      needsApproval || (policy && policy.highRiskOnly) ? structuredClone(normalizedArgs) : normalizedArgs;
     if (needsApproval) {
       ctx = { ...ctx };
       const secrets = this.getRedactionValues();

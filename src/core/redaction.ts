@@ -155,3 +155,8 @@ export function redactToolFields<T extends { id: string; name: string; input?: u
     ...(typeof tool.output === "string" && {output:redactToolOutput(tool.output, secrets)}),
   };
 }
+
+// Only registered routing IDs may share a substring with a secret.
+export function publicBackendId(id: string, values: readonly string[], hasBackend: (id: string) => boolean) {
+  return hasBackend(id) && !values.includes(id) ? id : redactText(id, values);
+}

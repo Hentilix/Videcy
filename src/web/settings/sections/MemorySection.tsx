@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import type { SettingsModalProps } from "../../SettingsModal";
-import { type Ask, resource, changedFields, SettingToggle, SettingNumber } from "../controls";
+import { type Ask, resource, changedFields, SettingText, SettingToggle, SettingNumber } from "../controls";
 import type { MemoryRecord } from "../../../core/types";
 type SectionProps = Pick<SettingsModalProps, "activeWorkspace" | "activeSessionId" | "onResourceWrite"> & {
   ask: Ask;
@@ -92,6 +92,7 @@ export function MemorySection({ ask, activeWorkspace, submit, revision, setLoade
     });
   return (
     <>
+      <SettingText id="memory.source" hint="builtin 或 mcp:服务器名" />
       <SettingToggle id="memory.enabled" />
       <SettingToggle id="memory.autoRetrieve" />
       <SettingNumber id="memory.maxRetrievedMemories" min={1} max={20} step={1} />

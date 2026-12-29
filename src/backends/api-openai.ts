@@ -10,6 +10,7 @@ export interface OpenAiCompatConfig extends ProviderDescriptor {
   kernel?: KernelView;
   getRedactionValues?: () => readonly string[];
   maxToolRounds?: number;
+  resolveMaxToolRounds?:()=>number;
   selectTools?:(req:RunRequest,prompt:string,signal:AbortSignal)=>Promise<string|undefined>;
 }
 
@@ -154,7 +155,7 @@ export async function fetchProviderModels(
 }
 
 export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBackend {
-  const maxToolRounds =
+  const defaultMaxToolRounds =
     typeof config.maxToolRounds === "number" && Number.isFinite(config.maxToolRounds) && config.maxToolRounds >= 0
       ? Math.floor(config.maxToolRounds)
       : 8;
@@ -226,17 +227,27 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       const stream = (utility ? prefs : chat)?.streamResponse ?? true;
       const allowTools = !optimizing && options?.capabilities?.tools !== false;
       // In all mode a tool may install more tools during this very turn.
+      const tools = () =>
+        (config.kernel?.listTools() ?? []).filter((tool) => {
+          if (!req.allowedMcpServers || !tool.name.startsWith("mcp__")) return true;
+          const mcp = config.kernel?.getService<import("../../plugins/mcp-client").McpService>("mcp");
+          const owner = mcp?.toolServer?.(tool.name);
+          return owner
+            ? req.allowedMcpServers.includes(owner)
+            : req.allowedMcpServers.includes(tool.name.split("__")[1]);
+        });
       const selected = !allowTools
         ? []
         : !chat || chat.defaultToolSelection === "all"
           ? undefined
           : await resolveToolsForRequest(
-              config.kernel?.listTools() ?? [],
+              tools(),
               chat,
               req,
               config.selectTools ? (prompt, signal) => config.selectTools!(req, prompt, signal) : undefined,
             );
       for (let round = 0; ; round++) {
+        const maxToolRounds = Math.min(32, config.resolveMaxToolRounds?.() ?? defaultMaxToolRounds);
         if (req.signal.aborted) {
           emit({ type: "done", finishReason: "aborted" });
           return;
@@ -258,7 +269,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           }
         }
 
-        const availableTools = selected ?? config.kernel?.listTools() ?? [];
+        const availableTools = selected ?? tools();
         const extra = { ...options?.extraBody };
         for (const k of [
           "tools",
@@ -483,7 +494,15 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         }
 
         if (optimizing) throw new Error("提示词优化不能调用工具");
-        if((chat?.defaultToolSelection==="none"||options?.capabilities?.tools===false||chat?.defaultToolSelection==="auto"||anthropic)&&pendingToolCalls.some(tc=>!availableTools.some(t=>t.name===tc.name)))throw new Error("Tool not selected");
+        if (
+          (req.allowedMcpServers !== undefined ||
+            chat?.defaultToolSelection === "none" ||
+            options?.capabilities?.tools === false ||
+            chat?.defaultToolSelection === "auto" ||
+            anthropic) &&
+          pendingToolCalls.some((tc) => !availableTools.some((t) => t.name === tc.name))
+        )
+          throw new Error("Tool not selected");
         if (round >= maxToolRounds) {
           emit({ type: "error", message: `Exceeded max tool rounds (${maxToolRounds})` });
           emit({ type: "done", finishReason: "max_tool_rounds" });

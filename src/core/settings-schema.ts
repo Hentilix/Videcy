@@ -1,4 +1,8 @@
 import type {
+  AgentsSettings,
+  ProjectsSettings,
+  GitSettings,
+  WebSearchSettings,
   MemorySettings,
   ModelsSettings,
   GeneralSettings,
@@ -54,10 +58,18 @@ export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
   acpIdleSleepEnabled: true,
   acpIdleTimeoutMinutes: 10,
   acpMaxIdleSessions: 4,
+  defaultSkillSelection: "explicit",
+  listUnpickedSkills: true,
+  skillModel: "",
+  codexEphemeralScheduled: false,
   codexEphemeralChats: false,
 };
 export const DEFAULT_UI_SETTINGS: UiSettings = { chatWidth: "narrow", toolCardDefaultExpand: "auto" };
-export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = { defaultToolMode: "auto", autoApproveTools: false };
+export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
+  defaultToolMode: "auto",
+  highRiskOnly: false,
+  autoApproveTools: false,
+};
 export const DEFAULT_MODELS_SETTINGS: ModelsSettings = {
   toolModel: "",
   toolModelReasoning: "default",
@@ -69,9 +81,47 @@ export const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
   enabled: true,
   autoRetrieve: true,
   maxRetrievedMemories: 8,
+  source: "builtin",
   maxChars: 2400,
 };
+export const DEFAULT_AGENTS_SETTINGS: AgentsSettings = {
+  enabled: true,
+  subAgentsEnabled: true,
+  maxToolRounds: 8,
+  maxWorkersPerLead: 8,
+  workerReasoningEffort: "inherit",
+  codingAgentBackendId: "",
+  externalEditor: "auto",
+};
+export const DEFAULT_PROJECTS_SETTINGS: ProjectsSettings = {
+  autoWorktree: false,
+  autoCleanWorktrees: false,
+  defaultCwd: "",
+  worktreesDir: "",
+  showTemporaryProjects: true,
+};
+export const DEFAULT_GIT_SETTINGS: GitSettings = {
+  commitMessageLanguage: "zh",
+  commitInstructions: "",
+  defaultRemote: "origin",
+  defaultBaseBranch: "HEAD",
+  branchPrefix: "videcy/",
+  pushAfterCommit: false,
+  appendVidecyBadge: false,
+  ignoreMode: "exclude",
+};
+export const DEFAULT_WEBSEARCH_SETTINGS: WebSearchSettings = {
+  engine: "duckduckgo",
+  apiKeySecret: "",
+  mcpServer: "",
+  mcpTool: "",
+};
 export const SETTINGS_DEFAULTS = {
+  agents: DEFAULT_AGENTS_SETTINGS,
+  projects: DEFAULT_PROJECTS_SETTINGS,
+  git: DEFAULT_GIT_SETTINGS,
+  webSearch: DEFAULT_WEBSEARCH_SETTINGS,
+
   models: DEFAULT_MODELS_SETTINGS,
   memory: DEFAULT_MEMORY_SETTINGS,
   general: DEFAULT_GENERAL_SETTINGS,
@@ -125,10 +175,54 @@ export const validateModelsPatch = validator<ModelsSettings>({
   autoUpdateTitle: bool,
   visionFallbackModel: spec,
 });
+const plain = (v: unknown): v is string => typeof v === "string" && !/[\x00]/.test(v);
+const bytes = (v: string) => new TextEncoder().encode(v).length;
+export function isValidGitRef(v: unknown, max = 200): v is string {
+  return (
+    plain(v) &&
+    bytes(v) <= max &&
+    /^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u.test(v) &&
+    !v.includes("..") &&
+    v.split("/").every((p) => !!p && !p.startsWith(".") && !p.endsWith(".lock") && !p.endsWith("."))
+  );
+}
+export const validateAgentsPatch = validator<AgentsSettings>({
+  enabled: bool,
+  subAgentsEnabled: bool,
+  maxToolRounds: integer(1, 32),
+  maxWorkersPerLead: integer(1, 16),
+  workerReasoningEffort: oneOf("inherit", "low", "medium", "high"),
+  codingAgentBackendId: plain,
+  externalEditor: (v) => plain(v) && !!v.trim() && !/[;&`$|<>\r\n]/.test(v) && !v.startsWith("-"),
+});
+export const validateProjectsPatch = validator<ProjectsSettings>({
+  autoWorktree: bool,
+  autoCleanWorktrees: bool,
+  defaultCwd: plain,
+  worktreesDir: plain,
+  showTemporaryProjects: bool,
+});
+export const validateGitPatch = validator<GitSettings>({
+  commitMessageLanguage: oneOf("zh", "en", "zh-TW", "ja", "ko"),
+  commitInstructions: (v) => plain(v) && v.length <= 4000,
+  defaultRemote: (v) => isValidGitRef(v, 100) && !v.includes("/"),
+  defaultBaseBranch: (v) => isValidGitRef(v),
+  branchPrefix: (v) => plain(v) && bytes(v) <= 99 && isValidGitRef(v + "x"),
+  pushAfterCommit: bool,
+  appendVidecyBadge: bool,
+  ignoreMode: oneOf("exclude", "gitignore", "off"),
+});
+export const validateWebSearchPatch = validator<WebSearchSettings>({
+  engine: oneOf("duckduckgo", "tavily", "brave", "serper", "mcp"),
+  apiKeySecret: (v) => plain(v) && (!v || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)),
+  mcpServer: plain,
+  mcpTool: plain,
+});
 export const validateMemoryPatch = validator<MemorySettings>({
   enabled: bool,
   autoRetrieve: bool,
   maxRetrievedMemories: integer(1, 20),
+  source: (v) => plain(v) && /^(builtin|mcp:[a-zA-Z0-9_.-]+)$/.test(v),
   maxChars: integer(200, 12000),
 });
 export const validateChatPatch = validator<ChatSettings>({
@@ -157,6 +251,10 @@ export const validateChatPatch = validator<ChatSettings>({
   acpIdleSleepEnabled: bool,
   acpIdleTimeoutMinutes: integer(1, 1440),
   acpMaxIdleSessions: integer(1, 32),
+  defaultSkillSelection: oneOf("explicit", "auto", "all", "none"),
+  listUnpickedSkills: bool,
+  skillModel: spec,
+  codexEphemeralScheduled: bool,
   codexEphemeralChats: bool,
   sendShortcut: oneOf("enter", "mod+enter"),
 });
@@ -166,6 +264,7 @@ export const validateUiPatch = validator<UiSettings>({
 });
 export const validateSecurityPatch = validator<SecuritySettings>({
   defaultToolMode: oneOf("ask", "auto", "bypass"),
+  highRiskOnly: bool,
   autoApproveTools: bool,
 });
 export const decodeGeneral = (v: unknown) => ({ ...DEFAULT_GENERAL_SETTINGS, ...validateGeneralPatch(v) });
@@ -182,6 +281,14 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
 }
 
 export type SettingsTab =
+  | "agents"
+  | "projects"
+  | "skills"
+  | "mcp"
+  | "scheduler"
+  | "plugins"
+  | "webSearch"
+  | "git"
   | "general"
   | "chat"
   | "appearance"
@@ -199,6 +306,44 @@ export interface SettingItemMeta {
   label: string;
 }
 export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
+  { id: "agents.enabled", tab: "agents", label: "启用智能体团队" },
+  { id: "agents.subAgentsEnabled", tab: "agents", label: "启用子智能体" },
+  { id: "agents.maxToolRounds", tab: "agents", label: "单轮工具步数" },
+  { id: "agents.maxWorkersPerLead", tab: "agents", label: "每位Lead的Worker上限" },
+  { id: "agents.workerReasoningEffort", tab: "agents", label: "Worker推理强度" },
+  { id: "agents.codingAgentBackendId", tab: "agents", label: "编程智能体后端" },
+  { id: "agents.externalEditor", tab: "agents", label: "外部编辑器" },
+  { id: "projects.autoWorktree", tab: "projects", label: "自动创建Worktree" },
+  { id: "projects.autoCleanWorktrees", tab: "projects", label: "自动清理Worktree" },
+  { id: "projects.defaultCwd", tab: "projects", label: "默认聊天目录" },
+  { id: "projects.worktreesDir", tab: "projects", label: "Worktree目录" },
+  { id: "projects.showTemporaryProjects", tab: "projects", label: "显示临时项目" },
+  { id: "git.commitMessageLanguage", tab: "git", label: "Git提交信息语言" },
+  { id: "git.commitInstructions", tab: "git", label: "Git提交信息指令" },
+  { id: "git.defaultRemote", tab: "git", label: "Git默认远程" },
+  { id: "git.defaultBaseBranch", tab: "git", label: "Git默认基础分支" },
+  { id: "git.branchPrefix", tab: "git", label: "Git分支前缀" },
+  { id: "git.pushAfterCommit", tab: "git", label: "Git提交后自动推送" },
+  { id: "git.appendVidecyBadge", tab: "git", label: "Videcy署名徽章" },
+  { id: "git.ignoreMode", tab: "git", label: "Git快照忽略规则" },
+  { id: "webSearch.engine", tab: "webSearch", label: "网络搜索引擎" },
+  { id: "webSearch.apiKeySecret", tab: "webSearch", label: "搜索密钥名称" },
+  { id: "webSearch.mcpServer", tab: "webSearch", label: "MCP搜索服务器" },
+  { id: "webSearch.mcpTool", tab: "webSearch", label: "MCP搜索工具" },
+  { id: "agents", tab: "agents", label: "智能体团队 专家花名册" },
+  { id: "projects", tab: "projects", label: "项目 置顶引用" },
+  { id: "skills", tab: "skills", label: "技能 目录 同步外部CLI" },
+  { id: "mcp", tab: "mcp", label: "MCP 服务器 模板" },
+  { id: "scheduler", tab: "scheduler", label: "定时任务 调度" },
+  { id: "plugins", tab: "plugins", label: "插件 Plugin Studio" },
+  { id: "webSearch", tab: "webSearch", label: "网络搜索" },
+  { id: "git", tab: "git", label: "Git" },
+  { id: "security.highRiskOnly", tab: "general", label: "仅询问高危命令" },
+  { id: "chat.skillModel", tab: "chat", label: "技能模型" },
+  { id: "chat.listUnpickedSkills", tab: "chat", label: "列出未选中技能" },
+  { id: "chat.defaultSkillSelection", tab: "chat", label: "默认技能选择" },
+  { id: "chat.codexEphemeralScheduled", tab: "chat", label: "Codex定时任务临时会话" },
+  { id: "memory.source", tab: "memory", label: "记忆来源" },
   { id: "general.defaultBackendId", tab: "general", label: "默认后端" },
   { id: "security.defaultToolMode", tab: "general", label: "工具权限模式" },
   { id: "security.autoApproveTools", tab: "general", label: "自动批准工具" },

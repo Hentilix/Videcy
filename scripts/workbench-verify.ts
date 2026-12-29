@@ -2812,15 +2812,94 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 11);
+    assert.equal(all("[data-settings-tab]").length, 19);
+    assert.equal(all(".settings-nav-more [data-settings-tab]").length,8);
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
+    for (const label of ["Git","网络搜索","插件"]) {
+      await fill(search,label);
+      await wait(()=>get<HTMLDetailsElement>(".settings-nav-more").open&&document.querySelector("[data-setting-result]"),label);
+      singleDialog();
+    }
     await fill(search,"温度");
     assert.ok(document.querySelector('[data-setting-result="chat.temperature"]'));
     await fill(search,"zzz-none");
     assert.match(get(".settings-body").textContent!,/未找到/);
     key(search,"Escape");
     await wait(()=>get<HTMLInputElement>(search).value==="" && document.querySelector(modal),"clear search first");
+    const skillsRoot = await mkdtemp(resolve(tmpdir(), "videcy-skills-ui-"));
+    try {
+      await Bun.write(resolve(skillsRoot, "phase-three/SKILL.md"), "offline skill");
+      await settingsApp.pluginHost.setPluginConfig("user:local-skills", { dirs: [skillsRoot] });
+      const fixture = async (path: string, body: object) => {
+        const res = await settingsApp.fetch(
+          new Request("http://localhost/api/" + path, { method: "POST", body: JSON.stringify(body) }),
+        );
+        assert.equal(res.status, 201, path);
+      };
+      await fixture("projects", { name: "离线项目", path: skillsRoot });
+      await fixture("ext/scheduler/jobs", {
+        sessionId: settingsApp.store.listSessions()[0]!.id,
+        name: "离线任务",
+        prompt: "demo",
+        intervalSeconds: 600,
+        enabled: false,
+      });
+      for (const [page, label] of [
+        ["agents", "独立评审"],
+        ["projects", "注册项目"],
+        ["projects", "离线项目"],
+        ["skills", "phase-three"],
+        ["mcp", "添加服务器"],
+        ["mcp", "JSON 导入"],
+        ["mcp", "filesystem"],
+        ["plugins", "配置"],
+        ["scheduler", "新建任务"],
+        ["scheduler", "离线任务"],
+        ["git", ""],
+        ["webSearch", ""],
+      ]) {
+        await tab(page);
+        singleDialog();
+        if (!label) {
+          assert.ok(document.querySelector(".settings-body [data-setting]"));
+          continue;
+        }
+        if (label === "filesystem")
+          all(".settings-body button")
+            .find((b) => b.textContent === "常用模板")!
+            .click();
+        if (page === "plugins") await fill('.settings-body input[placeholder="搜索插件"]', "user:local-skills");
+        const button = () => all(".settings-body button").find((b) => b.textContent?.trim() === label);
+        await wait(button, "Phase 3 " + label);
+        button()!.click();
+        await wait(() => document.querySelector("[data-breadcrumb]"), "breadcrumb " + label);
+        singleDialog();
+        if (label === "filesystem") assert.equal(get<HTMLInputElement>(".settings-body input").value, "filesystem");
+        if (page === "plugins") {
+          assert.deepEqual(
+            JSON.parse(get<HTMLTextAreaElement>('.settings-body textarea[aria-label="配置 JSON"]').value).dirs,
+            [skillsRoot],
+          );
+          assert.equal(get<HTMLTextAreaElement>(".settings-body .setting-row textarea").value, skillsRoot);
+        }
+        await backLevel();
+      }
+      await tab("agents");
+      await wait(() => all(".settings-body button").some((b) => b.textContent === "删除"), "expert list");
+      all(".settings-body button")
+        .find((b) => b.textContent === "删除")!
+        .click();
+      await wait(() => document.querySelector(".inline-confirm"), "inline preset deletion");
+      singleDialog();
+      key(modal, "Escape");
+      await wait(() => !document.querySelector(".inline-confirm"), "dismiss deletion");
+      singleDialog();
+      console.log("PASS · Phase 3 · 19 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
+    } finally {
+      await settingsApp.pluginHost.setPluginConfig("user:local-skills", {});
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
     await tab("appearance");
     assert.deepEqual(all('select[name="fontSize"] option').map(node=>node.textContent),["小 · 14px","中 · 15px","大 · 16px"]);
     assert.equal(document.documentElement.getAttribute("data-theme"), "dark");

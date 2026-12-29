@@ -1,7 +1,9 @@
-import { readdir, readFile } from "node:fs/promises";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, sep, relative, isAbsolute } from "node:path";
+import { rm, rename, writeFile, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { VidecyPlugin } from "../src/core/types";
+import type { RuntimeService, SecretsService, VidecyPlugin } from "../src/core/types";
 
 const validName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -44,7 +46,14 @@ function skipUnreadable(error: NodeJS.ErrnoException) {
 export default {
   name: "user:local-skills",
   description: "Discover local SKILL.md files and inject instructions on $skill references.",
+  configSchema: [
+    { key: "dirs", label: "外部目录", type: "string[]" },
+    { key: "disabledSkills", label: "禁用技能", type: "string[]" },
+  ],
   setup(ctx) {
+    const runtime = ctx.kernel.getService<RuntimeService>("runtime");
+    const disabled = new Set(ctx.getConfig<{ disabledSkills?: string[] }>().disabledSkills);
+
     const { dirs } = ctx.getConfig<{ dirs?: unknown }>();
     async function scan(cwd: string) {
       const roots = new Set([resolve(cwd, ".videcy/skills")]);
@@ -72,6 +81,117 @@ export default {
       return {roots, skills};
     }
 
+    const denied = () => Response.json({ error: "不允许访问该目录" }, { status: 403 });
+    function inside(base: string, path: string) {
+      const rel = relative(base, path);
+      return !!rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+    }
+    function directory(base: string, path: string, create: boolean) {
+      if (!inside(base, path)) return false;
+      let dir = base;
+      for (const part of relative(base, path).split(sep)) {
+        dir = join(dir, part);
+        if (create && !lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir);
+        if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
+      }
+      return true;
+    }
+    for (const action of ["list", "detail", "delete", "open-folder", "sync-external"]) {
+      const method = action === "list" || action === "detail" ? "GET" : "POST";
+      ctx.registerRoute({
+        method,
+        path: "/" + action,
+        async handler(route) {
+          const args =
+            method === "GET"
+              ? Object.fromEntries(route.url.searchParams)
+              : ((await route.req.json().catch((error) => {
+                  if (error instanceof SyntaxError) return null;
+                  throw error;
+                })) as Record<string, unknown> | null);
+          if (!args || typeof args !== "object" || Array.isArray(args))
+            return Response.json({ error: "参数无效" }, { status: 400 });
+          const workspace = args.sessionId ? route.resolveSessionCwd(String(args.sessionId)) : route.cwd;
+          if (!workspace) return denied();
+          const cwd = realpathSync(workspace);
+          const root = join(cwd, ".videcy/skills");
+          const { skills } = await scan(cwd);
+          const secrets = ctx.kernel.getService<SecretsService>("secrets")?.getRedactionValues() ?? [];
+          const reply = (data: unknown) =>
+            Response.json(
+              JSON.parse(
+                JSON.stringify(data, (_, v) =>
+                  typeof v === "string" ? secrets.reduce((s, key) => s.replaceAll(key, "[REDACTED]"), v) : v,
+                ),
+              ),
+            );
+          const list = [...skills.values()].map((s) => ({
+            ...s,
+            source: inside(root, s.path) ? "workspace" : "external",
+            enabled: !disabled.has(s.name),
+          }));
+          const skill = list.find((s) => s.name === args.name);
+          if (action === "list")
+            return reply({
+              skills: list
+                .filter((s) =>
+                  (s.name + " " + s.description).toLowerCase().includes(String(args.q ?? "").toLowerCase()),
+                )
+                .map(({ body, ...s }) => s),
+            });
+          if (action === "open-folder") {
+            if (!directory(cwd, root, true)) return denied();
+            if (args.dryRun !== true && process.env.VIDECY_NO_OPEN !== "1")
+              Bun.spawn([
+                process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open",
+                root,
+              ]).unref();
+            return reply({ path: root });
+          }
+          if (action === "sync-external") {
+            const { target } = args;
+            if (
+              typeof target !== "string" ||
+              !target.trim() ||
+              target.includes("\0") ||
+              target.split(/[\\/]/).includes("..")
+            )
+              return denied();
+            const dest = target.startsWith("~/") ? resolve(homedir(), target.slice(2)) : resolve(cwd, target);
+            const base = [cwd, homedir()].find((b) => inside(b, dest));
+            if (!base || !directory(base, dest, true)) return denied();
+            const synced: string[] = [];
+            for (const s of list) {
+              if (s.source !== "workspace" || !s.enabled) continue;
+              const to = join(dest, s.name),
+                file = join(to, "SKILL.md");
+              if (
+                !directory(cwd, dirname(s.path), false) ||
+                !lstatSync(s.path).isFile() ||
+                !directory(base, to, true) ||
+                lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+              )
+                return denied();
+              const tmp = join(to, crypto.randomUUID());
+              await writeFile(tmp, await readFile(s.path), { flag: "wx" });
+              await rename(tmp, file);
+              synced.push(s.name);
+            }
+            return reply({ synced });
+          }
+          if (!skill) return Response.json({ error: "技能不存在" }, { status: 404 });
+          if (action === "detail") return reply({ ...skill, sourceText: await readFile(skill.path, "utf8") });
+          if (
+            skill.source !== "workspace" ||
+            !directory(cwd, dirname(skill.path), false) ||
+            !lstatSync(skill.path).isFile()
+          )
+            return denied();
+          await rm(dirname(skill.path), { recursive: true });
+          return Response.json({ ok: true });
+        },
+      });
+    }
     ctx.registerCommand({
       name: "skills",
       description: "List local skills available in this workspace",
@@ -96,15 +216,54 @@ export default {
     });
 
     ctx.onBeforeRun(async ({request, metadata}) => {
-      if (!request.prompt.includes("$")) return;
+      const chat=runtime?.settings?.getChat();
+      const mode=chat?.defaultSkillSelection??"explicit";
+      if(mode==="none"||mode==="explicit"&&!request.prompt.includes("$"))return;
       const {skills} = await scan(request.cwd);
+      for(const key of disabled)skills.delete(key);
       const matched = new Set<NonNullable<ReturnType<typeof parseSkill>>>();
       for (const [, token] of request.prompt.matchAll(/(?:^|[^\w$])\$([A-Za-z0-9][A-Za-z0-9._-]*)/g)) {
         const skill = skills.get(token) ?? (token.endsWith(".") ? skills.get(token.slice(0, -1)) : undefined);
         if (!skill || /^\d+$/.test(skill.name) || /^[A-Z][A-Z0-9_]*$/.test(skill.name)) continue;
         matched.add(skill);
       }
+      if (mode === "all") for (const skill of skills.values()) matched.add(skill);
+      if (mode === "auto" && skills.size) {
+        const spec = chat?.skillModel || runtime?.settings?.getModels().toolModel;
+        if (spec && runtime?.runUtilityTurn) {
+          const selected = await runtime.runUtilityTurn(
+            spec,
+            request,
+            "选择相关技能，回答技能名 JSON 数组。",
+            JSON.stringify({
+              prompt: request.prompt,
+              skills: [...skills.values()].map(({ name, description }) => ({ name, description })),
+            }),
+            request.signal,
+          );
+          const names = JSON.parse(selected);
+          if (!Array.isArray(names)) throw Error("技能模型返回格式无效");
+          for (const name of names) {
+            const s = skills.get(name);
+            if (s) matched.add(s);
+          }
+        } else {
+          const terms = request.prompt.toLowerCase().match(/[\p{L}\p{N}_-]{2,}/gu) ?? [];
+          for (const s of skills.values())
+            if (
+              request.prompt.toLowerCase().includes(s.name.toLowerCase()) ||
+              terms.some((t) => s.description.toLowerCase().includes(t))
+            )
+              matched.add(s);
+        }
+        const rest = [...skills.values()].filter((s) => !matched.has(s));
+        if (chat?.listUnpickedSkills && rest.length) {
+          const block = "<available_skills>\n" + rest.map((s) => s.name).join("\n") + "\n</available_skills>";
+          request.systemPrompt = [request.systemPrompt, block].filter(Boolean).join("\n\n");
+        }
+      }
       if (!matched.size) return;
+
       const blocks = [...matched].map(s => '<skill name="' + s.name + '">\n' + s.body + "\n</skill>");
       request.systemPrompt = [request.systemPrompt, ...blocks].filter(Boolean).join("\n\n");
       metadata.injectedSkills = [...matched].map(s => s.name);

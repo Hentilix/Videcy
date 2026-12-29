@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from "node:fs";
+import { lstatSync, watch, type FSWatcher } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
@@ -8,15 +8,46 @@ import type { SessionStore } from "./store";
 import { PluginScope, toSafeError, VidecyKernel } from "./kernel";
 import { isPathInside } from "./process";
 
+export const BUILTIN_PLUGIN_FILES = new Set([
+  "agent-presets.ts",
+  "lead-mode.ts",
+  "local-skills.ts",
+  "mcp-client.ts",
+  "memory.ts",
+  "multi-opinion.ts",
+  "plugin-forge.ts",
+  "scheduler.ts",
+  "slash-commands.ts",
+  "smart-router.ts",
+  "system-prompt.ts",
+  "web-tools.ts",
+  "workspace-artifacts.ts",
+  "workspace-runner.ts",
+  "workspace-tools.ts",
+  "workspace-widget.ts",
+]);
+
 const VALID_EXTS = new Set([".ts", ".js", ".mts", ".mjs"]);
 
 export class PluginHostError extends Error {
-  constructor(public readonly status: 400 | 404 | 503, message: string) {
+  constructor(public readonly status: 400 | 403 | 404 | 503, message: string) {
     super(message);
   }
 }
 
+function writablePluginName(filename: string) {
+  const name = basename(filename);
+  if (BUILTIN_PLUGIN_FILES.has(name.trim().toLowerCase())) throw new PluginHostError(403, "内置插件已保护");
+  return name;
+}
+
 type Config = Record<string, unknown>;
+
+function localConfig(name: string, config: Config) {
+  const copy = structuredClone(config);
+  if (name === "user:plugin-forge") delete copy.allowOverwriteBuiltin;
+  return copy;
+}
 
 function isObject(value: unknown): value is Config {
   return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
@@ -50,7 +81,13 @@ function snapshotPlugin(name: string, plugin: VidecyPlugin) {
   if (typeof setup !== "function") throw new Error(`Plugin "${name}" must export setup(ctx)`);
   const deps = Array.isArray(dependencies) ? [...dependencies] : dependencies;
   if (Array.isArray(deps)) Object.freeze(deps);
-  return Object.freeze({name, description, dependencies: deps, setup: setup.bind(plugin)});
+  return Object.freeze({
+    name,
+    description,
+    configSchema: structuredClone(plugin.configSchema),
+    dependencies: deps,
+    setup: setup.bind(plugin),
+  });
 }
 
 async function copyVerifySource(pluginsDir: string, filename: string, source: string, tempRoot: string) {
@@ -175,7 +212,7 @@ export class PluginHost {
     const configs = readSetting(store, "plugins:configs");
     if (isObject(configs)) {
       for (const [name, config] of Object.entries(configs)) {
-        if (localName(name) && isObject(config) && isJson(config)) this.configs.set(name, config);
+        if (localName(name) && isObject(config) && isJson(config)) this.configs.set(name, localConfig(name, config));
       }
     }
   }
@@ -264,7 +301,7 @@ export class PluginHost {
     return this.enqueueOp(async () => {
       const {filePath, status} = this.localPlugin(name);
       if (!isObject(config) || !isJson(config)) throw new PluginHostError(400, "Config must be a JSON object");
-      this.persistConfigs(new Map(this.configs).set(name, structuredClone(config)));
+      this.persistConfigs(new Map(this.configs).set(name, localConfig(name, config)));
       return status?.status === "disabled" ? status : this.reload(filePath);
     });
   }
@@ -587,13 +624,15 @@ export class PluginHost {
   }
 
   private async save(filename: string, source: string, rollbackOnError?: boolean) {
-    const safeName = basename(filename);
+    const safeName = writablePluginName(filename);
     if (!this.isPluginFile(safeName)) {
       throw new Error(`Invalid plugin filename "${safeName}". Must end with .ts or .js.`);
     }
     const fullPath = resolve(this.pluginsDir, safeName);
-    const existed = await Bun.file(fullPath).exists();
-    const backup = existed ? await readFile(fullPath, "utf8") : null;
+    const entry = lstatSync(fullPath, { throwIfNoEntry: false });
+    if (entry && (!entry.isFile() || entry.nlink !== 1))
+      throw new PluginHostError(403, "不能通过链接覆盖插件文件");
+    const backup = entry ? await readFile(fullPath, "utf8") : null;
 
     await writeFile(fullPath, source, "utf8");
     if (this.watcher) this.savedSources.set(fullPath, source);
@@ -626,7 +665,7 @@ export class PluginHost {
 
   deletePlugin(filename: string): Promise<void> {
     return this.enqueueOp(async () => {
-      const fullPath = resolve(this.pluginsDir, basename(filename));
+      const fullPath = resolve(this.pluginsDir, writablePluginName(filename));
       const backup = await Bun.file(fullPath).exists() ? await readFile(fullPath) : null;
       if (backup) await unlink(fullPath);
       try {

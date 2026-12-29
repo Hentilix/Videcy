@@ -179,7 +179,7 @@ async function waitBriefly(promise: Promise<unknown>, ms: number) {
 type PoolPolicy = Pick<
   ChatSettings,
   "acpIdleSleepEnabled" | "acpIdleTimeoutMinutes" | "acpMaxIdleSessions" | "codexEphemeralChats"
->;
+> & { codexEphemeralScheduled?: boolean };
 type IdleAgent = {
   resume: (req: RunRequest, emit: Emit) => Promise<void>;
   kill: () => Promise<void>;
@@ -251,7 +251,8 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
       if (config.enabled === false || disposed) throw new Error("ACP provider disabled");
       const policy = config.resolvePoolPolicy?.();
       const ephemeral =
-        policy?.codexEphemeralChats && (id === "acp:codex" || /(^|[\\/])codex-acp(\.exe)?$/.test(command));
+        (req.scheduled ? policy?.codexEphemeralScheduled : policy?.codexEphemeralChats) &&
+        (id === "acp:codex" || /(^|[\\/])codex-acp(\.exe)?$/.test(command));
       const pooled = policy && !config.probe && !ephemeral && !/^(sidechat|optimize|utility):/.test(req.sessionId);
       const key = [id, req.sessionId, cwd].join("\0");
       const idle = pooled && pool.take(key);

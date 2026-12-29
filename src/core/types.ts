@@ -366,15 +366,11 @@ export interface BoardCardDispatchResult {
   run: SpawnWorkerResult["run"];
 }
 
-export interface AgentPreset {
-  id: string;
-  name: string;
-  instructions: string;
-  backendId?: string;
-  model?: string;
-}
+
 
 export interface RunRequest {
+  scheduled?: boolean;
+  allowedMcpServers?: string[];
   reasoningEffort?: ReasoningEffort;
   attachments?: ImageAttachment[];
   presetId?: string;
@@ -498,6 +494,8 @@ export interface ToolMetadata {
 export type Disposable = () => void | Promise<void>;
 
 export interface PluginStatus {
+  protected?: boolean;
+  configSchema?: PluginConfigFieldSchema[];
   name: string;
   filePath?: string;
   description?: string;
@@ -546,6 +544,21 @@ export interface PluginHostService {
 }
 
 export interface RuntimeService {
+  allowsMcp?(name: string): boolean;
+  readonly settings?: Pick<
+    import("./settings").SettingsManager,
+    "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
+  >;
+  runUtilityTurn?(
+    spec: string,
+    session: Pick<SessionRecord, "backendId" | "model" | "cwd">,
+    systemPrompt: string,
+    prompt: string,
+    signal: AbortSignal,
+  ): Promise<string>;
+  createSession?(
+    input: Pick<SessionRecord, "backendId" | "model" | "cwd" | "title" | "isolated" | "reasoningEffort">,
+  ): SessionRecord;
   readonly cwd: string;
   /** options.dbPath === ":memory:" 时为 undefined；否则为 dirname(resolve(options.dbPath)) */
   readonly dataDir?: string;
@@ -554,6 +567,9 @@ export interface RuntimeService {
   parseCompactArgs: typeof import("./context").parseCompactArgs;
   compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult | Promise<CompactSessionServiceResult>;
   submitTurn(input: {
+    scheduled?: boolean;
+    allowedMcpServers?: string[];
+    reasoningEffort?: ReasoningEffort;
     attachments?: ImageAttachment[];
     sessionId: string;
     prompt: string;
@@ -600,7 +616,7 @@ export interface PluginContext {
   getConfig<T = Record<string, unknown>>(): T;
   effect(fn: () => Disposable | void): void;
   registerBackend(backend: AgentBackend): Disposable;
-  registerPreset(preset: AgentPreset): void;
+  registerPreset(preset: AgentPreset): Disposable;
   registerCommand(command: SlashCommand): void;
   registerWidget(widget: PluginWidget): void;
   registerRoute(route: PluginRoute): void;
@@ -613,6 +629,7 @@ export interface PluginContext {
 }
 
 export interface VidecyPlugin {
+  configSchema?: PluginConfigFieldSchema[];
   name: string;
   description?: string;
   dependencies?: string[];
@@ -702,7 +719,112 @@ export type DefaultReasoningEffort = "lastUsed" | "default" | ReasoningEffort;
 export type FollowUpBehavior = "queue" | "steer";
 export type SendShortcut = "enter" | "mod+enter";
 export type ToolPermissionMode = "ask" | "auto" | "bypass";
-export type SettingsNamespace = "general" | "chat" | "ui" | "security" | "models" | "memory";
+
+export type SettingsNamespace =
+  "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch";
+
+export type SkillSelectionMode = "explicit" | "auto" | "all" | "none";
+export type WorkerReasoningPolicy = "inherit" | ReasoningEffort;
+export type WebSearchEngine = "duckduckgo" | "tavily" | "brave" | "serper" | "mcp";
+export type CommitMessageLanguage = "en" | "zh" | "zh-TW" | "ja" | "ko";
+export type GitIgnoreMode = "exclude" | "gitignore" | "off";
+
+// 新增 4 个命名空间配置
+export interface AgentsSettings {
+  enabled: boolean; // AGT-01, default true
+  subAgentsEnabled: boolean; // AGT-03, default true
+  maxToolRounds: number; // AGT-04, int 1..32, default 8
+  maxWorkersPerLead: number; // AGT-04, int 1..16, default 8
+  workerReasoningEffort: WorkerReasoningPolicy; // AGT-05, default "inherit"
+  codingAgentBackendId: string; // AGT-06, default ""
+  externalEditor: string; // AGT-07, default "auto"
+}
+export interface ProjectsSettings {
+  autoWorktree: boolean; // PRJ-03, default false
+  autoCleanWorktrees: boolean; // PRJ-04, default false
+  defaultCwd: string; // PRJ-05, default ""
+  worktreesDir: string; // PRJ-05, default ""
+  showTemporaryProjects: boolean; // PRJ-01, default true
+}
+export interface GitSettings {
+  commitMessageLanguage: CommitMessageLanguage; // GIT-01, default "zh"
+  commitInstructions: string; // GIT-02, default "", <=4000 chars
+  defaultRemote: string; // GIT-03, default "origin", <=100B
+  defaultBaseBranch: string; // GIT-04, default "HEAD", <=200B
+  branchPrefix: string; // GIT-05, default "videcy/", <=99B
+  pushAfterCommit: boolean; // GIT-06, default false
+  appendVidecyBadge: boolean; // GIT-07, default false
+  ignoreMode: GitIgnoreMode; // GIT-09, default "exclude"
+}
+export interface WebSearchSettings {
+  engine: WebSearchEngine; // WEB-01, default "duckduckgo"
+  apiKeySecret: string; // WEB-01, default "" (Secret 键名，绝不存明文)
+  mcpServer: string; // WEB-01, default ""
+  mcpTool: string; // WEB-01, default ""
+}
+
+// 实体模型（SQLite 持久化，不受 POST /api/settings/reset { scope: "all" } 清除）
+export interface AgentPreset {
+  id: string;
+  name: string;
+  instructions: string;
+  backendId?: string;
+  model?: string;
+  role?: string;
+  description?: string;
+  goodAt?: string;
+  reasoningEffort?: ReasoningEffort;
+  isolated?: boolean;
+  enabled?: boolean;
+  builtin?: boolean;
+  useCount?: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+export interface ProjectPinnedRef {
+  kind: "instruction" | "file" | "skill";
+  value: string;
+}
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  isDefault: boolean;
+  sortOrder: number;
+  visible: boolean;
+  trusted: boolean;
+  baseBranch: string;
+  pinnedRefs: ProjectPinnedRef[];
+  isGitRepo?: boolean;
+  exists?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface ManagedWorktreeRecord {
+  path: string;
+  repoRoot: string;
+  projectId?: string;
+  projectRelativePath?: string;
+  branch: string;
+  sessionId: string | null;
+  createdAt: number;
+}
+export interface PluginConfigFieldSchema {
+  key: string;
+  label: string;
+  type: "boolean" | "number" | "string" | "string[]" | "select";
+  description?: string;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  options?: Array<{ value: string; label: string }>;
+}
+
+export interface AgentPresetService {
+  list(): AgentPreset[];
+  subscribe(refresh: () => void): Disposable;
+}
+
 export type ToolSelectionMode = "all" | "auto" | "none";
 export type ToolModelReasoning = "default" | ReasoningEffort;
 
@@ -715,6 +837,7 @@ export interface ModelsSettings {
 }
 
 export interface MemorySettings {
+  source: string; // MEM-02: "builtin" | `mcp:${string}`, default "builtin"
   enabled: boolean;
   autoRetrieve: boolean;
   maxRetrievedMemories: number;
@@ -731,6 +854,10 @@ export interface GeneralSettings {
 }
 
 export interface ChatSettings {
+  defaultSkillSelection: SkillSelectionMode; // CHAT-26, default "explicit"
+  listUnpickedSkills: boolean; // CHAT-27, default true
+  skillModel: string; // CHAT-29, default ""
+  codexEphemeralScheduled: boolean; // CHAT-42, default false
   newChatModel: string;
   defaultReasoningEffort: DefaultReasoningEffort;
   isolatedByDefault: boolean;
@@ -763,6 +890,7 @@ export interface UiSettings {
 }
 
 export interface SecuritySettings {
+  highRiskOnly: boolean; // GEN-12, default false
   defaultToolMode: ToolPermissionMode;
   autoApproveTools: boolean;
 }
@@ -935,6 +1063,11 @@ export interface SecretsService {
 }
 
 export interface PublicSettingsSnapshot {
+  agents: AgentsSettings;
+  projects: ProjectsSettings;
+  git: GitSettings;
+  webSearch: WebSearchSettings;
+
   general: GeneralSettings;
   chat: ChatSettings;
   ui: UiSettings;

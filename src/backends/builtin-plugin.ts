@@ -74,6 +74,7 @@ export function createBuiltinBackendsPlugin(
               name: override?.name ?? p.name,
               description: override?.description ?? p.description,
               kernel: ctx.kernel,
+              resolveMaxToolRounds: () => settings?.getAgents().maxToolRounds ?? 8,
               selectTools: options.selectTools,
               resolveChatSettings: options.resolveChatSettings,
               getRedactionValues: options.getRedactionValues,

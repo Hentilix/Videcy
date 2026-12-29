@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { createStreamRedactor, redactText, redactToolOutput } from "../src/core/redaction";
-import type { SecretsService, VidecyPlugin } from "../src/core/types";
+import type { RuntimeService, WebSearchSettings, SecretsService, VidecyPlugin } from "../src/core/types";
 
 export type ResolveHostFn = (hostname: string) => Promise<string[]>;
 export type WebFetchFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -12,6 +12,7 @@ export interface WebToolsConfig {
   userAgent?: string;
 }
 export interface WebToolsDeps {
+  getSearchSettings?: () => WebSearchSettings;
   fetchFn?: WebFetchFn;
   resolveHost?: ResolveHostFn;
   getRedactionValues?: () => readonly string[];
@@ -248,6 +249,7 @@ function clamp(value: unknown, fallback: number, min: number, max: number) {
 export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
   return {
     name: "web-tools",
+    configSchema: [{ key: "timeoutMs", type: "number", label: "请求超时 (ms)", default: 8000, min: 1000, max: 15000 }],
     description: "搜索网络与获取公开网页",
     setup(ctx) {
       const config = ctx.getConfig<WebToolsConfig>();
@@ -261,7 +263,7 @@ export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
         const key = search ? "query" : "url";
         ctx.registerTool({
           name: search ? "web_search" : "web_fetch",
-          description: search ? "Search the public web via DuckDuckGo" : "Read text from a public HTTP(S) URL",
+          description: search ? "Search the public web" : "Read text from a public HTTP(S) URL",
           timeoutMs: 15000,
           parameters: {
             type: "object",
@@ -302,6 +304,68 @@ export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
               const maxChars = clamp(args.maxChars, 12000, 200, 50000);
               let target = value;
               if (search) {
+                const policy =
+                  deps.getSearchSettings?.() ?? ctx.getService<RuntimeService>("runtime")?.settings?.getWebSearch();
+                if (policy && policy.engine !== "duckduckgo") {
+                  const { engine, mcpServer, mcpTool, apiKeySecret } = policy;
+                  if (engine === "mcp") {
+                    const mcp = ctx.getService<import("./mcp-client").McpService>("mcp");
+                    if (!mcp || !mcpServer || !mcpTool) throw Error("未配置 MCP 搜索工具");
+                    const result = await mcp.callTool(mcpServer, mcpTool, { query: value, limit }, signal);
+                    if (result.isError) throw Error(result.text);
+                    return { query: value, results: result.text };
+                  }
+                  const apiKey = ctx.getService<SecretsService>("secrets")?.resolveEnv([apiKeySecret])[apiKeySecret];
+                  if (!apiKey) throw Error("搜索密钥未配置");
+                  secrets.add(apiKey);
+                  const base = {
+                    tavily: "https://api.tavily.com/search",
+                    brave: "https://api.search.brave.com/res/v1/web/search",
+                    serper: "https://google.serper.dev/search",
+                  }[engine];
+                  const remote = new URL(base);
+                  const headers = new Headers({
+                    "User-Agent": userAgent,
+                    "Content-Type": "application/json",
+                    Accept: "application/json",
+                  });
+                  const init: RequestInit = {
+                    headers,
+                    method: engine === "brave" ? "GET" : "POST",
+                    signal,
+                    redirect: "error",
+                  };
+                  if (engine === "brave") {
+                    headers.set("X-Subscription-Token", apiKey);
+                    remote.searchParams.set("q", value);
+                    remote.searchParams.set("count", String(limit));
+                  } else if (engine === "tavily") {
+                    headers.set("Authorization", "Bearer " + apiKey);
+                    init.body = JSON.stringify({ query: value, max_results: limit });
+                  } else {
+                    headers.set("X-API-KEY", apiKey);
+                    init.body = JSON.stringify({ q: value, num: limit });
+                  }
+                  guard(remote.href);
+                  guard(userAgent);
+                  const checked = await validateWebUrl(remote.href, deps);
+                  if (!checked.ok) throw Error(checked.error);
+                  const response = deps.fetchFn
+                    ? await deps.fetchFn(remote.href, init)
+                    : await pinnedFetch(remote, checked.resolvedIps[0], init);
+                  const page = await readPage(response, maxBytes, signal, secrets);
+                  if (!response.ok) throw Error("Search HTTP " + response.status);
+                  const data = JSON.parse(page.text);
+                  const rawRows =
+                    engine === "tavily" ? data?.results : engine === "brave" ? data?.web?.results : data?.organic;
+                  const rows = Array.isArray(rawRows) ? rawRows : [];
+                  const results = rows.slice(0, limit).map((r: Record<string, string>) => ({
+                    title: r.title,
+                    url: r.url ?? r.link,
+                    snippet: r.snippet ?? r.content ?? r.description,
+                  }));
+                  return { query: value, count: results.length, results };
+                }
                 guard(endpoint);
                 const request = new URL(endpoint);
                 request.searchParams.set("q", value.trim());

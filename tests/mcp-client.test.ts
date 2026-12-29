@@ -9,7 +9,7 @@ import { PluginHost } from "../src/core/plugin-host";
 import { createVidecyApp } from "../src/server/app";
 
 const name = "user:mcp-client";
-const filename = "mcp-client.ts";
+const filename = "fixture-mcp-client.ts";
 let dir: string, pluginsDir: string, log: string;
 let kernel: VidecyKernel, host: PluginHost;
 
@@ -138,7 +138,7 @@ afterEach(async () => {
 });
 
 function source() {
-  return readFileSync(resolve("plugins", filename), "utf8");
+  return readFileSync(resolve("plugins", "mcp-client.ts"), "utf8");
 }
 
 function config(mode = "ok", timeoutMs = 2000) {

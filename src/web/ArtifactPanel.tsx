@@ -187,6 +187,22 @@ export function ArtifactPanel({
   const [commitMessage,setCommitMessage] = useState("");
   const [gitBusy,setGitBusy] = useState(false);
   const [gitNotice,setGitNotice] = useState("");
+  async function generateMessage() {
+    setGitBusy(true);
+    setGitNotice("");
+    try {
+      const response = await fetch("/api/ext/workspace-artifacts/commit-message", {
+        method: "POST",
+        body: JSON.stringify({ sessionId, cwd }),
+      });
+      if (!response.ok) throw Error(await readExtError(response, "生成失败"));
+      setCommitMessage((await response.json()).message);
+    } catch (e) {
+      setGitNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGitBusy(false);
+    }
+  }
   async function writeGit(file?: GitFileChange, unstage = false) {
     // For a staged rename with further edits (RM), only the destination still exists in the index.
     const paths = file && file.previousPath && file.status[unstage ? 0 : 1] === "R"
@@ -202,7 +218,10 @@ export function ArtifactPanel({
       const result=await response.json();
       if(!file){
         setCommitMessage("");
-        setGitNotice(result.summary);
+        setGitNotice(
+          result.summary +
+            (result.pushed ? " · 已推送至 " + result.remote : result.pushError ? " · " + result.pushError : ""),
+        );
       }
       setRefreshTick(t=>t+1);
     } catch(error){
@@ -823,6 +842,7 @@ export function ArtifactPanel({
               {file.staged && <button className="btn" disabled={gitBusy} onClick={() => void writeGit(file, true)}>取消暂存</button>}
             </div>)}
           </div>
+          <button className="btn" disabled={gitBusy||!changesData.files.some(f=>f.staged)} onClick={()=>void generateMessage()}>AI 生成提交信息</button>
           <textarea value={commitMessage} disabled={gitBusy} maxLength={4000} placeholder="提交信息" onChange={e=>setCommitMessage(e.target.value)}/>
           <button className="btn" disabled={gitBusy || changesData.filesTruncated || !commitMessage.trim() || !changesData.files.some(f=>f.staged)} onClick={()=>void writeGit()}>提交已暂存的变更</button>
         </>}

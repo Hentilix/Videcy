@@ -57,6 +57,7 @@ export function GeneralSection({
       </SettingGroup>
       <SettingGroup title="工具权限">
         <SettingSelect id="security.defaultToolMode" options={{ ask: "每次询问", auto: "自动", bypass: "跳过审批" }} />
+        <SettingToggle id="security.highRiskOnly" hint="询问模式下允许普通文件写入和 git status" />
         <SettingToggle
           id="security.autoApproveTools"
           hint="开启后，即使选择每次询问，写文件和执行命令也无需确认。仅在可信工作区使用。"

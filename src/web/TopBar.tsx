@@ -1,3 +1,4 @@
+import { resource } from "./settings/controls";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { SessionRecord, SessionUpdatePatch } from "../core/types";
 import type { ArtifactTab } from "./ArtifactPanel";
@@ -201,6 +202,15 @@ export function TopBar({
         }}
       >
         {overflow.map((k) => itemButton(k, true))}
+        <button
+          onClick={() =>
+            void resource("system/open-editor", { method: "POST", body: JSON.stringify({ sessionId: s?.id }) }).catch(
+              reportError,
+            )
+          }
+        >
+          在编辑器中打开
+        </button>
         {extras}
         <button onClick={() => visibility(true)}>隐藏工具栏</button>
       </div>

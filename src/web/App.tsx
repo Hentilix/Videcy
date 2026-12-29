@@ -658,6 +658,7 @@ export function App() {
   const [verifyingPlugin, setVerifyingPlugin] = useState(false);
   const verifyReqId = useRef(0);
   const selectedPlugin = pluginFiles.find(f => f.filename === selectedFile)?.pluginName;
+  const protectedFile = plugins.some(p => p.name === selectedPlugin && p.protected);
   useEffect(() => setConfigDraft(null), [selectedPlugin]);
   const configText = configDraft && configDraft.name === selectedPlugin ? configDraft.text
     : JSON.stringify(selectedPlugin && Object.hasOwn(configs, selectedPlugin) ? configs[selectedPlugin] : {}, null, 2);
@@ -1162,7 +1163,7 @@ export function App() {
       const { event, payload } = JSON.parse(ev.data);
       if (event === "settings:updated") {
         refreshSettings();
-        if (payload.namespaces.includes("providers")) void refreshMetadata();
+        if (payload.namespaces.includes("providers") || payload.namespaces.includes("agents")) void refreshMetadata();
         return;
       }
       if (event === "tool:approval_requested") {
@@ -2865,7 +2866,11 @@ export function App() {
                     onClick={() => void handleVerifyPlugin()}>
                     {verifyingPlugin ? "Verifying..." : "Verify"}
                   </button>
-                  <button className="btn btn-primary" disabled={!selectedFile} onClick={() => void handleSavePlugin()}>
+                  <button
+                    className="btn btn-primary"
+                    disabled={!selectedFile || protectedFile}
+                    onClick={() => void handleSavePlugin()}
+                  >
                     Save & Hot-Reload
                   </button>
                   <button className="btn btn-danger" disabled={!selectedFile} onClick={() => void handleDeletePlugin()}>
@@ -2891,6 +2896,7 @@ export function App() {
               )}
               <textarea
                 className="code-editor"
+                readOnly={protectedFile}
                 value={editorSource}
                 onChange={(e) => { resetVerification(); setEditorSource(e.target.value); }}
                 spellCheck={false}
@@ -2924,7 +2930,7 @@ export function App() {
       <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
         backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
         onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
-      <SettingsModal onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}

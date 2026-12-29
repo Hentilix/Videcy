@@ -32,7 +32,19 @@ const plugin: VidecyPlugin = {
           limit: { type: "integer", minimum: 1 },
         },
       },
-      execute({ query, scope, limit }, { cwd }) {
+      async execute({ query, scope, limit }, { cwd, signal }) {
+        const settings = ctx.getService<import("../src/core/types").RuntimeService>("runtime")?.settings?.getMemory();
+        if (settings?.source.startsWith("mcp:")) {
+          const mcp = ctx.getService<import("./mcp-client").McpService>("mcp");
+          if (!mcp) throw Error("MCP 记忆服务不可用");
+          const result = await mcp.callTool(settings.source.slice(4), "memory_search", {
+            query,
+            limit: limit ?? settings.maxRetrievedMemories,
+          }, signal);
+          const keys =
+            ctx.getService<import("../src/core/types").SecretsService>("secrets")?.getRedactionValues() ?? [];
+          return { output: keys.reduce((s, k) => s.replaceAll(k, "[REDACTED]"), result.text), isError: result.isError };
+        }
         return JSON.stringify(service().list({ q: query, scope, limit, workspacePath: cwd } as MemoryListFilter));
       },
     });

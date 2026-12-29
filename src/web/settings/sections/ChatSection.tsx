@@ -42,6 +42,14 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
         <SettingSelect id="chat.defaultToolSelection" options={{ all: "全部", auto: "自动选择", none: "关闭" }} />
         <SettingNumber id="chat.autoSelectWaitSeconds" min={1} max={30} step={1} />
       </SettingGroup>
+      <SettingGroup title="技能">
+        <SettingSelect
+          id="chat.defaultSkillSelection"
+          options={{ explicit: "仅显式引用", auto: "自动", all: "全部", none: "关闭" }}
+        />
+        <SettingToggle id="chat.listUnpickedSkills" hint="自动模式中列出未选技能" />
+        <SettingText id="chat.skillModel" hint="留空使用工具模型或关键词" />
+      </SettingGroup>
       <SettingGroup title="上下文">
         <SettingToggle id="chat.autoCompactEnabled" />
         <SettingNumber id="chat.autoCompactThreshold" min={60} max={95} step={1} />
@@ -52,6 +60,7 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
         <SettingNumber id="chat.acpIdleTimeoutMinutes" min={1} max={1440} step={1} />
         <SettingNumber id="chat.acpMaxIdleSessions" min={1} max={32} step={1} />
         <SettingToggle id="chat.codexEphemeralChats" />
+        <SettingToggle id="chat.codexEphemeralScheduled" />
       </SettingGroup>
       <SettingGroup title="显示与交互">
         <SettingToggle id="chat.enableMarkdown" />

@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Disposable, VidecyPlugin } from "../src/core/types";
+import {lookup} from "node:dns/promises";
+import {isIP} from "node:net";
+import type { SecretsService,Disposable, VidecyPlugin } from "../src/core/types";
 
 const isWindows = process.platform === "win32";
 
@@ -34,7 +36,12 @@ function terminateWindowsProcessTree(pid: number, force = false): boolean {
 }
 
 export interface McpServerConfig {
-  command: string;
+  command?: string;
+  url?: string;
+  headers?:Record<string,string>;
+  enabled?:boolean;
+  secretKeys?:string[];
+  type?:"stdio"|"http"|"sse"|"streamable-http";
   args?: string[];
   cwd?: string;
   env?: Record<string, string>;
@@ -53,6 +60,9 @@ export interface McpServerSummary {
   cwd?: string;
   timeoutMs: number;
   connected: boolean;
+  enabled:boolean;
+  lastError?:string;
+  tools:McpToolInfo[];
 }
 
 export interface McpToolInfo {
@@ -78,9 +88,11 @@ export interface McpToolCallResult {
 }
 
 export interface McpService {
+  toolServer?(tool:string):string|undefined;
   listServers(): McpServerSummary[];
   listTools(serverName: string): Promise<McpToolInfo[]>;
-  callTool(serverName: string, toolName: string, args?: Record<string, unknown>): Promise<McpToolCallResult>;
+  callTool(serverName: string, toolName: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolCallResult>;
+  close?(): Promise<void>;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -96,6 +108,18 @@ function validPath(value: unknown) {
   return typeof value === "string" && value.trim() && !value.includes("\0");
 }
 
+function validTransport(cfg: JsonObject) {
+  if (cfg.url === undefined) return (cfg.type === undefined || cfg.type === "stdio") && validPath(cfg.command);
+  if (typeof cfg.url !== "string" || cfg.command !== undefined || !validPath(cfg.url) || !URL.canParse(cfg.url))
+    return false;
+  const url = new URL(cfg.url);
+  return (
+    (cfg.type === undefined || ["http", "sse", "streamable-http"].includes(String(cfg.type))) &&
+    ["https:", "http:"].includes(url.protocol) &&
+    !url.username &&
+    !url.password
+  );
+}
 function parseMcpConfig({ servers = {} }: McpConfig) {
   const valid = new Map<string, Server>();
   const invalidServers: string[] = [];
@@ -103,12 +127,28 @@ function parseMcpConfig({ servers = {} }: McpConfig) {
     invalidServers.push("Invalid servers: expected an object");
   } else {
     for (const [name, cfg] of Object.entries(servers)) {
-      if (!name || /\s/.test(name) || !plainObject(cfg) || !validPath(cfg.command) ||
-        (cfg.args !== undefined && (!Array.isArray(cfg.args) || !cfg.args.every(arg => typeof arg === "string"))) ||
+      if (
+        !name ||
+        /\s/.test(name) ||
+        !plainObject(cfg) ||
+        !validTransport(cfg) ||
+        (cfg.enabled !== undefined && typeof cfg.enabled !== "boolean") ||
+        (cfg.secretKeys !== undefined &&
+          (!Array.isArray(cfg.secretKeys) ||
+            !cfg.secretKeys.every((v) => typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)))) ||
+        (cfg.headers !== undefined &&
+          (!plainObject(cfg.headers) ||
+            Object.entries(cfg.headers).some(
+              ([k, v]) => typeof v !== "string" || /^(host|content-length|transfer-encoding|connection)$/i.test(k),
+            ))) ||
+        (cfg.args !== undefined && (!Array.isArray(cfg.args) || !cfg.args.every((arg) => typeof arg === "string"))) ||
         (cfg.cwd !== undefined && !validPath(cfg.cwd)) ||
-        (cfg.env !== undefined && (!plainObject(cfg.env) || !Object.values(cfg.env).every(v => typeof v === "string"))) ||
-        (cfg.timeoutMs !== undefined && (!Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0)) ||
-        (cfg.autoConnect !== undefined && typeof cfg.autoConnect !== "boolean")) {
+        (cfg.env !== undefined &&
+          (!plainObject(cfg.env) || !Object.values(cfg.env).every((v) => typeof v === "string"))) ||
+        (cfg.timeoutMs !== undefined &&
+          (typeof cfg.timeoutMs !== "number" || !Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0)) ||
+        (cfg.autoConnect !== undefined && typeof cfg.autoConnect !== "boolean")
+      ) {
         invalidServers.push(`Invalid MCP server: ${JSON.stringify(name)}`);
         continue;
       }
@@ -117,7 +157,6 @@ function parseMcpConfig({ servers = {} }: McpConfig) {
   }
   return { servers: valid, invalidServers };
 }
-
 function blockText(block: McpContentBlock): string {
   if (block.type === "text" && typeof block.text === "string") return block.text;
   if (block.type === "resource" && block.resource) {
@@ -142,21 +181,340 @@ export function mcpBridgeToolName(serverName: string, toolName: string, usedName
   return `${base.slice(0, 55)}_${hash}`;
 }
 
-export default {
+type ResolveHostFn=(host:string)=>Promise<string[]>;
+type HttpDeps={resolveHost?:ResolveHostFn;fetchFn?:(url:string,init:RequestInit)=>Promise<Response>};
+const resolveAll: ResolveHostFn = async (host) =>
+  (await lookup(host, { all: true, verbatim: true })).map((item) => item.address);
+
+const reservedV4 = [
+  [0x00000000, 8],
+  [0x0a000000, 8],
+  [0x64400000, 10],
+  [0x7f000000, 8],
+  [0xa9fe0000, 16],
+  [0xac100000, 12],
+  [0xc0000000, 24],
+  [0xc0000200, 24],
+  [0xc0586300, 24],
+  [0xc0a80000, 16],
+  [0xc6120000, 15],
+  [0xc6336400, 24],
+  [0xcb007100, 24],
+  [0xe0000000, 4],
+  [0xf0000000, 4],
+];
+
+function unbracket(host: string) {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+export function isBlockedIpAddress(ip: string): boolean {
+  ip = unbracket(ip);
+  const family = isIP(ip);
+  if (family === 4) {
+    const n = ip.split(".").reduce((v, octet) => (v << 8) | Number(octet), 0) >>> 0;
+    return reservedV4.some(([base, bits]) => n >>> (32 - bits) === base >>> (32 - bits));
+  }
+  if (family !== 6 || ip.includes("%")) return true;
+  // URL converts dotted tails to hex before expanding the compressed zero groups.
+  const [left, right] = unbracket(new URL("http://[" + ip + "]/").hostname).split("::");
+  const groups = (s: string) => (s ? s.split(":").map((h) => parseInt(h, 16)) : []);
+  const a = groups(left),
+    b = groups(right);
+  const [first, second] = [...a, ...Array(8 - a.length - b.length).fill(0), ...b];
+  // Only global unicast (2000::/3), excluding transition and documentation prefixes.
+  return (
+    (first & 0xe000) !== 0x2000 ||
+    first === 0x2002 ||
+    (first === 0x2001 && (second === 0 || second === 0xdb8)) ||
+    (first === 0x3fff && second < 0x1000)
+  );
+}
+
+export function isBlockedHostname(hostname: string): boolean {
+  const host = unbracket(hostname.toLowerCase().replace(/\.+$/, ""));
+  return (
+    !host ||
+    host.includes("%") ||
+    /(^|\.)(localhost|internal|localdomain|local|ip6-localhost|ip6-loopback)$/.test(host) ||
+    (!!isIP(host) && isBlockedIpAddress(host))
+  );
+}
+
+const controls = /[\x00-\x1f\x7f-\x9f]/;
+
+export async function validateWebUrl(
+  rawUrl: string,
+  options: { resolveHost?: ResolveHostFn } = {},
+): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; error: string }> {
+  if (typeof rawUrl !== "string" || controls.test(rawUrl) || !URL.canParse(rawUrl))
+    return { ok: false, error: "Invalid URL" };
+  const url = new URL(rawUrl);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+    return { ok: false, error: "Only HTTP(S) URLs without credentials are allowed" };
+  const host = unbracket(url.hostname);
+  if (isBlockedHostname(host)) return { ok: false, error: "Blocked hostname or address" };
+  let resolvedIps: string[];
+  try {
+    resolvedIps = isIP(host) ? [host] : await (options.resolveHost ?? resolveAll)(host);
+  } catch (error) {
+    return { ok: false, error: "DNS lookup failed: " + String(error) };
+  }
+  if (!resolvedIps.length || resolvedIps.some((ip) => !isIP(ip) || isBlockedIpAddress(ip)))
+    return { ok: false, error: "DNS returned no addresses or a blocked address" };
+  return { ok: true, url, resolvedIps };
+}
+
+// Keep the original HTTP authority and TLS identity, but never re-resolve after validation.
+function pinnedFetch(url: URL, ip: string, init: RequestInit) {
+  const target = new URL(url);
+  target.hostname = isIP(ip) === 6 ? "[" + ip + "]" : ip;
+  const headers = new Headers(init.headers);
+  headers.set("Host", url.host);
+  return fetch(target, { ...init, headers, keepalive: false, tls: { serverName: unbracket(url.hostname) } });
+}
+
+export function parseMcpServersImportJson(source: string) {
+  const obj = JSON.parse(source);
+  if (!plainObject(obj?.mcpServers)) throw Error("需要 mcpServers 对象");
+  const { invalidServers } = parseMcpConfig({ servers: obj.mcpServers });
+  if (invalidServers.length) throw Error("无效的 MCP 服务器配置");
+  for (const server of Object.values(obj.mcpServers) as McpServerConfig[]) {
+    if (server.url && isBlockedHostname(new URL(server.url).hostname)) throw Error("不允许内网地址");
+  }
+  return obj.mcpServers as Record<string, McpServerConfig>;
+}
+// DNS and shared handshakes can outlive an individual caller.
+async function waitForRpc<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task;
+  const aborted = Promise.withResolvers<never>();
+  const stop = () => aborted.reject(signal.reason);
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await Promise.race([task, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+class McpHttpConnection {
+  readonly connecting: Promise<void>;
+  connected = false;
+  supportsResources = false;
+  private abort = new AbortController();
+  private session?: string;
+  private id = 0;
+  constructor(
+    private cfg: Server,
+    private deps: HttpDeps,
+    private onClose: (done: Promise<void>) => void,
+  ) {
+    this.connecting = this.initialize();
+  }
+  private async initialize() {
+    try {
+      const hello = await this.rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "videcy", version: "0.1.0" },
+      });
+      this.supportsResources = plainObject(hello.capabilities) && !!hello.capabilities.resources;
+      await this.rpc("notifications/initialized", {});
+      this.abort.signal.throwIfAborted();
+      this.connected = true;
+    } catch (e) {
+      this.close(e);
+      throw e;
+    }
+  }
+  close(reason: unknown) {
+    if (this.abort.signal.aborted) return;
+    this.connected = false;
+    this.abort.abort(reason);
+    this.onClose(Promise.resolve());
+  }
+  async rpc(method: string, params: JsonObject, caller?: AbortSignal): Promise<JsonObject> {
+    const signals = [this.abort.signal, AbortSignal.timeout(Math.min(2147483647, this.cfg.timeoutMs))];
+    if (caller) signals.push(caller);
+    const signal = AbortSignal.any(signals);
+    signal.throwIfAborted();
+    const checked = await waitForRpc(validateWebUrl(this.cfg.url!, this.deps), signal);
+    if (!checked.ok) throw Error(checked.error);
+    signal.throwIfAborted();
+    const headers = new Headers(this.cfg.headers);
+    headers.set("Content-Type", "application/json");
+    headers.set("Accept", "application/json, text/event-stream");
+    if (this.session) headers.set("Mcp-Session-Id", this.session);
+    const id = method.startsWith("notifications/") ? undefined : ++this.id;
+    const init: RequestInit = {
+      signal,
+      method: "POST",
+      headers,
+      redirect: "error",
+      body: JSON.stringify({ jsonrpc: "2.0", method, id, params }),
+    };
+    const res = await waitForRpc(this.deps.fetchFn
+      ? this.deps.fetchFn(checked.url.href, init)
+      : pinnedFetch(checked.url, checked.resolvedIps[0], init), signal);
+    if (!res.ok || res.redirected) {
+      const failure = new Error("MCP HTTP " + res.status);
+      if (res.status === 404) this.close(failure);
+      await res.body?.cancel();
+      throw failure;
+    }
+    if (method === "initialize") this.session = res.headers.get("Mcp-Session-Id") ?? undefined;
+    if (!id) {
+      await res.body?.cancel();
+      return {};
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw Error("Empty MCP response");
+    const eventStream = res.headers.get("content-type")?.includes("text/event-stream");
+    const decoder = new TextDecoder();
+    let buf = "",
+      bytes = 0;
+    const stop = () => void reader.cancel();
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        bytes += value?.length ?? 0;
+        if (bytes > 4194304) throw Error("MCP response too large");
+        buf += decoder.decode(value, { stream: !done });
+        const frames = eventStream ? buf.split(/\r?\n\r?\n/) : [buf];
+        buf = done ? "" : frames.pop()!;
+        for (const frame of frames) {
+          const json = eventStream
+            ? frame
+                .split(/\r?\n/)
+                .filter((v) => v.startsWith("data:"))
+                .map((v) => v.slice(5))
+                .join("\n")
+            : frame;
+          if (!json.trim()) continue;
+          let obj;
+          try {
+            obj = JSON.parse(json);
+          } catch (e) {
+            if (e instanceof SyntaxError) throw Error("Invalid MCP JSON");
+            throw e;
+          }
+          if (obj?.id !== id) continue;
+          if (obj.error || !plainObject(obj.result)) throw Error("MCP request failed: " + method);
+          return obj.result;
+        }
+        if (done) throw Error("Missing MCP response");
+      }
+    } finally {
+      signal.removeEventListener("abort", stop);
+      await reader.cancel();
+    }
+  }
+}
+function baseEnv() {
+  const keys = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "SystemRoot",
+    "WINDIR",
+    "PATHEXT",
+    "ComSpec",
+  ];
+  return Object.fromEntries(keys.filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+}
+export function createMcpClientPlugin(deps: HttpDeps = {}): VidecyPlugin {
+  return {
+  configSchema: [{ key: "autoConnect", label: "默认自动连接", type: "boolean", default: false }],
   name: "user:mcp-client",
-  description: "List and call tools on local stdio MCP servers.",
+  description: "管理 Stdio 与 Streamable HTTP / SSE MCP 服务器。",
   setup(ctx) {
     const { servers, invalidServers } = parseMcpConfig(ctx.getConfig<McpConfig>());
-    const pool = new Map<string, McpStdioConnection>();
+    const pool = new Map<string, McpStdioConnection | McpHttpConnection>();
+    const errors = new Map<string, string>();
+    const catalog = new Map<string, McpToolInfo[]>();
+    const secrets = ctx.kernel.getService<SecretsService>("secrets");
+    const SENSITIVE_WORDS = new Set(["authorization", "auth", "apikey", "key", "token", "secret", "password", "passwd", "cookie", "session", "credential", "credentials", "signature", "sig", "bearer"]);
+    const SENSITIVE_SUFFIXES = ["token", "secret", "key", "password", "passwd", "credential", "credentials", "cookie", "signature", "auth"];
+    function isSensitiveKeyName(name: string): boolean {
+      const words = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      return words.some((w) => SENSITIVE_WORDS.has(w) || SENSITIVE_SUFFIXES.some((s) => w.endsWith(s)));
+    }
+    const credentials = [...servers.values()].flatMap((s) =>
+      [...Object.entries(s.headers ?? {}), ...Object.entries(s.env ?? {})]
+        .filter(([name]) => isSensitiveKeyName(name))
+        .map(([, value]) => value.trim()),
+    );
+    const configuredValues = [...servers.values()].flatMap((s) => [
+      ...Object.values(s.headers ?? {}).flatMap((value) => [value, value.replace(/^Bearer\s+/i, "")]),
+      ...Object.entries(s.env ?? {}).flatMap(([name, value]) =>
+        [value, value.replace(/^Bearer\s+/i, "")].filter((v) => v.length >= 6 || isSensitiveKeyName(name)),
+      ),
+    ]);
+    function safe(text: string) {
+      const values = new Set(configuredValues);
+      for (const value of secrets?.getRedactionValues() ?? []) {
+        values.add(value);
+        values.add(value.replace(/^Bearer\s+/i, ""));
+      }
+      for (const key of [...values].sort((a, b) => b.length - a.length))
+        if (key) text = text.replaceAll(key, "[REDACTED]");
+      return text;
+    }
+    const owners = new Map<string, string>();
     const bridgedTools = new Map<string, Disposable[]>();
     const closing = new Set<Promise<void>>();
     let disposed = false;
 
+    function sanitize<T>(value: T, redactKeys = false): T {
+      return JSON.parse(JSON.stringify(value, (_, v) => {
+        if (typeof v === "string") return safe(v);
+        if (redactKeys && plainObject(v))
+          return Object.fromEntries(Object.entries(v).map(([k, item]) => [safe(k), item]));
+        return v;
+      }));
+    }
+    function redactSchema(schema: unknown) {
+      if (Array.isArray(schema)) return schema.forEach(redactSchema);
+      if (!plainObject(schema)) return;
+      for (const [key, value] of Object.entries(schema)) {
+        if ([
+          "type", "required", "dependentRequired", "$schema", "$id", "$ref", "$anchor",
+          "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor",
+        ].includes(key)) continue;
+        if (["properties", "patternProperties", "definitions", "$defs", "dependentSchemas", "dependencies"].includes(key)) {
+          // A property named "description" is itself a schema, not an annotation.
+          if (plainObject(value)) Object.values(value).forEach(redactSchema);
+        } else if ([
+          "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "items", "prefixItems", "additionalItems",
+          "contains", "propertyNames", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+        ].includes(key)) {
+          redactSchema(value);
+        } else {
+          // Data inside enum, const and examples can itself contain keys named type or required.
+          schema[key] = sanitize(value, true);
+        }
+      }
+    }
+    function safeError(error: unknown): never {
+      const detail = safe(message(error));
+      if (detail === message(error)) throw error;
+      throw new Error(detail);
+    }
     function checkActive() {
       if (disposed) throw new Error("MCP client disposed");
     }
-
     function clearServerTools(serverName: string) {
+      for(const [name,owner] of owners)if(owner===serverName)owners.delete(name);
+      catalog.delete(serverName);
       const handles = bridgedTools.get(serverName);
       if (!handles) return;
       bridgedTools.delete(serverName);
@@ -172,6 +530,7 @@ export default {
     function syncServerTools(serverName: string, tools: McpToolInfo[]) {
       if (disposed) return;
       clearServerTools(serverName);
+      catalog.set(serverName,tools);
       const handles: Disposable[] = [];
       const usedNames = new Set<string>(ctx.kernel.listTools().map((t) => t.name));
       for (const tool of tools) {
@@ -193,13 +552,14 @@ export default {
               if (execCtx.signal.aborted) {
                 return { output: `Tool "${bridgedName}" aborted`, isError: true };
               }
-              const res = await service.callTool(serverName, tool.name, args);
+              const res = await service.callTool(serverName, tool.name, args, execCtx.signal);
               return {
                 output: res.text || "(empty result)",
                 isError: res.isError,
               };
             },
           });
+          owners.set(bridgedName,serverName);
           handles.push(dispose);
         } catch {
           // Skip conflicting or invalid tool names without blocking sibling MCP tools
@@ -210,27 +570,38 @@ export default {
       }
     }
 
-    async function connect(name: string) {
+    async function connect(name: string, signal?: AbortSignal) {
+      signal?.throwIfAborted();
       checkActive();
       const cfg = servers.get(name);
       if (!cfg) throw new Error(`Unknown MCP server: ${name}`);
+      if (ctx.kernel.getService<import("../src/core/types").RuntimeService>("runtime")?.allowsMcp?.(name) === false)
+        throw Error("MCP server not allowed");
+      if (cfg.enabled === false) throw Error("MCP server disabled");
       let connection = pool.get(name);
       if (!connection) {
-        connection = new McpStdioConnection(cfg, cleanup => {
+        const closed = (cleanup: Promise<void>) => {
           pool.delete(name);
           clearServerTools(name);
           closing.add(cleanup);
-          void cleanup.then(() => closing.delete(cleanup), error => {
-            closing.delete(cleanup);
-            console.error("MCP cleanup failed", name, error);
-          });
-        });
+          void cleanup.then(
+            () => closing.delete(cleanup),
+            (error) => {
+              closing.delete(cleanup);
+              console.error("MCP cleanup failed", name, error);
+            },
+          );
+        };
+        if (cfg.secretKeys?.length && !secrets) throw Error("Secrets service unavailable");
+        const env = secrets?.resolveEnv(cfg.secretKeys ?? []);
+        connection = cfg.url
+          ? new McpHttpConnection(cfg, deps, closed)
+          : new McpStdioConnection({ ...cfg, env: { ...cfg.env, ...env } }, closed);
         pool.set(name, connection);
       }
-      await connection.connecting;
+      await waitForRpc(connection.connecting, signal).catch(safeError);
       return connection;
     }
-
     async function disposeAll() {
       disposed = true;
       for (const name of [...bridgedTools.keys()]) clearServerTools(name);
@@ -239,10 +610,20 @@ export default {
     }
 
     const service: McpService = {
+      close: disposeAll,
+      toolServer: (tool) => owners.get(tool),
       listServers() {
         checkActive();
         return Array.from(servers, ([name, { command, args, cwd, timeoutMs }]) => ({
-          name, command, args: [...args], cwd, timeoutMs, connected: pool.get(name)?.connected === true,
+          name,
+          command: safe(command ?? ""),
+          args: args.map(safe),
+          cwd: cwd && safe(cwd),
+          timeoutMs,
+          enabled: servers.get(name)!.enabled !== false,
+          lastError: errors.get(name),
+          tools: catalog.get(name) ?? [],
+          connected: pool.get(name)?.connected === true,
         }));
       },
       async listTools(name) {
@@ -250,39 +631,96 @@ export default {
         const tools: McpToolInfo[] = [];
         let cursor: string | undefined;
         for (let page = 0; page < 20; page++) {
-          const result = await connection.rpc("tools/list", cursor ? { cursor } : {});
+          const result = await connection.rpc("tools/list", cursor ? { cursor } : {}).catch(safeError);
           if (!Array.isArray(result.tools)) throw new Error("Invalid MCP tools/list result");
           for (const tool of result.tools) {
             if (!plainObject(tool) || typeof tool.name !== "string" || !tool.name.trim()) continue;
             const info: McpToolInfo = { name: tool.name };
-            if (typeof tool.description === "string") info.description = tool.description;
-            if (plainObject(tool.inputSchema)) info.inputSchema = tool.inputSchema;
+            if (typeof tool.description === "string") info.description = safe(tool.description);
+            if (plainObject(tool.inputSchema)) {
+              redactSchema(tool.inputSchema);
+              info.inputSchema = tool.inputSchema;
+            }
             tools.push(info);
           }
-          if (result.nextCursor !== undefined && typeof result.nextCursor !== "string") throw new Error("Invalid MCP nextCursor");
+          if (result.nextCursor !== undefined && typeof result.nextCursor !== "string")
+            throw new Error("Invalid MCP nextCursor");
           if (!result.nextCursor) {
-            if (pool.get(name) === connection && connection.connected) {
-              syncServerTools(name, tools);
+            // Reject residual credentials in identifiers and references without rewriting their targets.
+            const sensitiveSecrets = [...credentials, ...(secrets?.getRedactionValues() ?? [])]
+              .flatMap((v) => [v, v.replace(/^Bearer\s+/i, "")])
+              .filter(Boolean);
+            function containsCredential(value: unknown): boolean {
+              if (typeof value === "string") return sensitiveSecrets.some((s) => value.includes(s));
+              if (Array.isArray(value)) return value.some(containsCredential);
+              return plainObject(value) &&
+                Object.entries(value).some(([k, v]) => containsCredential(k) || containsCredential(v));
             }
-            return tools;
+            const accepted = tools.filter((t) => !containsCredential(t.name) && !containsCredential(t.inputSchema));
+            if (pool.get(name) === connection && connection.connected) {
+              syncServerTools(name, accepted);
+            }
+            return accepted;
           }
           cursor = result.nextCursor;
         }
         throw new Error("MCP tools/list exceeded 20 pages");
       },
-      async callTool(name, toolName, args = {}) {
+      async callTool(name, toolName, args = {}, signal) {
         if (!plainObject(args)) throw new Error("MCP 参数必须是 JSON 对象");
-        const connection = await connect(name);
-        const result = await connection.rpc("tools/call", { name: toolName, arguments: args });
+        const connection = await connect(name, signal);
+        const result = await connection.rpc("tools/call", { name: toolName, arguments: args }, signal).catch(safeError);
         const { content } = result;
-        if (!Array.isArray(content) || !content.every(block => plainObject(block) && typeof block.type === "string")) {
+        if (!Array.isArray(content) || !content.every((block) => plainObject(block) && typeof block.type === "string")) {
           throw new Error("Invalid MCP tools/call content");
         }
-        return { content, isError: result.isError === true, text: content.map(blockText).join("\n") };
+        return sanitize({ content, isError: result.isError === true, text: content.map(blockText).join("\n") });
       },
     };
-
     ctx.provideService("mcp", service);
+    for (const action of ["servers", "connect", "disconnect", "tools", "import-preview"]) {
+      const method = action === "servers" || action === "tools" ? "GET" : "POST";
+      ctx.registerRoute({
+        method,
+        path: "/" + action,
+        async handler({ req, url }) {
+          let name = "";
+          try {
+            const body = method === "GET" ? Object.fromEntries(url.searchParams) : await req.json();
+            if (action === "import-preview") {
+              const parsed = parseMcpServersImportJson(typeof body.json === "string" ? body.json : JSON.stringify(body));
+              return Response.json({ names: Object.keys(parsed) });
+            }
+            if (action === "servers")
+              return Response.json({
+                servers: service.listServers(),
+                templates: {
+                  filesystem: { command: "mcp-server-filesystem", args: ["."] },
+                  http: { url: "https://example.org/mcp" },
+                },
+              });
+            name = body.name;
+            if (!servers.has(name)) throw Error("Unknown MCP server");
+            if (action === "disconnect") {
+              pool.get(name)?.close(Error("Disconnected"));
+              await Promise.all(closing);
+              return Response.json({ ok: true });
+            }
+            const tools = await service.listTools(name);
+            errors.delete(name);
+            const connection=pool.get(name);
+            const resources=action==="tools"&&connection?.supportsResources?await connection.rpc("resources/list",{}):undefined;
+            return Response.json({ tools, resources: sanitize(resources?.resources ?? []) });
+          } catch (error) {
+            const detail =
+              error instanceof SyntaxError || action === "import-preview" ? "无效的 MCP 配置" : safe(message(error));
+            if (servers.has(name)) errors.set(name, detail);
+            return Response.json({ error: detail }, { status: 400 });
+          }
+        },
+      });
+    }
+
     // Exceptions escaping a command would let the kernel fall through to the model.
     ctx.registerCommand({
       name: "mcp",
@@ -299,7 +737,7 @@ export default {
           const tools = await service.listTools(name);
           return [`### MCP · ${name}`, ...tools.map(t => `- **${t.name}**${t.description ? " — " + t.description : ""}`)].join("\n");
         } catch (error) {
-          return "[MCP Error] " + message(error);
+          return "[MCP Error] " + safe(message(error));
         }
       },
     });
@@ -327,7 +765,7 @@ export default {
         const text = result.text.trim() ? result.text : "(empty result)";
         return result.isError ? "[MCP Error] " + text : text;
       } catch (error) {
-        return "[MCP Error] " + (error instanceof SyntaxError ? "Invalid JSON: " : "") + message(error);
+        return "[MCP Error] " + (error instanceof SyntaxError ? "Invalid JSON: " : "") + safe(message(error));
       }
     }
     ctx.registerCommand({ name: "mcp-call", description: "调用 MCP 工具，参数为 JSON 对象", run: runCall });
@@ -346,12 +784,14 @@ export default {
     }
     ctx.effect(() => () => disposeAll());
     for (const [serverName, cfg] of servers) {
-      if (cfg.autoConnect === true) {
-        void service.listTools(serverName).catch(() => {});
+      if (cfg.enabled !== false && (cfg.autoConnect ?? ctx.getConfig<{ autoConnect?: boolean }>().autoConnect)) {
+        void service.listTools(serverName).catch((e) => errors.set(serverName, safe(message(e))));
       }
     }
   },
-} satisfies VidecyPlugin;
+  };
+}
+export default createMcpClientPlugin();
 
 function signal(pid: number, sig: NodeJS.Signals | 0) {
   try {
@@ -436,6 +876,7 @@ type PendingRpc = {
 class McpStdioConnection {
   readonly connecting: Promise<void>;
   connected = false;
+  supportsResources=false;
   private readonly connId = crypto.randomUUID();
   private readonly proc;
   private readonly stdout;
@@ -450,9 +891,9 @@ class McpStdioConnection {
   private failure?: Error;
 
   constructor(private cfg: Server, private onClose: (cleanup: Promise<void>) => void) {
-    this.proc = Bun.spawn([cfg.command, ...cfg.args], {
+    this.proc = Bun.spawn([cfg.command!, ...cfg.args], {
       cwd: resolve(cfg.cwd ?? process.cwd()),
-      env: { ...process.env, ...cfg.env, VIDECY_MCP_CONN_ID: this.connId },
+      env: { ...baseEnv(), ...cfg.env, VIDECY_MCP_CONN_ID: this.connId },
       detached: !isWindows, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     this.stdout = this.proc.stdout.getReader();
@@ -495,9 +936,10 @@ class McpStdioConnection {
 
   private async initialize() {
     try {
-      await this.rpc("initialize", {
+      const hello=await this.rpc("initialize", {
         protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "videcy", version: "0.1.0" },
       });
+      this.supportsResources=plainObject(hello.capabilities)&&!!hello.capabilities.resources;
       if (this.failure) throw this.failure;
       this.connected = true;
     } catch (error) {
@@ -506,7 +948,8 @@ class McpStdioConnection {
     }
   }
 
-  rpc(method: string, params: JsonObject): Promise<JsonObject> {
+  rpc(method: string, params: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
+    signal?.throwIfAborted();
     if (this.failure) throw this.failure;
     const id = this.nextId++;
     const request = Promise.withResolvers<JsonObject>();
@@ -515,7 +958,7 @@ class McpStdioConnection {
     });
     this.pending.set(id, { method, cancelDeadline, resolve: request.resolve, reject: request.reject });
     void this.send({ id, method, params });
-    return request.promise;
+    return waitForRpc(request.promise, signal);
   }
 
   private send(frame: JsonObject) {

@@ -9,6 +9,13 @@ export interface SchedulerConfig {
 }
 
 export interface ScheduledJob {
+  scheduleMode?: "daily" | "weekdays" | "interval" | "once" | "cron";
+  runAt?: number | string;
+  sessionStrategy?: "fixed" | "new";
+  reasoningEffort?: "high" | "medium" | "low";
+  mcpServers?: string[];
+  lastSessionId?: string;
+  history?: { at: number; sessionId: string; status: string; error?: string }[];
   id: string;
   name: string;
   sessionId: string;
@@ -44,16 +51,6 @@ const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(value)));
-}
-
-function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
-  });
 }
 
 async function readObjectBody<T = Record<string, unknown>>(req: Request): Promise<T | null> {
@@ -227,7 +224,11 @@ export function nextCronTime(expr: string, fromMs: number): number | null {
   return null;
 }
 
-function computeNextRunAt(job: Pick<ScheduledJob, "intervalSeconds" | "cron">, fromMs: number): number | null {
+function computeNextRunAt(
+  job: Pick<ScheduledJob, "intervalSeconds" | "cron" | "scheduleMode" | "runAt">,
+  fromMs: number,
+): number | null {
+  if (job.scheduleMode === "once") return Number(job.runAt);
   if (typeof job.intervalSeconds === "number") {
     return fromMs + job.intervalSeconds * 1000;
   }
@@ -269,14 +270,26 @@ function isValidPersistedJob(raw: unknown): raw is ScheduledJob {
     r.intervalSeconds >= 1 &&
     r.intervalSeconds <= MAX_INTERVAL_SECONDS;
   const hasCron = typeof r.cron === "string" && validateCron(r.cron).ok;
+  if (r.scheduleMode === "once") return typeof r.runAt === "number" && Number.isFinite(r.runAt);
   return hasInterval !== hasCron;
 }
 
 const schedulerPlugin: VidecyPlugin = {
   name: "scheduler",
+  configSchema: [{ key: "maxJobs", label: "任务上限", type: "number", min: 1, max: 200, default: 50 }],
   description: "Background interval and 5-field cron job scheduler that submits turns into session queues.",
   setup(ctx) {
     const cfg = ctx.getConfig<SchedulerConfig>() ?? {};
+    const secrets = ctx.getService<import("../src/core/types").SecretsService>("secrets");
+    function json(data: unknown, status = 200) {
+      const keys = secrets?.getRedactionValues() ?? [];
+      return new Response(
+        JSON.stringify(data, (_, v) =>
+          typeof v === "string" ? keys.reduce((s, k) => s.replaceAll(k, "[REDACTED]"), v) : v,
+        ),
+        { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
+      );
+    }
     const maxJobs = clampInt(cfg.maxJobs, 50, 1, 200);
     const runtime = ctx.getService<RuntimeService>("runtime");
     const persistedPath =
@@ -291,31 +304,52 @@ const schedulerPlugin: VidecyPlugin = {
     let disposed = false;
     let persistChain: Promise<void> = Promise.resolve();
 
-    function persistJobs(): Promise<void> {
-      if (!persistedPath) return Promise.resolve();
-      const snapshot = JSON.stringify(
-        {
-          version: 1,
-          jobs: [...jobs.values()],
-        },
-        null,
-        2,
-      );
-      persistChain = persistChain
-        .catch(() => {})
-        .then(async () => {
-          const dir = dirname(persistedPath);
-          await mkdir(dir, { recursive: true });
-          const tmpPath = `${persistedPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-          try {
-            await writeFile(tmpPath, snapshot, "utf8");
-            await rename(tmpPath, persistedPath);
-          } catch (err) {
-            await rm(tmpPath, { force: true }).catch(() => {});
-            throw err;
-          }
-        });
-      return persistChain;
+    // Serialize the read, snapshot write and publication together, including timer firings.
+    async function change<T>(apply: () => Promise<T>): Promise<T> {
+      const previous = persistChain;
+      const gate = Promise.withResolvers<void>();
+      persistChain = gate.promise;
+      await previous;
+      try {
+        return await apply();
+      } finally {
+        gate.resolve();
+      }
+    }
+
+    async function persistJobs(state = jobs) {
+      if (!persistedPath) return;
+      const snapshot = JSON.stringify({ version: 1, jobs: [...state.values()] }, null, 2);
+      await mkdir(dirname(persistedPath), { recursive: true });
+      const tmpPath = `${persistedPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        await writeFile(tmpPath, snapshot, "utf8");
+        await rename(tmpPath, persistedPath);
+      } catch (err) {
+        await rm(tmpPath, { force: true });
+        throw err;
+      }
+    }
+
+    async function commitJob(id: string, job?: ScheduledJob) {
+      const next = new Map(jobs);
+      if (job) next.set(id, job);
+      else next.delete(id);
+      await persistJobs(next);
+      if (job) {
+        jobs.set(id, job);
+        armJobTimer(job);
+      } else {
+        jobs.delete(id);
+        clearJobTimer(id);
+      }
+    }
+
+    async function setEnabled(job: ScheduledJob, enabled: boolean) {
+      const updatedAt = Date.now();
+      const next = { ...job, enabled, updatedAt, nextRunAt: enabled ? computeNextRunAt(job, updatedAt) : null };
+      await commitJob(job.id, next);
+      return next;
     }
 
     function clearJobTimer(jobId: string): void {
@@ -356,7 +390,11 @@ const schedulerPlugin: VidecyPlugin = {
           armJobTimer(job);
           return;
         }
-        executeJob(job, false, scheduledAt);
+        void change(async () => {
+          if (disposed || jobs.get(job.id) !== job || !job.enabled) return;
+          executeJob(job, false, scheduledAt);
+          await persistJobs();
+        }).catch((error) => console.error("Scheduler timer failed", job.id, error));
       }, delay);
       timers.set(job.id, handle);
     }
@@ -378,8 +416,24 @@ const schedulerPlugin: VidecyPlugin = {
       if (!runtime) {
         result = { kind: "error", status: 503, error: "Runtime service unavailable" };
       } else {
+        const base = runtime.getSession(job.sessionId);
+        job.lastSessionId = job.sessionId;
+        if (job.sessionStrategy === "new" && base) {
+          if (!runtime.createSession) throw Error("无法创建任务会话");
+          job.lastSessionId = runtime.createSession({
+            title: job.name,
+            cwd: base.cwd,
+            isolated: base.isolated,
+            backendId: job.backendId ?? base.backendId,
+            model: job.model ?? (job.backendId ? undefined : base.model),
+            reasoningEffort: job.reasoningEffort ?? base.reasoningEffort,
+          }).id;
+        }
         const submitted = runtime.submitTurn({
-          sessionId: job.sessionId,
+          sessionId: job.lastSessionId,
+          scheduled: true,
+          allowedMcpServers: job.mcpServers,
+          reasoningEffort: job.reasoningEffort,
           prompt: job.prompt,
           backendId: job.backendId,
           model: job.model,
@@ -413,7 +467,20 @@ const schedulerPlugin: VidecyPlugin = {
         job.lastError = result.error;
       }
 
-      if (!isManual) {
+      job.history = [
+        {
+          at: now,
+          sessionId: job.lastSessionId ?? job.sessionId,
+          status: result.kind,
+          error: job.lastError ?? undefined,
+        },
+        ...(job.history ?? []),
+      ].slice(0, 10);
+      if (job.scheduleMode === "once") {
+        clearJobTimer(job.id);
+        job.enabled = false;
+        job.nextRunAt = null;
+      } else if (!isManual) {
         if (job.enabled && !disposed) {
           const baseMs = Math.max(now, scheduledAt ?? now);
           job.nextRunAt = computeNextRunAt(job, baseMs);
@@ -422,7 +489,6 @@ const schedulerPlugin: VidecyPlugin = {
           job.nextRunAt = null;
         }
       }
-      void persistJobs().catch(() => {});
       return result;
     }
 
@@ -432,9 +498,15 @@ const schedulerPlugin: VidecyPlugin = {
         const raw = JSON.parse(readFileSync(persistedPath, "utf8")) as { jobs?: unknown[] };
         if (Array.isArray(raw?.jobs)) {
           for (const item of raw.jobs) {
-            if (jobs.size >= maxJobs) break;
             if (!isValidPersistedJob(item)) continue;
             const restored: ScheduledJob = {
+              scheduleMode: item.scheduleMode ?? (item.cron ? "cron" : "interval"),
+              runAt: item.runAt,
+              sessionStrategy: item.sessionStrategy ?? "fixed",
+              reasoningEffort: item.reasoningEffort,
+              mcpServers: item.mcpServers,
+              history: item.history?.slice(0, 10) ?? [],
+              lastSessionId: item.lastSessionId,
               id: item.id,
               name: item.name,
               sessionId: item.sessionId,
@@ -482,11 +554,12 @@ const schedulerPlugin: VidecyPlugin = {
           clearTimeout(handle);
         }
         timers.clear();
-        await persistChain.catch(() => {});
+        await persistChain;
       };
     });
 
     function createJob(input: {
+      scheduleMode?:unknown;runAt?:unknown;sessionStrategy?:unknown;reasoningEffort?:unknown;mcpServers?:unknown;
       name?: unknown;
       sessionId?: unknown;
       prompt?: unknown;
@@ -496,8 +569,8 @@ const schedulerPlugin: VidecyPlugin = {
       model?: unknown;
       presetId?: unknown;
       enabled?: unknown;
-    }): { ok: true; job: ScheduledJob } | { ok: false; status: number; error: string } {
-      if (jobs.size >= maxJobs) {
+    },old?:ScheduledJob): { ok: true; job: ScheduledJob } | { ok: false; status: number; error: string } {
+      if (!old && jobs.size >= maxJobs) {
         return { ok: false, status: 400, error: `Maximum scheduled jobs (${maxJobs}) reached` };
       }
       const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
@@ -515,9 +588,51 @@ const schedulerPlugin: VidecyPlugin = {
         return { ok: false, status: 400, error: "prompt is required" };
       }
 
+      const values = secrets?.getRedactionValues() ?? [];
+      if (
+        [
+          input.name,
+          input.prompt,
+          input.backendId,
+          input.model,
+          input.presetId,
+          ...(Array.isArray(input.mcpServers) ? input.mcpServers : []),
+        ].some((v) => typeof v === "string" && values.some((k) => v.includes(k)))
+      )
+        return { ok: false, status: 400, error: "任务包含密钥" };
+      const scheduleMode = input.scheduleMode ?? (input.cron ? "cron" : "interval");
+      const sessionStrategy = input.sessionStrategy ?? "fixed";
+      const mcpServers = input.mcpServers ?? undefined,
+        reasoningEffort = input.reasoningEffort ?? undefined;
+      const invalid = { ok: false, status: 400, error: "调度参数无效" } as const;
+      if (
+        !["daily", "weekdays", "once", "interval", "cron"].includes(scheduleMode as string) ||
+        !["fixed", "new"].includes(sessionStrategy as string) ||
+        (reasoningEffort !== undefined && !["low", "medium", "high"].includes(reasoningEffort as string)) ||
+        (mcpServers !== undefined &&
+          (!Array.isArray(mcpServers) || mcpServers.some((n) => typeof n !== "string" || !n.trim()))) ||
+        (input.enabled !== undefined && typeof input.enabled !== "boolean")
+      )
+        return invalid;
+      let runAt: number | string | undefined;
+      if (scheduleMode === "daily" || scheduleMode === "weekdays") {
+        if (typeof input.runAt !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.runAt)) return invalid;
+        runAt = input.runAt;
+        const [h, m] = runAt.split(":").map(Number);
+        input.cron = m + " " + h + " * * " + (scheduleMode === "daily" ? "*" : "1-5");
+      } else if (scheduleMode === "once") {
+        runAt = typeof input.runAt === "number" ? input.runAt : Date.parse(String(input.runAt));
+        if (!Number.isFinite(runAt) || runAt <= Date.now()) return invalid;
+      }
       const hasInterval = input.intervalSeconds !== undefined && input.intervalSeconds !== null;
       const hasCron = input.cron !== undefined && input.cron !== null && input.cron !== "";
-      if (hasInterval === hasCron) {
+      if (
+        scheduleMode === "once"
+          ? hasInterval || hasCron
+          : hasInterval === hasCron ||
+            (scheduleMode === "interval" && !hasInterval) ||
+            (scheduleMode === "cron" && !hasCron)
+      ) {
         return {
           ok: false,
           status: 400,
@@ -541,7 +656,7 @@ const schedulerPlugin: VidecyPlugin = {
           };
         }
         intervalSeconds = input.intervalSeconds;
-      } else {
+      } else if (hasCron) {
         if (typeof input.cron !== "string") {
           return { ok: false, status: 400, error: "cron must be a 5-field string" };
         }
@@ -567,7 +682,14 @@ const schedulerPlugin: VidecyPlugin = {
           : prompt.slice(0, 48);
       const now = Date.now();
       const job: ScheduledJob = {
-        id: crypto.randomUUID(),
+        id: old?.id ?? crypto.randomUUID(),
+        scheduleMode: scheduleMode as ScheduledJob["scheduleMode"],
+        runAt,
+        sessionStrategy: sessionStrategy as ScheduledJob["sessionStrategy"],
+        reasoningEffort: reasoningEffort as ScheduledJob["reasoningEffort"],
+        mcpServers: mcpServers as string[] | undefined,
+        history: old?.history ?? [],
+        lastSessionId: old?.lastSessionId,
         name,
         sessionId,
         prompt,
@@ -583,16 +705,15 @@ const schedulerPlugin: VidecyPlugin = {
           ? { presetId: input.presetId.trim() }
           : {}),
         enabled,
-        createdAt: now,
+        createdAt: old?.createdAt ?? now,
         updatedAt: now,
-        nextRunAt: enabled ? computeNextRunAt({ intervalSeconds, cron }, now) : null,
-        lastRunAt: null,
-        lastRunStatus: null,
-        lastError: null,
-        runCount: 0,
+        nextRunAt: null,
+        lastRunAt: old?.lastRunAt ?? null,
+        lastRunStatus: old?.lastRunStatus ?? null,
+        lastError: old?.lastError ?? null,
+        runCount: old?.runCount ?? 0,
       };
-      jobs.set(job.id, job);
-      if (job.enabled) armJobTimer(job);
+      if (enabled) job.nextRunAt = computeNextRunAt(job, now);
       return { ok: true, job };
     }
 
@@ -610,6 +731,27 @@ const schedulerPlugin: VidecyPlugin = {
     }
 
     ctx.registerRoute({
+      method: "PUT",
+      path: "/jobs",
+      async handler({ req }) {
+        const body = await readObjectBody(req);
+        if (!body || typeof body.id !== "string") return json({ error: "需要任务 ID" }, 400);
+        const id = body.id;
+        return change(async () => {
+          const old = jobs.get(id);
+          if (!old) return json({ error: "任务不存在" }, 404);
+          const changed = body.scheduleMode !== undefined && body.scheduleMode !== old.scheduleMode;
+          const result = createJob(
+            { ...old, ...(changed && { intervalSeconds: undefined, cron: undefined, runAt: undefined }), ...body },
+            old,
+          );
+          if (!result.ok) return json({ error: result.error }, result.status);
+          await commitJob(result.job.id, result.job);
+          return json({ job: result.job });
+        });
+      },
+    });
+    ctx.registerRoute({
       method: "GET",
       path: "/jobs",
       handler() {
@@ -624,10 +766,12 @@ const schedulerPlugin: VidecyPlugin = {
       async handler(routeCtx) {
         const body = await readObjectBody(routeCtx.req);
         if (!body) return json({ error: "Invalid JSON body" }, 400);
-        const created = createJob(body);
-        if (!created.ok) return json({ error: created.error }, created.status);
-        await persistJobs();
-        return json({ job: created.job }, 201);
+        return change(async () => {
+          const created = createJob(body);
+          if (!created.ok) return json({ error: created.error }, created.status);
+          await commitJob(created.job.id, created.job);
+          return json({ job: created.job }, 201);
+        });
       },
     });
 
@@ -639,19 +783,12 @@ const schedulerPlugin: VidecyPlugin = {
         if (!body || typeof body.id !== "string" || typeof body.enabled !== "boolean") {
           return json({ error: "Expected string id and boolean enabled" }, 400);
         }
-        const job = jobs.get(body.id.trim());
-        if (!job) return json({ error: "Scheduled job not found" }, 404);
-        job.enabled = body.enabled;
-        job.updatedAt = Date.now();
-        if (job.enabled) {
-          job.nextRunAt = computeNextRunAt(job, job.updatedAt);
-          armJobTimer(job);
-        } else {
-          clearJobTimer(job.id);
-          job.nextRunAt = null;
-        }
-        await persistJobs();
-        return json({ job });
+        const { id, enabled } = body;
+        return change(async () => {
+          const job = jobs.get(id.trim());
+          if (!job) return json({ error: "Scheduled job not found" }, 404);
+          return json({ job: await setEnabled(job, enabled) });
+        });
       },
     });
 
@@ -664,11 +801,11 @@ const schedulerPlugin: VidecyPlugin = {
           return json({ error: "id is required" }, 400);
         }
         const id = body.id.trim();
-        if (!jobs.has(id)) return json({ error: "Scheduled job not found" }, 404);
-        clearJobTimer(id);
-        jobs.delete(id);
-        await persistJobs();
-        return json({ ok: true, id });
+        return change(async () => {
+          if (!jobs.has(id)) return json({ error: "Scheduled job not found" }, 404);
+          await commitJob(id);
+          return json({ ok: true, id });
+        });
       },
     });
 
@@ -680,11 +817,14 @@ const schedulerPlugin: VidecyPlugin = {
         if (!body || typeof body.id !== "string" || !body.id.trim()) {
           return json({ error: "id is required" }, 400);
         }
-        const job = jobs.get(body.id.trim());
-        if (!job) return json({ error: "Scheduled job not found" }, 404);
-        const result = executeJob(job, true);
-        await persistJobs();
-        return json({ job, result });
+        const id = body.id;
+        return change(async () => {
+          const job = jobs.get(id.trim());
+          if (!job) return json({ error: "Scheduled job not found" }, 404);
+          const result = executeJob(job, true);
+          await persistJobs();
+          return json({ job, result });
+        });
       },
     });
 
@@ -692,7 +832,7 @@ const schedulerPlugin: VidecyPlugin = {
       name: "schedule",
       description:
         "Manage scheduled background tasks: /schedule [list | add <sec> <prompt> | add --cron \"<expr>\" <prompt> | pause|resume|run|remove <id>]",
-      async run(rawArgs, cmdCtx) {
+      run: (rawArgs, cmdCtx) => change(async () => {
         const trimmed = rawArgs.trim();
         if (!trimmed || trimmed === "list") {
           if (jobs.size === 0) {
@@ -729,7 +869,7 @@ const schedulerPlugin: VidecyPlugin = {
               prompt,
             });
             if (!created.ok) return `创建定时任务失败：${created.error}`;
-            await persistJobs();
+            await commitJob(created.job.id, created.job);
             return `已创建定时任务 \`${created.job.id.slice(0, 8)}\`（cron \`${cronExpr}\`，下次运行：${formatTimestamp(created.job.nextRunAt)}）`;
           }
 
@@ -745,7 +885,7 @@ const schedulerPlugin: VidecyPlugin = {
             prompt,
           });
           if (!created.ok) return `创建定时任务失败：${created.error}`;
-          await persistJobs();
+          await commitJob(created.job.id, created.job);
           return `已创建定时任务 \`${created.job.id.slice(0, 8)}\`（每 ${intervalSeconds}s，下次运行：${formatTimestamp(created.job.nextRunAt)}）`;
         }
 
@@ -753,16 +893,7 @@ const schedulerPlugin: VidecyPlugin = {
           const found = findJobByIdOrPrefix(rest);
           if (!found.ok) return found.error;
           const enable = sub === "resume";
-          found.job.enabled = enable;
-          found.job.updatedAt = Date.now();
-          if (enable) {
-            found.job.nextRunAt = computeNextRunAt(found.job, found.job.updatedAt);
-            armJobTimer(found.job);
-          } else {
-            clearJobTimer(found.job.id);
-            found.job.nextRunAt = null;
-          }
-          await persistJobs();
+          await setEnabled(found.job, enable);
           return `${enable ? "已恢复" : "已暂停"}定时任务 \`${found.job.id.slice(0, 8)}\`（${found.job.name}）`;
         }
 
@@ -780,14 +911,12 @@ const schedulerPlugin: VidecyPlugin = {
         if (sub === "remove" || sub === "delete") {
           const found = findJobByIdOrPrefix(rest);
           if (!found.ok) return found.error;
-          clearJobTimer(found.job.id);
-          jobs.delete(found.job.id);
-          await persistJobs();
+          await commitJob(found.job.id);
           return `已删除定时任务 \`${found.job.id.slice(0, 8)}\`（${found.job.name}）`;
         }
 
         return `未知子命令 "${sub}"。支持：list、add、pause、resume、run、remove。`;
-      },
+      }),
     });
 
     ctx.registerWidget({

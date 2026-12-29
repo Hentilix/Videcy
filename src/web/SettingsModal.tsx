@@ -6,6 +6,7 @@ export interface SettingsModalProps {
   activeWorkspace?: string;
   resourceVersions: { memories: number; hooks: number };
   onResourceWrite: (section: "memories" | "hooks", method: string, id?: string, body?: object) => Promise<void>;
+  onJump:(id:string)=>void;
   onOpenPlugins:()=>void;
   open: boolean;
   settings: PublicSettingsSnapshot | null;

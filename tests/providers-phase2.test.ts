@@ -283,6 +283,7 @@ test("idle ACP TTL, LRU limit and ephemeral Codex operate on real processes", as
     acpIdleTimeoutMinutes: 0.002,
     acpMaxIdleSessions: 2,
     codexEphemeralChats: false,
+    codexEphemeralScheduled: false,
   };
   const b = createAcpBackend({
     id: "acp:codex",
@@ -292,10 +293,11 @@ test("idle ACP TTL, LRU limit and ephemeral Codex operate on real processes", as
     args: [script],
     resolvePoolPolicy: () => policy,
   });
-  const run = async (sessionId: string) => {
+  const run = async (sessionId: string, scheduled = false) => {
     await b.run(
       {
         sessionId,
+        scheduled,
         backendId: b.id,
         cwd: f.options.cwd,
         history: [],
@@ -337,6 +339,11 @@ test("idle ACP TTL, LRU limit and ephemeral Codex operate on real processes", as
     const ephemeral = await run("c");
     expect(ephemeral).toMatchObject({ meta: { ephemeral: true }, flag: true });
     await dead(ephemeral.pid);
+    expect((await run("scheduled", true)).flag).toBe(false);
+    policy.codexEphemeralScheduled = true;
+    policy.codexEphemeralChats = false;
+    expect(await run("scheduled-new", true)).toMatchObject({ meta: { ephemeral: true }, flag: true });
+    expect((await run("normal")).flag).toBe(false);
     for (const v of [0, 1441]) await f.call("settings/chat", "PUT", { acpIdleTimeoutMinutes: v }, 400);
   } finally {
     b.dispose();

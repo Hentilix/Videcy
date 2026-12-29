@@ -1408,6 +1408,11 @@ textarea:disabled {
   display:flex;align-items:center;gap:10px;min-height:44px;
   justify-content:space-between;border-bottom:1px solid var(--border);padding:9px 0;
 }
+.settings-body:is([data-section=agents],[data-section=projects],[data-section=plugins],[data-section=skills],[data-section=mcp],[data-section=scheduler]) .setting-row {flex-wrap:wrap}
+.settings-body .setting-group textarea {
+  max-width:100%;min-width:0;padding:7px 9px;resize:vertical;
+  font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--border-strong);border-radius:7px;
+}
 .setting-row>div:first-child {margin-right:auto;min-width:0}
 .setting-row small {display:block;margin-top:4px}
 .setting-row select,.setting-row input:not([type=checkbox]) {max-width:min(50%,260px)}
