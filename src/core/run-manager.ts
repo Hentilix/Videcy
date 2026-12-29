@@ -1,5 +1,7 @@
+import { redactText, redactToolFields, snapshotToolInput } from "./redaction";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { resolveCompactedHistory } from "./context";
+import type { HookRunner } from "./hooks";
+import { initialSessionTitle, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
 import type { VidecyKernel } from "./kernel";
 import type { SessionStore } from "./store";
 import type {
@@ -95,7 +97,11 @@ export class RunManager {
   } = { "run:start": new Set(), "run:end": new Set(), "queue:updated": new Set() };
   private closed = false;
 
-  constructor(private readonly kernel: VidecyKernel, private readonly store: SessionStore) {}
+  constructor(private readonly kernel: VidecyKernel, private readonly store: SessionStore,
+    private readonly options: {
+      getRedactionValues?: () => readonly string[];
+      hookRunner?: Pick<HookRunner,"runBeforeRun"|"trigger"|"waitForSession">;
+    } = {}) {}
 
   on<K extends keyof RunManagerEventMap>(event: K, handler: (payload: RunManagerEventMap[K]) => void): Disposable {
     this.listeners[event].add(handler);
@@ -134,7 +140,12 @@ export class RunManager {
   private validate(input: RunSubmitInput) {
     const session = this.store.getSession(input.sessionId);
     if (!session) return { status: 404, error: "Session not found" } as const;
-    const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    // Protect the queue, SSE replay, session title and user message before any of them see the command.
+    const remember = /^\/remember(?=\s|$)/i.exec(prompt);
+    if (remember && this.options.getRedactionValues) {
+      prompt = remember[0] + redactText(prompt.slice(remember[0].length), this.options.getRedactionValues());
+    }
     if (!prompt) return { status: 400, error: "Prompt is required" } as const;
     if (input.model !== undefined && typeof input.model !== "string") {
       return { status: 400, error: "Invalid model" } as const;
@@ -256,12 +267,29 @@ export class RunManager {
         meta: preset ? { presetId: preset.id } : undefined,
       });
       if (session.title === "New Session") {
-        this.store.updateSession(sessionId, { title: prompt.slice(0, 40) + (prompt.length > 40 ? "..." : "") });
+        this.store.updateSession(sessionId, { title: initialSessionTitle(prompt) });
       }
       broadcast(run, { type: "user_message", message });
+      const {hookRunner,getRedactionValues} = this.options;
+      const ctx = {sessionId,workspacePath:session.cwd};
+      const extra = hookRunner && await hookRunner.runBeforeRun({...ctx,signal});
+      if (signal.aborted) {
+        finishReason = "aborted";
+        broadcast(run, {type:"done",finishReason});
+        return;
+      }
+      const memories = this.store.listMemories();
+      const values = getRedactionValues?.() ?? [];
+      const safeHistory = values.length ? history.map(m => ({
+        ...m, content:redactText(m.content,values),
+        ...(m.meta && {meta:snapshotToolInput(m.meta,values) as typeof m.meta}),
+      })) : history;
+      const {systemPrompt} = resolveSessionSystemPrompt({systemPrompt:preset?.instructions ?? "",query:prompt,
+        workspacePath:session.cwd,memories,redactionValues:values});
+      const injected = extra && redactText(extra.injectedPrompt,values);
       const result = await this.kernel.runTurn({
-        sessionId, prompt, history, branch: session.branch, presetId: preset?.id,
-        systemPrompt: preset?.instructions ?? "", cwd: session.cwd,
+        sessionId, prompt, history:safeHistory, branch: session.branch, presetId: preset?.id,
+        systemPrompt: [systemPrompt,injected].filter(Boolean).join("\n\n"), cwd: session.cwd,
         backendId, model: preset?.model ?? model, signal,
       }, event => broadcast(run, event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
         const turn = {sessionId, userMessageId: message.id, active: true};
@@ -274,13 +302,20 @@ export class RunManager {
       } : undefined);
       error = result.error;
       finishReason = signal.aborted ? "aborted" : result.finishReason;
-      const { assistantText, thinking, toolCalls, usage, durationMs } = result;
+      const { assistantText, thinking, usage, durationMs } = result;
+      // A tool or plugin may register a new secret after the original event was emitted.
+      const latest = result.toolCalls?.length ? getRedactionValues?.() ?? [] : [];
+      const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
       if (assistantText.trim() || thinking?.trim() || toolCalls?.length) {
         const reply = this.store.appendMessage({
           sessionId, role: "assistant", content: assistantText, backendId: result.backendId,
           model: result.model, meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
         });
         broadcast(run, { type: "assistant_message", message: reply });
+      }
+      if (hookRunner) {
+        await hookRunner.waitForSession(sessionId);
+        await hookRunner.trigger("after_run",ctx);
       }
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);

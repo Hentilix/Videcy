@@ -1,11 +1,12 @@
 import { contextHistory } from "../core/context";
 import { normalizeProviderBaseUrl } from "../core/settings";
-import { createDeltaRedactor } from "../core/redaction";
-import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, UnifiedEvent } from "../core/types";
+import { createDeltaRedactor, redactText, snapshotToolInput } from "../core/redaction";
+import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
 export interface OpenAiCompatConfig extends ProviderDescriptor {
   resolveOverride?: () => ProviderRuntimeOverride | undefined;
   kernel?: KernelView;
+  getRedactionValues?: () => readonly string[];
   maxToolRounds?: number;
 }
 
@@ -81,12 +82,30 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       const tokenCount = (value: unknown) =>
         typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && String(value) !== apiKey
           ? value : undefined;
-      const redact = (text: string) => text.replaceAll(apiKey, "[REDACTED]");
+      const secrets = new Set([apiKey]);
+      const refresh = () => {
+        const values = config.getRedactionValues?.() ??
+          config.kernel?.getService<SecretsService>("secrets")?.getRedactionValues() ?? [];
+        for (const value of values) if (value) secrets.add(value);
+      };
+      refresh();
+      const redact = (text: string) => redactText(text, secrets);
       const safeError = (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        return message.includes(apiKey) ? new Error(redact(message)) : error;
+        const safe = redact(message);
+        return safe === message ? error : new Error(safe);
       };
-      const deltas = createDeltaRedactor([apiKey], (type, text) => emit({ type, text }));
+      const deltas = createDeltaRedactor(secrets, (type, text) => emit({ type, text }));
+      // Decode JSON escapes before masking. Preserve malformed tool calls for the usual error path.
+      const safeArguments = (raw: string) => {
+        if (!raw.trim()) return "{}";
+        try {
+          return JSON.stringify(snapshotToolInput(JSON.parse(raw), [...secrets]));
+        } catch (error) {
+          if (error instanceof SyntaxError) return redact(raw);
+          throw error;
+        }
+      };
       const baseUrl = resolveBaseUrl(override);
       const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const messages: OpenAiMessage[] = [
@@ -102,6 +121,20 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         if (req.signal.aborted) {
           emit({ type: "done", finishReason: "aborted" });
           return;
+        }
+
+        // Revisit earlier rounds when a tool has added credentials during this turn.
+        refresh();
+        for (const message of messages) {
+          if (message.content) message.content = redact(message.content);
+          if (message.role === "tool") message.tool_call_id = redact(message.tool_call_id);
+          if (message.role !== "assistant") continue;
+          if (message.reasoning_content) message.reasoning_content = redact(message.reasoning_content);
+          for (const call of message.tool_calls ?? []) {
+            call.id = redact(call.id);
+            call.function.name = redact(call.function.name);
+            call.function.arguments = safeArguments(call.function.arguments);
+          }
         }
 
         const availableTools = config.kernel?.listTools() ?? [];
@@ -258,12 +291,13 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           return;
         }
 
+        refresh();
         const pendingToolCalls = Array.from(toolCallMap.entries())
           .sort((a, b) => a[0] - b[0])
           .map(([idx, tc]) => ({
             id: redact(tc.id) || `call_${round}_${idx}`,
             name: redact(tc.name),
-            arguments: redact(tc.arguments),
+            arguments: tc.arguments.trim() ? tc.arguments : "{}",
           }))
           .filter((tc) => tc.name.length > 0);
 
@@ -288,7 +322,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           tool_calls: pendingToolCalls.map((tc) => ({
             id: tc.id,
             type: "function",
-            function: { name: tc.name, arguments: tc.arguments.trim() ? tc.arguments : "{}" },
+            function: { name: tc.name, arguments: tc.arguments },
           })),
         });
 
@@ -298,28 +332,21 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             return;
           }
 
-          const rawArgs = tc.arguments.trim();
+          refresh();
+          tc.id = redact(tc.id);
+          tc.name = redact(tc.name);
           let parsedArgs: unknown;
           let parseError: string | undefined;
-          if (!rawArgs) {
-            parsedArgs = {};
-          } else {
-            try {
-              parsedArgs = JSON.parse(rawArgs, (_key, value) => {
-                if (typeof value === "string") return redact(value);
-                if (value && typeof value === "object" && !Array.isArray(value)) {
-                  return Object.fromEntries(Object.entries(value).map(([key, v]) => [redact(key), v]));
-                }
-                return value;
-              });
-            } catch (err) {
-              parseError = err instanceof Error ? err.message : String(err);
-            }
+          try {
+            parsedArgs = snapshotToolInput(JSON.parse(tc.arguments), [...secrets]);
+          } catch (err) {
+            if (!(err instanceof SyntaxError)) throw err;
+            parseError = err.message;
           }
 
           if (parseError !== undefined) {
             const errOutput = redact(`Invalid JSON arguments: ${parseError}`);
-            emit({ type: "tool_call", id: tc.id, name: tc.name, input: tc.arguments });
+            emit({ type: "tool_call", id: tc.id, name: tc.name, input: redact(tc.arguments) });
             emit({ type: "tool_result", id: tc.id, name: tc.name, output: errOutput, isError: true });
             messages.push({ role: "tool", tool_call_id: tc.id, content: errOutput });
             continue;
@@ -335,6 +362,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
               })
             : { output: `Unknown tool: ${tc.name}`, isError: true };
 
+          refresh();
           const output = redact(result.output);
           emit({
             type: "tool_result",

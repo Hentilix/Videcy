@@ -27,6 +27,7 @@ export const BUILTIN_API_PROVIDERS: readonly ProviderDescriptor[] = [
 ];
 
 export function createBuiltinBackendsPlugin(options: {
+  getRedactionValues?: () => readonly string[];
   resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
 } = {}): VidecyPlugin {
   return {
@@ -40,6 +41,7 @@ export function createBuiltinBackendsPlugin(options: {
         ctx.registerBackend(createOpenAiCompatBackend({
           ...provider,
           kernel: ctx.kernel,
+          getRedactionValues: options.getRedactionValues,
           resolveOverride: () => options.resolveProviderOverride?.(provider.id),
         }));
       }

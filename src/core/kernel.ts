@@ -1,3 +1,4 @@
+import { redactText, redactToolFields } from "./redaction";
 import { applyToolEvent, mergeUsage } from "./context";
 import type {
   AfterRunContext,
@@ -15,6 +16,7 @@ import type {
   RegisteredPluginRoute,
   RunHookContext,
   RunRequest,
+  SecretsService,
   SlashCommand,
   ToolDefinition,
   ToolExecutionContext,
@@ -116,25 +118,6 @@ function normalizePluginRoute(pluginName: string, route: PluginRoute): Registere
     fullPath: `/api/ext/${pluginName}${normalizedPath}`,
     handler: route.handler,
   };
-}
-
-function snapshotToolInput(value: unknown, ancestors = new Set<object>()): unknown {
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value === "function" || typeof value === "symbol") return undefined;
-  if (typeof value === "number" && !Number.isFinite(value)) return null;
-  if (value === null || typeof value !== "object") return value;
-  if (value instanceof Date) return value.toJSON();
-  if (ancestors.has(value)) return "[Circular]";
-
-  // Track the current path only. A shared child in two branches is not a cycle.
-  ancestors.add(value);
-  const result = Array.isArray(value)
-    ? Array.from(value, item => snapshotToolInput(item, ancestors) ?? null)
-    : Object.fromEntries(Object.entries(value)
-        .map(([key, item]) => [key, snapshotToolInput(item, ancestors)])
-        .filter(([, item]) => item !== undefined));
-  ancestors.delete(value);
-  return result;
 }
 
 function validDependencies(value: unknown): value is string[] {
@@ -244,7 +227,11 @@ export class VidecyKernel implements KernelView {
 
   private readonly disposeTimeoutMs: number;
 
-  constructor(options?: { disposeTimeoutMs?: number }) {
+  private readonly getRedactionValues: () => readonly string[];
+
+  constructor(options?: { disposeTimeoutMs?: number; getRedactionValues?: () => readonly string[] }) {
+    this.getRedactionValues = options?.getRedactionValues ??
+      (() => this.getService<SecretsService>("secrets")?.getRedactionValues() ?? []);
     this.disposeTimeoutMs = options?.disposeTimeoutMs ?? 5000;
   }
 
@@ -652,9 +639,9 @@ export class VidecyKernel implements KernelView {
         abortPromise,
         timeoutPromise,
       ]);
-      return capToolOutput(raced);
+      return capToolOutput({...raced,output:redactText(raced.output, this.getRedactionValues())});
     } catch (err) {
-      return capToolOutput({ output: toSafeError(err).message, isError: true });
+      return capToolOutput({ output: redactText(toSafeError(err).message, this.getRedactionValues()), isError: true });
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
@@ -714,6 +701,7 @@ export class VidecyKernel implements KernelView {
     let responder: string | undefined;
 
     for (const hook of [...this.beforeRunHooks]) {
+      if (req.signal.aborted) break;
       const { backendId, model } = hookCtx.request;
       try {
         if (beforeRunScope) await beforeRunScope(() => hook.fn(hookCtx));
@@ -760,7 +748,7 @@ export class VidecyKernel implements KernelView {
             trace.thinking = (trace.thinking ?? "") + ev.text;
           } else if (ev.type === "tool_call" || ev.type === "tool_result") {
             // Capture provider-owned input once, before both trace collection and SSE replay buffering.
-            if (ev.type === "tool_call") ev = { ...ev, input: snapshotToolInput(ev.input) ?? null };
+            ev = redactToolFields(ev, this.getRedactionValues());
             trace.toolCalls = applyToolEvent(trace.toolCalls ?? [], ev);
           } else if (ev.type === "usage") {
             const usage = mergeUsage(trace.usage, ev);

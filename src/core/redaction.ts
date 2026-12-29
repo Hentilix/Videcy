@@ -37,14 +37,15 @@ export function createStreamRedactor<T extends string>(
       let matched = 0;
       for (const secret of secrets) {
         const index = pending.indexOf(secret);
-        if (index >= 0 && (index < cut || (index === cut && secret.length > matched))) {
+        if (index >= 0 && (index < cut || (index === cut && matched > 0 && secret.length > matched))) {
           cut = index;
           matched = secret.length;
         }
         // A full occurrence is already the earliest possible start for this secret.
         if (final || index >= 0) continue;
         let i = pending.indexOf(secret[0]!, Math.max(0, pending.length - secret.length + 1));
-        while (i >= 0 && i < cut) {
+        // At the same offset, defer a shorter complete match until the longer prefix resolves.
+        while (i >= 0 && i <= cut) {
           if (secret.startsWith(pending.slice(i))) {
             cut = i;
             matched = 0;
@@ -90,5 +91,45 @@ export function createDeltaRedactor(secrets: RedactionValues, emit: (type: Delta
       channels.text_delta.flush();
       merged.flush();
     },
+  };
+}
+
+export function redactText(text: string, secrets: Iterable<string>): string {
+  for (const value of [...new Set(secrets)].filter(Boolean).sort((a,b) => b.length - a.length)) {
+    text = text.replaceAll(value, "[REDACTED]");
+  }
+  return text;
+}
+
+export function snapshotToolInput(value: unknown, secrets: readonly string[], ancestors = new Set<object>()): unknown {
+  if (typeof value === "bigint") value = value.toString();
+  if (value instanceof Date) value = value.toJSON();
+  if (typeof value === "string") return redactText(value,secrets);
+  if (typeof value === "number" && secrets.includes(String(value))) return "[REDACTED]";
+  if (typeof value === "function" || typeof value === "symbol") return undefined;
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) return "[Circular]";
+
+  // Track the current path only. A shared child in two branches is not a cycle.
+  ancestors.add(value);
+  const result = Array.isArray(value)
+    ? Array.from(value, item => snapshotToolInput(item, secrets, ancestors) ?? null)
+    : Object.fromEntries(Object.entries(value)
+        .map(([key, item]) => [redactText(key,secrets), snapshotToolInput(item, secrets, ancestors)])
+        .filter(([, item]) => item !== undefined));
+  ancestors.delete(value);
+  return result;
+}
+
+export function redactToolFields<T extends { id: string; name: string; input?: unknown; output?: string }>(
+  tool: T, secrets: readonly string[],
+): T {
+  return {
+    ...tool,
+    id: redactText(tool.id, secrets),
+    name: redactText(tool.name, secrets),
+    ...("input" in tool && {input:snapshotToolInput(tool.input, secrets) ?? null}),
+    ...(typeof tool.output === "string" && {output:redactText(tool.output, secrets)}),
   };
 }

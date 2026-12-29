@@ -1,3 +1,4 @@
+import type { HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -5,6 +6,24 @@ import { isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSes
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
+
+type MemoryData = Omit<MemoryRecord,"id"|"createdAt"|"updatedAt">;
+type HookData = Omit<LifecycleHookRecord,"id"|"createdAt"|"updatedAt">;
+type MemoryRow = Omit<MemoryRecord,"tags"|"pinned"> & {tags:string; pinned:number};
+type HookRow = Omit<LifecycleHookRecord,"enabled"> & {enabled:number};
+const MEMORY_SELECT = `SELECT id,title,content,tags_json AS tags,scope,workspace_path AS workspacePath,pinned,
+  created_at AS createdAt,updated_at AS updatedAt FROM memories`;
+const HOOK_SELECT = `SELECT id,name,event,action_type AS actionType,enabled,workspace_filter AS workspaceFilter,
+  prompt_text AS promptText,command,timeout_ms AS timeoutMs,created_at AS createdAt,updated_at AS updatedAt FROM hooks`;
+
+function memoryRecord(row: MemoryRow): MemoryRecord {
+  return {...row,tags:JSON.parse(row.tags),pinned:!!row.pinned,workspacePath:row.workspacePath ?? undefined};
+}
+
+function hookRecord(row: HookRow): LifecycleHookRecord {
+  return {...row,enabled:!!row.enabled,workspaceFilter:row.workspaceFilter ?? undefined,
+    promptText:row.promptText ?? undefined,command:row.command ?? undefined};
+}
 
 const SESSION_QUERY = `SELECT s.*, b.parent_id, b.message_id, b.inherited_count
   FROM sessions s LEFT JOIN branches b ON b.session_id = s.id`;
@@ -187,12 +206,119 @@ export class SessionStore {
       CREATE INDEX IF NOT EXISTS idx_messages_session_created
         ON messages(session_id, created_at);
 
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL, tags_json TEXT NOT NULL,
+        scope TEXT NOT NULL, workspace_path TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope,workspace_path);
+      CREATE INDEX IF NOT EXISTS idx_memories_pinned ON memories(pinned DESC,updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS hooks (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, event TEXT NOT NULL, action_type TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, workspace_filter TEXT, prompt_text TEXT, command TEXT,
+        timeout_ms INTEGER NOT NULL DEFAULT 5000, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hooks_event ON hooks(event,enabled);
+
+      CREATE TABLE IF NOT EXISTS hook_logs (
+        id TEXT PRIMARY KEY, hook_id TEXT, hook_name TEXT NOT NULL, event TEXT NOT NULL,
+        action_type TEXT NOT NULL, session_id TEXT, workspace_path TEXT, status TEXT NOT NULL,
+        exit_code INTEGER, duration_ms INTEGER NOT NULL, output TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_logs_created ON hook_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_logs_hook ON hook_logs(hook_id,created_at DESC);
+
       CREATE TABLE IF NOT EXISTS kv_settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
+  }
+
+  listMemories(): MemoryRecord[] {
+    return this.db.query<MemoryRow, []>(MEMORY_SELECT + " ORDER BY pinned DESC, updated_at DESC, rowid DESC").all().map(memoryRecord);
+  }
+
+  getMemory(id: string): MemoryRecord | null {
+    const row = this.db.query<MemoryRow, [string]>(MEMORY_SELECT + " WHERE id=?").get(id);
+    return row && memoryRecord(row);
+  }
+
+  countMemories(): number {
+    return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM memories").get()!.n;
+  }
+
+  createMemory(m: MemoryData): MemoryRecord {
+    const id = crypto.randomUUID(), now = Date.now();
+    this.db.run(`INSERT INTO memories(id,title,content,tags_json,scope,workspace_path,pinned,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`, [id,m.title,m.content,JSON.stringify(m.tags),m.scope,m.workspacePath ?? null,+m.pinned,now,now]);
+    return this.getMemory(id)!;
+  }
+
+  updateMemory(id: string, m: MemoryData): MemoryRecord | null {
+    this.db.run(`UPDATE memories SET title=?,content=?,tags_json=?,scope=?,workspace_path=?,pinned=?,updated_at=? WHERE id=?`,
+      [m.title,m.content,JSON.stringify(m.tags),m.scope,m.workspacePath ?? null,+m.pinned,Date.now(),id]);
+    return this.getMemory(id);
+  }
+
+  deleteMemory(id: string): boolean {
+    return this.db.run("DELETE FROM memories WHERE id=?", [id]).changes > 0;
+  }
+
+  listHooks({event,enabledOnly}: {event?: HookEvent; enabledOnly?: boolean} = {}): LifecycleHookRecord[] {
+    const where = [event && "event=?", enabledOnly && "enabled=1"].filter(Boolean).join(" AND ");
+    return this.db.query<HookRow, string[]>(HOOK_SELECT + (where ? " WHERE " + where : "") + " ORDER BY rowid")
+      .all(...event ? [event] : []).map(hookRecord);
+  }
+
+  getHook(id: string): LifecycleHookRecord | null {
+    const row = this.db.query<HookRow, [string]>(HOOK_SELECT + " WHERE id=?").get(id);
+    return row && hookRecord(row);
+  }
+
+  countHooks(): number {
+    return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM hooks").get()!.n;
+  }
+
+  createHook(h: HookData): LifecycleHookRecord {
+    const id = crypto.randomUUID(), now = Date.now();
+    this.db.run(`INSERT INTO hooks(id,name,event,action_type,enabled,workspace_filter,prompt_text,command,timeout_ms,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`, [id,h.name,h.event,h.actionType,+h.enabled,h.workspaceFilter ?? null,
+      h.promptText ?? null,h.command ?? null,h.timeoutMs,now,now]);
+    return this.getHook(id)!;
+  }
+
+  updateHook(id: string, h: HookData): LifecycleHookRecord | null {
+    this.db.run(`UPDATE hooks SET name=?,event=?,action_type=?,enabled=?,workspace_filter=?,prompt_text=?,command=?,
+      timeout_ms=?,updated_at=? WHERE id=?`, [h.name,h.event,h.actionType,+h.enabled,h.workspaceFilter ?? null,
+      h.promptText ?? null,h.command ?? null,h.timeoutMs,Date.now(),id]);
+    return this.getHook(id);
+  }
+
+  deleteHook(id: string): boolean {
+    return this.db.run("DELETE FROM hooks WHERE id=?", [id]).changes > 0;
+  }
+
+  appendHookLog(entry: Omit<HookLogRecord,"id"|"createdAt"> & {createdAt?:number}, maxRetained = 200): HookLogRecord {
+    const log = {...entry,id:crypto.randomUUID(),createdAt:entry.createdAt ?? Date.now()};
+    this.db.transaction(() => {
+      this.db.run(`INSERT INTO hook_logs(id,hook_id,hook_name,event,action_type,session_id,workspace_path,status,exit_code,
+        duration_ms,output,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [log.id,log.hookId ?? null,log.hookName,log.event,
+        log.actionType,log.sessionId ?? null,log.workspacePath ?? null,log.status,log.exitCode,log.durationMs,log.output,log.createdAt]);
+      this.db.run(`DELETE FROM hook_logs WHERE rowid IN
+        (SELECT rowid FROM hook_logs ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET ?)`, [maxRetained]);
+    })();
+    return log;
+  }
+
+  listHookLogs({hookId,limit = 200}: {hookId?:string;limit?:number} = {}): HookLogRecord[] {
+    return this.db.query<HookLogRecord, (string|number)[]>(`SELECT id,hook_id AS hookId,hook_name AS hookName,event,
+      action_type AS actionType,session_id AS sessionId,workspace_path AS workspacePath,status,exit_code AS exitCode,
+      duration_ms AS durationMs,output,created_at AS createdAt FROM hook_logs ${hookId ? "WHERE hook_id=?" : ""}
+      ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(...hookId ? [hookId,limit] : [limit])
+      .map(row => ({...row,hookId:row.hookId ?? undefined,sessionId:row.sessionId ?? undefined,workspacePath:row.workspacePath ?? undefined}));
   }
 
   createSession(input: {

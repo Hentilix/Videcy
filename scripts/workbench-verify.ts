@@ -2675,7 +2675,7 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 5);
+    assert.equal(all("[data-settings-tab]").length, 7);
     assert.equal(document.documentElement.getAttribute("data-theme"), "light");
     for (const [name, value, attr] of [
       ["theme", "dark", "theme"],
@@ -2779,6 +2779,71 @@ try {
       assert.ok(!document.body.innerHTML.includes(value));
       assert.ok(!JSON.stringify([...persistent, ...storage]).includes(value));
     }
+    await tab("memory");
+    const field = (name:string) => '.settings-body [name="' + name + '"]';
+    await fill(field("title"),"R21 memory");
+    await fill(field("content"),"offline recall");
+    await fill(field("tags"),"Demo, test");
+    action("save-memory");
+    await wait(() => saved() && document.querySelector("[data-memory]"),"create memory");
+    const memory = settingsApp.store.listMemories()[0]!;
+    assert.deepEqual(memory.tags,["demo","test"]);
+    await fill(field("q"),"unmatched");
+    await wait(() => !document.querySelector("[data-memory]"),"filter out memory");
+    await fill(field("q"),"DEMO");
+    await wait(() => document.querySelector("[data-memory]"),"search tag");
+    action("edit-memory");
+    await wait(() => get<HTMLInputElement>(field("title")).value === memory.title,"edit memory");
+    await fill(field("content"),"updated recall");
+    action("save-memory");
+    await wait(() => saved() && get("[data-memory]").textContent?.includes("updated recall"),"update memory");
+    for (const pinned of [true,false]) {
+      action("pin-memory");
+      await wait(() => saved() && settingsApp.store.getMemory(memory.id)?.pinned === pinned,"toggle memory pin");
+    }
+    action("delete-memory");
+    await wait(() => saved() && !document.querySelector("[data-memory]") && settingsApp.store.countMemories()===0,"delete memory");
+
+    await tab("hooks");
+    await fill(field("name"),"R21 prompt");
+    await fill(field("promptText"),"readonly test");
+    action("save-hook");
+    await wait(() => saved() && document.querySelector("[data-hook]"),"create hook");
+    action("edit-hook");
+    await wait(() => get<HTMLInputElement>(field("name")).value==="R21 prompt","edit hook");
+    await fill(field("name"),"Edited prompt");
+    action("save-hook");
+    await wait(() => saved() && get("[data-hook]").textContent?.includes("Edited prompt"),"update hook");
+    for (const enabled of [false,true,false]) {
+      action("toggle-hook");
+      await wait(() => saved() && settingsApp.store.listHooks()[0]?.enabled===enabled,"toggle hook");
+    }
+    action("test-hook");
+    await wait(() => saved() && get("[data-hook-logs]").textContent?.includes("readonly test"),"test disabled injection");
+    action("delete-hook");
+    await wait(() => saved() && !document.querySelector("[data-hook]"),"delete injection");
+    await fill(field("name"),"R21 command");
+    choose(field("event"),"after_run");
+    await wait(() => document.querySelector(field("command")),"switch to command");
+    assert.ok(get<HTMLOptionElement>(field("actionType")+' option[value="inject_prompt"]').disabled);
+    await fill(field("command"),"echo "+credentials[1]);
+    action("save-hook");
+    await wait(() => saved() && document.querySelector("[data-hook]"),"create command");
+    action("edit-hook");
+    await wait(() => get<HTMLInputElement>(field("name")).value === "R21 command","edit command");
+    assert.ok(get<HTMLTextAreaElement>(field("command")).value.includes("[REDACTED]"));
+    await fill(field("name"),"Renamed command");
+    action("save-hook");
+    await wait(() => saved() && get("[data-hook]").textContent?.includes("Renamed command"),"rename command");
+    assert.ok(settingsApp.store.listHooks()[0]?.command === "echo "+credentials[1],"rename preserves masked command");
+    action("test-hook");
+    await wait(() => saved() && get("[data-hook-logs]").textContent?.includes("[REDACTED]"),"redacted test log");
+    assert.ok(!get(".settings-body").textContent?.includes(credentials[1]!));
+    assert.equal(settingsApp.store.listHookLogs()[0]?.status,"ok");
+    action("delete-hook");
+    await wait(() => saved() && !document.querySelector("[data-hook]") && !settingsApp.store.countHooks(),"delete command");
+    console.log("PASS · R21 Memory CRUD, search, pin, Hooks editing, toggling, testing and redacted logs");
+    await tab("secrets");
     action("delete-secret");
     await wait(() => !document.querySelector('[data-secret="R19_DEPLOY"]'), "delete secret");
     assert.deepEqual((await snapshot()).secrets, []);
@@ -3100,6 +3165,64 @@ try {
       }
       assert.equal(issued, 1, "same-section writes must stay ordered across dialogs");
       console.log("PASS · R19 " + section + " writes survive close and reopen with delayed responses");
+    }
+
+    for (const section of ["memory", "hooks"]) {
+      const memory = section === "memory";
+      const endpoint = memory ? "/api/memories" : "/api/hooks";
+      const card = memory ? "[data-memory]" : "[data-hook]";
+      const gate = Promise.withResolvers<void>();
+      let held = false;
+      let reopenedRead = false;
+      intercept = async (url, init) => {
+        if (url === endpoint && init?.method === "POST") {
+          held = true;
+          await gate.promise;
+        }
+        const response = await settingsFetch(url,init)!;
+        if (held && url.startsWith(endpoint) && (!init?.method || init.method === "GET")) reopenedRead = true;
+        return response;
+      };
+      await tab(section);
+      await wait(saved, "load " + section);
+      await fill(field(memory ? "title" : "name"),"Delayed R21");
+      await fill(field(memory ? "content" : "promptText"),"new data");
+      action(memory ? "save-memory" : "save-hook");
+      await wait(() => held, "hold " + section + " before server write");
+      await reopen(section);
+      await wait(() => reopenedRead && saved(), "read old " + section + " while write pending");
+      assert.equal(all(card).length,0);
+      gate.resolve();
+      await wait(() => all(card).length === 1 && get(card).textContent?.includes("Delayed R21"),
+        "reopened " + section + " receives prior dialog write");
+      const releaseToggle = Promise.withResolvers<void>();
+      const patches: object[] = [];
+      intercept = async (url, init) => {
+        if (url.startsWith(endpoint + "/") && init?.method === "PUT") {
+          patches.push(JSON.parse(String(init.body)));
+          if (patches.length === 1) await releaseToggle.promise;
+        }
+        return settingsFetch(url, init)!;
+      };
+      action(memory ? "pin-memory" : "toggle-hook");
+      await wait(() => patches.length === 1, "hold toggle before " + section + " edit");
+      await reopen(section);
+      await wait(() => all(card).length === 1, "read previous toggle state");
+      action(memory ? "edit-memory" : "edit-hook");
+      const label = memory ? "title" : "name";
+      await wait(() => get<HTMLInputElement>(field(label)).value === "Delayed R21", "start editing stale record");
+      await fill(field(label), "Renamed R21");
+      releaseToggle.resolve();
+      await wait(() => saved() && get(card).textContent?.includes(memory ? "取消置顶" : "启用"), "confirm toggle");
+      action(memory ? "save-memory" : "save-hook");
+      await wait(() => saved() && get(card).textContent?.includes("Renamed R21"), "save edited field only");
+      assert.deepEqual(patches[1], {[label]:"Renamed R21"});
+      if (memory) assert.equal(settingsApp.store.listMemories()[0]!.pinned, true);
+      else assert.equal(settingsApp.store.listHooks()[0]!.enabled, false);
+      console.log("PASS · R21 " + section + " edits preserve a toggle from the previous dialog");
+      action(memory ? "delete-memory" : "delete-hook");
+      await wait(() => saved() && !document.querySelector(card),"clean up delayed " + section);
+      console.log("PASS · R21 " + section + " write refreshes reopened settings");
     }
 
     for (const manual of [true, false]) {

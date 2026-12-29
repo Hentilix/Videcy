@@ -274,6 +274,7 @@ const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "a
 const compareSessions = (a: SessionRecord, b: SessionRecord) =>
   (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
+type SettingsResource = "memories" | "hooks";
 type SettingsSection = Exclude<keyof PublicSettingsSnapshot, "general">;
 
 export function App() {
@@ -288,7 +289,8 @@ export function App() {
   const [savingProviders, setSavingProviders] = useState<string[]>([]);
   const confirmedGeneral = useRef<Partial<GeneralSettings>>({});
   const initialTheme = useRef(theme);
-  const settingsWrites = useRef(new Map<keyof GeneralSettings | SettingsSection, Promise<void>>());
+  const [resourceVersions, setResourceVersions] = useState({memories:0, hooks:0});
+  const settingsWrites = useRef(new Map<keyof GeneralSettings | SettingsSection | SettingsResource, Promise<void>>());
   const generalVersions = useRef({theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
   const appearanceDirtyRef = useRef<ThemeMode | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -378,7 +380,7 @@ export function App() {
 
   // Modal instances can disappear during a write. Serialize at the App level
   // so a later PUT cannot reach SQLite before its predecessor.
-  const enqueueSettingsWrite = useCallback((key: keyof GeneralSettings | SettingsSection, write: () => Promise<void>) => {
+  const enqueueSettingsWrite = useCallback((key: keyof GeneralSettings | SettingsSection | SettingsResource, write: () => Promise<void>) => {
     const queue = settingsWrites.current;
     const previous = queue.get(key);
     const current = previous ? previous.then(write, write) : write();
@@ -617,6 +619,15 @@ export function App() {
     void refresh("widgets");
     return refresh("plugins");
   }, []);
+
+  function saveResource(section: SettingsResource, method: string, id?: string, body?: object) {
+    return enqueueSettingsWrite(section, async () => {
+      await api("/api/" + section + (id ? "/" + id : ""), {
+        method, headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
+      });
+      setResourceVersions(prev => ({...prev, [section]:prev[section]+1}));
+    });
+  }
 
   function saveSection(section: SettingsSection, method: "POST" | "PUT" | "DELETE", id?: string, body?: object) {
     const providerId = section === "providers" ? id : undefined;
@@ -1612,7 +1623,7 @@ export function App() {
       ++inspectorReqId.current;
       controller.abort();
     };
-  }, [inspectId, inspectorRevision, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
+  }, [inspectId, inspectorRevision, resourceVersions, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -1806,7 +1817,7 @@ export function App() {
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
       onSelect:toggleSidebar},
-    {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets keybindings",badge:"⌘,",
+    {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:"⌘,",
       onSelect:() => setSettingsOpen(true)},
     {id:"action:theme",group:"action",label:theme === "dark" ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
       onSelect:toggleTheme},
@@ -2539,9 +2550,10 @@ export function App() {
           if (file) void importSessionJson(file);
         }}
       />
-      <SettingsModal open={settingsOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setSettingsOpen(false)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
+        resourceVersions={resourceVersions} onResourceWrite={saveResource}
         onGeneralChange={saveGeneral} onSectionChange={saveSection} onInsertPrompt={handleInsertPrompt} />
       <CommandPalette
         open={paletteOpen}

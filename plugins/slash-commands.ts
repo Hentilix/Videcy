@@ -76,7 +76,10 @@ const slashCommandsPlugin: VidecyPlugin = {
       if (!cmdName) return;
 
       const cmd = ctx.kernel.listCommands().find((c) => c.name === cmdName);
-      if (!cmd) return;
+      if (!cmd) {
+        if (cmdName === "remember") runCtx.shortCircuitResponse = "记忆插件未启用";
+        return;
+      }
 
       try {
         runCtx.shortCircuitResponse = await cmd.run(rest.join(" "), {

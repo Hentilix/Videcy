@@ -57,6 +57,8 @@ export function InspectorPanel({data, inspectorError, widgets, onRunAction, runn
         <h3>下一轮上下文</h3>
         <div>{context.backendId} · 约 {context.estimatedTokens} Token</div>
         <div>预设 {context.systemPromptChars} 字符 · 约 {context.systemPromptEstimatedTokens} Token</div>
+        {context.memories && context.memories.count > 0 &&
+          <div>只读记忆 {context.memories.count} 条 · 约 {context.memories.estimatedTokens} Token</div>}
         {context.hasBeforeRunHooks && <small>发送时插件可能修改请求，估算未计入钩子和草稿。</small>}
         <div className="inspector-compaction">
           {context.compaction.compacted && <div>已折叠 {context.compaction.coveredCount} 条 · 约节省 {context.compaction.savedTokens} Token</div>}

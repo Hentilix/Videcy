@@ -1812,3 +1812,18 @@ textarea:disabled {
   }
   .settings-body, .settings-card { padding: 12px; }
 }
+
+.settings-card pre {
+  margin: 6px 0 0;
+  max-height: 14em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  background: var(--bg);
+  border-radius: 7px;
+}
+.settings-card .settings-check { display: flex; align-items: center; flex: 0 0 auto; }
+.settings-card .settings-check input { width: auto; accent-color: var(--accent); }
+.settings-card [data-status] { color: var(--accent); }
+.settings-card :is([data-status="error"], [data-status="timed_out"]) { color: var(--err); }

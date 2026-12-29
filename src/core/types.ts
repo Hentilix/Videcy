@@ -110,6 +110,7 @@ export interface ContextMessageItem {
 }
 
 export interface SessionContextSnapshot {
+  memories?: { count: number; chars: number; estimatedTokens: number; items: Array<Pick<MemoryRecord, "id" | "title" | "scope" | "pinned">> };
   compaction: SessionCompactionInfo;
   sessionId: string;
   backendId: string;
@@ -593,4 +594,80 @@ export interface PublicSettingsSnapshot {
   providers: ProviderStatusView[];
   prompts: PromptTemplate[];
   secrets: SecretMetadata[];
+}
+
+export type MemoryScope = "global" | "workspace";
+export interface MemoryRecord {
+  id: string;
+  title: string;
+  content: string;
+  tags: string[];
+  scope: MemoryScope;
+  workspacePath?: string;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface MemoryInput {
+  title: string;
+  content: string;
+  tags?: string[];
+  scope?: MemoryScope;
+  workspacePath?: string | null;
+  pinned?: boolean;
+}
+export type MemoryPatch = Partial<MemoryInput>;
+export interface MemoryListFilter {
+  q?: string;
+  scope?: MemoryScope | "all";
+  workspacePath?: string;
+  limit?: number;
+}
+export interface MemoryService {
+  list(filter?: MemoryListFilter): MemoryRecord[];
+  create(input: Omit<MemoryInput, "title"> & { title?: string }): MemoryRecord;
+  update(id: string, patch: MemoryPatch): MemoryRecord | null;
+  delete(id: string): boolean;
+}
+
+export type HookEvent = "before_run" | "after_run" | "session_created" | "after_compact";
+export type HookActionType = "inject_prompt" | "command";
+export type HookLogStatus = "ok" | "error" | "timed_out" | "injected";
+export interface LifecycleHookRecord {
+  id: string;
+  name: string;
+  event: HookEvent;
+  actionType: HookActionType;
+  enabled: boolean;
+  workspaceFilter?: string;
+  promptText?: string;
+  command?: string;
+  timeoutMs: number;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface LifecycleHookInput {
+  name: string;
+  event: HookEvent;
+  actionType: HookActionType;
+  enabled?: boolean;
+  workspaceFilter?: string | null;
+  promptText?: string | null;
+  command?: string | null;
+  timeoutMs?: number;
+}
+export type LifecycleHookPatch = Partial<LifecycleHookInput>;
+export interface HookLogRecord {
+  id: string;
+  hookId?: string;
+  hookName: string;
+  event: HookEvent;
+  actionType: HookActionType;
+  sessionId?: string;
+  workspacePath?: string;
+  status: HookLogStatus;
+  exitCode: number | null;
+  durationMs: number;
+  output: string;
+  createdAt: number;
 }

@@ -135,6 +135,11 @@ function byName(a: PromptTemplate, b: PromptTemplate) {
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
 
+export const PRIVATE_PROVIDER_ENV_KEYS = [
+  "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+  "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "VIDECY_INSTANCE_TOKEN",
+] as const;
+
 export class SettingsManager {
   constructor(
     private store: SessionStore,
@@ -288,6 +293,33 @@ export class SettingsManager {
     });
   }
 
+  collectPrivateEnvKeys(): Set<string> {
+    return new Set([...PRIVATE_PROVIDER_ENV_KEYS, ...this.providers.map(p => p.apiKeyEnv),
+      ...this.listSecrets().map(s => s.key)].map(key => key.toUpperCase()));
+  }
+
+  private secretValues(): Set<string> {
+    const values = new Set<string>();
+    for (const {value} of Object.values(this.readSecrets())) {
+      values.add(value);
+      if (value.trim()) values.add(value.trim());
+    }
+    return values;
+  }
+
+  collectRedactionValues(): string[] {
+    const values = this.secretValues();
+    for (const {apiKey} of Object.values(this.readProviders())) if (apiKey) values.add(apiKey);
+    const keys = this.collectPrivateEnvKeys();
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value && keys.has(key.toUpperCase())) {
+        values.add(value);
+        if (value.trim()) values.add(value.trim());
+      }
+    }
+    return [...values].sort((a,b) => b.length - a.length);
+  }
+
   listSecrets(): SecretMetadata[] {
     return Object.entries(this.readSecrets()).map(([key, { updatedAt }]) => ({ key, updatedAt }));
   }
@@ -315,7 +347,7 @@ export class SettingsManager {
   createSecretsService(): SecretsService {
     return {
       listKeys: () => this.listSecrets(),
-      getRedactionValues: () => Object.values(this.readSecrets()).map(({ value }) => value),
+      getRedactionValues: () => [...this.secretValues()],
       has: (key) => validKey(key) && Object.hasOwn(this.readSecrets(), key),
       resolveEnv: (keys) => {
         const secrets = this.readSecrets();
