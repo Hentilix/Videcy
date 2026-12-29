@@ -1,4 +1,14 @@
-import type { MessageRecord, MessageTraceMeta, SessionContextSnapshot, SessionRecord, ToolCallTrace, UnifiedEvent, UsageInfo } from "./types";
+import type {
+  BranchOrigin,
+  MessageRecord,
+  MessageTraceMeta,
+  SessionContextSnapshot,
+  SessionExportPayload,
+  SessionRecord,
+  ToolCallTrace,
+  UnifiedEvent,
+  UsageInfo,
+} from "./types";
 
 // Keep preview and the two built-in CLI adapters on the same boundary.
 export function contextHistory(backendId: string, messages: MessageRecord[]): MessageRecord[] {
@@ -219,13 +229,297 @@ export function formatSessionMarkdown(
   return sections.join("\n\n");
 }
 
-export function buildExportDisposition(session: Pick<SessionRecord, "id" | "title">): string {
+export function buildExportDisposition(session: Pick<SessionRecord, "id" | "title">, ext: "md" | "json" = "md"): string {
   const shortId = session.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "session";
-  const ascii = "videcy-session-" + shortId + ".md";
+  const ascii = "videcy-session-" + shortId + "." + ext;
   const title = session.title.replace(/[\x00-\x1f\x7f/\\"';<>:?*|\uD800-\uDFFF]/gu, "")
     .replace(/\.{2,}/g, "").replace(/\s+/g, " ").trim();
   const safeTitle = Array.from(title).slice(0, 60).join("");
-  const filename = safeTitle ? safeTitle + "-" + shortId + ".md" : ascii;
+  const filename = safeTitle ? safeTitle + "-" + shortId + "." + ext : ascii;
   const encoded = encodeURIComponent(filename).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+export function formatSessionExportJson(
+  session: SessionRecord,
+  messages: MessageRecord[],
+  options: { includeTrace?: boolean } = {},
+): SessionExportPayload {
+  const includeTrace = options.includeTrace !== false;
+  return {
+    schemaVersion: 1,
+    exportedAt: Date.now(),
+    session: {
+      ...session,
+      ...(session.branch ? { branch: { ...session.branch } } : {}),
+    },
+    messages: messages.map((m) => {
+      let meta = m.meta;
+      if (meta && !includeTrace) {
+        const copy = { ...meta };
+        delete copy.thinking;
+        delete copy.toolCalls;
+        meta = Object.keys(copy).length > 0 ? copy : undefined;
+      }
+      const record: MessageRecord = {
+        id: m.id,
+        sessionId: m.sessionId,
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+      };
+      if (m.backendId !== undefined) record.backendId = m.backendId;
+      if (m.model !== undefined) record.model = m.model;
+      if (meta !== undefined) record.meta = meta;
+      return record;
+    }),
+  };
+}
+
+export interface ValidatedSessionImport {
+  session: {
+    title: string;
+    backendId: string;
+    model?: string;
+    cwd?: string;
+    groupName?: string;
+    archivedAt?: number;
+    branch?: BranchOrigin;
+    createdAt: number;
+    updatedAt: number;
+  };
+  messages: Array<{
+    role: MessageRecord["role"];
+    content: string;
+    backendId?: string;
+    model?: string;
+    meta?: Record<string, unknown>;
+    createdAt: number;
+  }>;
+}
+
+const MAX_IMPORT_MESSAGES = 10_000;
+const MAX_TIMESTAMP_MS = 8_640_000_000_000_000;
+const MAX_CWD_LENGTH = 4096;
+const MAX_MESSAGE_CONTENT_LENGTH = 2 * 1024 * 1024;
+const MAX_META_DEPTH = 16;
+const MAX_META_BYTES = 512 * 1024;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_ROLES = new Set<MessageRecord["role"]>(["user", "assistant", "system"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function findForbiddenOwnKey(obj: Record<string, unknown>): string | null {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_KEYS.has(key)) return key;
+  }
+  return null;
+}
+
+function validateSafeJsonTree(
+  value: unknown,
+  maxDepth: number,
+  depth = 0,
+): { ok: true } | { ok: false; error: string } {
+  if (depth > maxDepth) {
+    return { ok: false, error: `meta nesting exceeds max depth (${maxDepth})` };
+  }
+  if (value === null || typeof value !== "object") return { ok: true };
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const check = validateSafeJsonTree(value[i], maxDepth, depth + 1);
+      if (!check.ok) return check;
+    }
+    return { ok: true };
+  }
+  if (!isPlainRecord(value)) {
+    return { ok: false, error: "Invalid non-plain object in meta" };
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return { ok: false, error: `Forbidden property "${key}" in payload` };
+    }
+    const check = validateSafeJsonTree(value[key], maxDepth, depth + 1);
+    if (!check.ok) return check;
+  }
+  return { ok: true };
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isValidTimestamp(value: unknown): value is number {
+  return isNonNegativeSafeInt(value) && value <= MAX_TIMESTAMP_MS;
+}
+
+function parseOptionalTrimmedString(
+  value: unknown,
+  fieldName: string,
+  maxLength: number,
+): { ok: true; value?: string } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== "string") return { ok: false, error: `Invalid ${fieldName}` };
+  const trimmed = value.trim();
+  if (trimmed.length > maxLength) return { ok: false, error: `${fieldName} exceeds max length (${maxLength})` };
+  return { ok: true, value: trimmed || undefined };
+}
+
+export function validateSessionImportPayload(
+  raw: unknown,
+): { ok: true; data: ValidatedSessionImport } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: "Invalid JSON payload" };
+  }
+  const rootForbidden = findForbiddenOwnKey(raw);
+  if (rootForbidden) {
+    return { ok: false, error: `Forbidden property "${rootForbidden}" in payload` };
+  }
+  if (raw.schemaVersion !== 1) {
+    return { ok: false, error: "Unsupported schemaVersion (expected 1)" };
+  }
+  if (!isPlainRecord(raw.session)) {
+    return { ok: false, error: "Invalid session object" };
+  }
+  const s = raw.session;
+  const sessionForbidden = findForbiddenOwnKey(s);
+  if (sessionForbidden) {
+    return { ok: false, error: `Forbidden property "${sessionForbidden}" in session` };
+  }
+  if (typeof s.title !== "string" || !s.title.trim() || s.title.trim().length > 200) {
+    return { ok: false, error: "Invalid session.title (must be 1..200 chars)" };
+  }
+  if (typeof s.backendId !== "string" || !s.backendId.trim() || s.backendId.trim().length > 120) {
+    return { ok: false, error: "Invalid session.backendId (must be 1..120 chars)" };
+  }
+  const model = parseOptionalTrimmedString(s.model, "session.model", 120);
+  if (!model.ok) return model;
+  if (s.cwd !== undefined && (typeof s.cwd !== "string" || s.cwd.length > MAX_CWD_LENGTH)) {
+    return { ok: false, error: `Invalid session.cwd (must be string <= ${MAX_CWD_LENGTH} chars)` };
+  }
+  const groupName = parseOptionalTrimmedString(s.groupName, "session.groupName", 80);
+  if (!groupName.ok) return groupName;
+  if (s.archivedAt !== undefined && s.archivedAt !== null && !isValidTimestamp(s.archivedAt)) {
+    return { ok: false, error: "Invalid session.archivedAt" };
+  }
+  const now = Date.now();
+  if (s.createdAt !== undefined && !isValidTimestamp(s.createdAt)) {
+    return { ok: false, error: "Invalid session.createdAt" };
+  }
+  if (s.updatedAt !== undefined && !isValidTimestamp(s.updatedAt)) {
+    return { ok: false, error: "Invalid session.updatedAt" };
+  }
+  const createdAt = s.createdAt ?? now;
+  const updatedAt = s.updatedAt ?? createdAt;
+
+  if (!Array.isArray(raw.messages)) {
+    return { ok: false, error: "Invalid messages array" };
+  }
+  if (raw.messages.length > MAX_IMPORT_MESSAGES) {
+    return { ok: false, error: `Too many messages (max ${MAX_IMPORT_MESSAGES})` };
+  }
+
+  let branch: BranchOrigin | undefined;
+  if (s.branch !== undefined && s.branch !== null) {
+    if (!isPlainRecord(s.branch)) {
+      return { ok: false, error: "Invalid session.branch" };
+    }
+    const branchForbidden = findForbiddenOwnKey(s.branch);
+    if (branchForbidden) {
+      return { ok: false, error: `Forbidden property "${branchForbidden}" in session.branch` };
+    }
+    if (typeof s.branch.parentId !== "string" || !s.branch.parentId.trim() || s.branch.parentId.trim().length > 120) {
+      return { ok: false, error: "Invalid session.branch.parentId" };
+    }
+    if (typeof s.branch.messageId !== "string" || !s.branch.messageId.trim() || s.branch.messageId.trim().length > 120) {
+      return { ok: false, error: "Invalid session.branch.messageId" };
+    }
+    if (!isNonNegativeSafeInt(s.branch.inheritedCount) || s.branch.inheritedCount > raw.messages.length) {
+      return { ok: false, error: "Invalid session.branch.inheritedCount" };
+    }
+    branch = {
+      parentId: s.branch.parentId.trim(),
+      messageId: s.branch.messageId.trim(),
+      inheritedCount: s.branch.inheritedCount,
+    };
+  }
+
+  const messages: ValidatedSessionImport["messages"] = [];
+  for (let i = 0; i < raw.messages.length; i++) {
+    const item = raw.messages[i];
+    if (!isPlainRecord(item)) {
+      return { ok: false, error: `Invalid message at index ${i}` };
+    }
+    const msgForbidden = findForbiddenOwnKey(item);
+    if (msgForbidden) {
+      return { ok: false, error: `Forbidden property "${msgForbidden}" in messages[${i}]` };
+    }
+    if (typeof item.role !== "string" || !VALID_ROLES.has(item.role as MessageRecord["role"])) {
+      return { ok: false, error: `Invalid messages[${i}].role` };
+    }
+    if (typeof item.content !== "string" || item.content.length > MAX_MESSAGE_CONTENT_LENGTH) {
+      return { ok: false, error: `Invalid messages[${i}].content` };
+    }
+    const msgBackend = parseOptionalTrimmedString(item.backendId, `messages[${i}].backendId`, 120);
+    if (!msgBackend.ok) return msgBackend;
+    const msgModel = parseOptionalTrimmedString(item.model, `messages[${i}].model`, 120);
+    if (!msgModel.ok) return msgModel;
+    if (item.createdAt !== undefined && !isValidTimestamp(item.createdAt)) {
+      return { ok: false, error: `Invalid messages[${i}].createdAt` };
+    }
+    if (item.meta !== undefined && item.meta !== null) {
+      if (!isPlainRecord(item.meta)) {
+        return { ok: false, error: `Invalid messages[${i}].meta` };
+      }
+      const metaTreeCheck = validateSafeJsonTree(item.meta, MAX_META_DEPTH);
+      if (!metaTreeCheck.ok) {
+        return { ok: false, error: `Invalid messages[${i}].meta: ${metaTreeCheck.error}` };
+      }
+      if (JSON.stringify(item.meta).length > MAX_META_BYTES) {
+        return { ok: false, error: `messages[${i}].meta exceeds max size` };
+      }
+      if (item.meta.thinking !== undefined && typeof item.meta.thinking !== "string") {
+        return { ok: false, error: `Invalid messages[${i}].meta.thinking` };
+      }
+      if (item.meta.durationMs !== undefined && !valid(item.meta.durationMs)) {
+        return { ok: false, error: `Invalid messages[${i}].meta.durationMs` };
+      }
+      if (item.meta.toolCalls !== undefined && !Array.isArray(item.meta.toolCalls)) {
+        return { ok: false, error: `Invalid messages[${i}].meta.toolCalls` };
+      }
+      if (item.meta.usage !== undefined && !isPlainRecord(item.meta.usage)) {
+        return { ok: false, error: `Invalid messages[${i}].meta.usage` };
+      }
+    }
+    messages.push({
+      role: item.role as MessageRecord["role"],
+      content: item.content,
+      backendId: msgBackend.value,
+      model: msgModel.value,
+      meta: item.meta ?? undefined,
+      createdAt: item.createdAt ?? createdAt + i,
+    });
+  }
+
+  return {
+    ok: true,
+    data: {
+      session: {
+        title: s.title.trim(),
+        backendId: s.backendId.trim(),
+        model: model.value,
+        cwd: s.cwd,
+        groupName: groupName.value,
+        archivedAt: s.archivedAt ?? undefined,
+        branch,
+        createdAt,
+        updatedAt,
+      },
+      messages,
+    },
+  };
 }

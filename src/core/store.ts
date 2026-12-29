@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { usageTotals } from "./context";
+import { usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
@@ -356,6 +356,69 @@ export class SessionStore {
         copy.run(crypto.randomUUID(), child.id, message.id);
       }
       return { ...child, branch };
+    })();
+  }
+
+  importSession(input: {
+    session: Omit<ValidatedSessionImport["session"], "cwd"> & { cwd: string };
+    messages: ValidatedSessionImport["messages"];
+  }): { session: SessionRecord; importedMessages: number } {
+    return this.db.transaction(() => {
+      const sessionId = crypto.randomUUID();
+      const s = input.session;
+      const record: SessionRecord = {
+        id: sessionId,
+        title: s.title,
+        backendId: s.backendId,
+        model: s.model,
+        cwd: s.cwd,
+        groupName: s.groupName,
+        archivedAt: s.archivedAt,
+        branch: s.branch ? { ...s.branch } : undefined,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      };
+      this.db
+        .query(
+          `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, archived_at, group_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.title,
+          record.backendId,
+          record.model ?? null,
+          record.cwd,
+          record.createdAt,
+          record.updatedAt,
+          record.archivedAt ?? null,
+          record.groupName ?? null,
+        );
+      if (record.branch) {
+        this.db
+          .query(
+            `INSERT INTO branches (session_id, parent_id, message_id, inherited_count)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(record.id, record.branch.parentId, record.branch.messageId, record.branch.inheritedCount);
+      }
+      const insertMsg = this.db.query(
+        `INSERT INTO messages (id, session_id, role, content, backend_id, model, meta_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const msg of input.messages) {
+        insertMsg.run(
+          crypto.randomUUID(),
+          record.id,
+          msg.role,
+          msg.content,
+          msg.backendId ?? null,
+          msg.model ?? null,
+          msg.meta ? JSON.stringify(msg.meta) : null,
+          msg.createdAt,
+        );
+      }
+      return { session: record, importedMessages: input.messages.length };
     })();
   }
 

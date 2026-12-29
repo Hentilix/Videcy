@@ -1486,6 +1486,63 @@ textarea:disabled {
 .config-editor:focus { outline: 1px solid var(--accent); }
 
 .workspace-export-btn { white-space: nowrap; }
+.plugin-capabilities {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.plugin-cap-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.plugin-cap-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.plugin-cap-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.plugin-cap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--text);
+}
+.plugin-cap-pill code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--accent);
+}
+.plugin-cap-tool {
+  width: 100%;
+  overflow: hidden;
+}
+.plugin-cap-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.plugin-cap-params {
+  flex: none;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 .kbd {
   margin-left: 4px;
   padding: 1px 4px;

@@ -359,3 +359,121 @@ test("buildSearchSnippet preserves UTF-16 surrogate pairs, collapses query white
   const veryLongSnippet = buildSearchSnippet(veryLongText, veryLongKey, 120);
   expect(veryLongSnippet).toContain(veryLongKey);
 });
+
+test("importSession atomically creates a new session and message IDs without overwriting existing data", async () => {
+  const { formatSessionExportJson, validateSessionImportPayload } = await import("../src/core/context");
+  const store = new SessionStore(":memory:");
+  try {
+    const parent = store.createSession({ title: "Original", backendId: "test:a", model: "m1", cwd: "/tmp", groupName: "Work" });
+    const m1 = store.appendMessage({ sessionId: parent.id, role: "user", content: "hello" });
+    const m2 = store.appendMessage({
+      sessionId: parent.id,
+      role: "assistant",
+      content: "reply",
+      backendId: "test:a",
+      model: "m1",
+      meta: {
+        thinking: "step 1",
+        toolCalls: [{ id: "tc1", name: "read", input: { path: "a.ts" }, output: "ok", status: "ok" }],
+        usage: { inputTokens: 10, outputTokens: 20, costUsd: 0.01 },
+        durationMs: 55,
+      },
+    });
+    const child = store.branchSession(parent.id, m2.id, "test:b");
+    if (typeof child === "string") throw new Error(child);
+    store.updateSession(child.id, { archived: true });
+    const archivedChild = store.getSession(child.id)!;
+    const exported = formatSessionExportJson(archivedChild, store.listMessages(child.id));
+
+    const validated = validateSessionImportPayload(exported);
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) throw new Error(validated.error);
+
+    const imported = store.importSession({
+      session: { ...validated.data.session, cwd: "/tmp" },
+      messages: validated.data.messages,
+    });
+    expect(imported.importedMessages).toBe(2);
+    expect(imported.session.id).not.toBe(child.id);
+    expect(imported.session.title).toBe(archivedChild.title);
+    expect(imported.session.groupName).toBe("Work");
+    expect(imported.session.archivedAt).toBe(archivedChild.archivedAt);
+    expect(imported.session.branch).toEqual(archivedChild.branch);
+
+    const importedMsgs = store.listMessages(imported.session.id);
+    expect(importedMsgs).toHaveLength(2);
+    expect(importedMsgs[0]!.id).not.toBe(m1.id);
+    expect(importedMsgs[1]!.id).not.toBe(m2.id);
+    expect(importedMsgs[0]!.sessionId).toBe(imported.session.id);
+    expect(importedMsgs[1]!.meta).toEqual(m2.meta);
+
+    // Original sessions remain intact
+    expect(store.getSession(child.id)?.id).toBe(child.id);
+    expect(store.listMessages(child.id)).toHaveLength(2);
+  } finally {
+    store.close();
+  }
+});
+
+test("validateSessionImportPayload rejects prototype pollution, deep/invalid meta, unsafe timestamps and overlong fields", async () => {
+  const { validateSessionImportPayload } = await import("../src/core/context");
+  const validBase = () => ({
+    schemaVersion: 1,
+    session: { title: "Safe", backendId: "local:harness" },
+    messages: [{ role: "user", content: "hi" }],
+  });
+
+  // Prototype pollution keys via JSON.parse at root, session, message and nested meta
+  const protoPayloads = [
+    '{"schemaVersion":1,"__proto__":{"polluted":true},"session":{"title":"a","backendId":"b"},"messages":[]}',
+    '{"schemaVersion":1,"session":{"title":"a","backendId":"b","constructor":{"x":1}},"messages":[]}',
+    '{"schemaVersion":1,"session":{"title":"a","backendId":"b","branch":{"parentId":"p","messageId":"m","inheritedCount":0,"prototype":{}}},"messages":[]}',
+    '{"schemaVersion":1,"session":{"title":"a","backendId":"b"},"messages":[{"role":"user","content":"x","__proto__":{"x":1}}]}',
+    '{"schemaVersion":1,"session":{"title":"a","backendId":"b"},"messages":[{"role":"assistant","content":"x","meta":{"__proto__":{"polluted":true}}}]}',
+    '{"schemaVersion":1,"session":{"title":"a","backendId":"b"},"messages":[{"role":"assistant","content":"x","meta":{"nested":{"constructor":{"prototype":{"x":1}}}}}]}',
+  ];
+  for (const raw of protoPayloads) {
+    const res = validateSessionImportPayload(JSON.parse(raw));
+    expect(res.ok).toBe(false);
+  }
+
+  // Deeply nested meta (> 16 levels) rejected
+  let deep: Record<string, unknown> = { leaf: 1 };
+  for (let i = 0; i < 18; i++) deep = { child: deep };
+  const deepPayload = validBase();
+  (deepPayload.messages[0] as Record<string, unknown>).meta = deep;
+  expect(validateSessionImportPayload(deepPayload).ok).toBe(false);
+
+  // Invalid known trace field types in meta rejected
+  for (const badMeta of [
+    { thinking: 123 },
+    { durationMs: -5 },
+    { toolCalls: "not-array" },
+    { usage: [1, 2] },
+  ]) {
+    const p = validBase();
+    (p.messages[0] as Record<string, unknown>).meta = badMeta;
+    expect(validateSessionImportPayload(p).ok).toBe(false);
+  }
+
+  // Unsafe / out-of-range timestamps rejected
+  for (const badTs of [1e20, 8_640_000_000_000_001, Number.MAX_SAFE_INTEGER, -1, 1.5]) {
+    expect(validateSessionImportPayload({ ...validBase(), session: { title: "a", backendId: "b", createdAt: badTs } }).ok).toBe(false);
+    expect(validateSessionImportPayload({ ...validBase(), session: { title: "a", backendId: "b", updatedAt: badTs } }).ok).toBe(false);
+    expect(validateSessionImportPayload({ ...validBase(), session: { title: "a", backendId: "b", archivedAt: badTs } }).ok).toBe(false);
+    expect(validateSessionImportPayload({
+      ...validBase(),
+      messages: [{ role: "user", content: "hi", createdAt: badTs }],
+    }).ok).toBe(false);
+  }
+
+  // Overlong cwd (> 4096) and overlong message content (> 2 MiB chars) rejected
+  expect(validateSessionImportPayload({
+    ...validBase(),
+    session: { title: "a", backendId: "b", cwd: "/".repeat(4097) },
+  }).ok).toBe(false);
+  expect(validateSessionImportPayload({
+    ...validBase(),
+    messages: [{ role: "user", content: "a".repeat(2 * 1024 * 1024 + 1) }],
+  }).ok).toBe(false);
+});

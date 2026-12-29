@@ -12,6 +12,9 @@ import {
   type PluginStatus,
   type PluginVerifyResult,
   type PluginWidget,
+  type PluginWidgetSummary,
+  type RegisteredPluginRoute,
+  type SessionImportResult,
   type WidgetAction,
   type WidgetPayload,
   type SessionRecord,
@@ -19,6 +22,7 @@ import {
   type SessionUpdatePatch,
   type RunStreamEvent,
   type ToolCallTrace,
+  type ToolMetadata,
   type UsageInfo,
   type UsageStatsSummary,
   type SessionContextSnapshot,
@@ -98,6 +102,70 @@ interface RenderedWidget {
 interface CommandInfo {
   name: string;
   description: string;
+  pluginName?: string;
+}
+
+type PresetWithOwner = AgentPreset & { pluginName?: string };
+type RouteSummary = Omit<RegisteredPluginRoute, "handler">;
+
+function summarizeToolParams(parameters: Record<string, unknown>): string {
+  const props = parameters.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return "无参数";
+  const keys = Object.keys(props as Record<string, unknown>);
+  if (!keys.length) return "无参数";
+  const required = new Set(
+    Array.isArray(parameters.required)
+      ? parameters.required.filter((item): item is string => typeof item === "string")
+      : [],
+  );
+  return keys.map((key) => (required.has(key) ? `${key}*` : key)).join(", ");
+}
+
+function buildStarterPluginTemplate(stem: string): string {
+  const safeSlug = stem.replace(/[^a-zA-Z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "custom-plugin";
+  const toolName = `${safeSlug.replace(/-/g, "_")}_echo`.slice(0, 64);
+  const cmdName = `${safeSlug}-ping`;
+  return `import type { VidecyPlugin } from "../src/core/types";
+
+const plugin: VidecyPlugin = {
+  name: "user:${safeSlug}",
+  description: "Starter plugin with command, tool and HTTP route.",
+  setup(ctx) {
+    ctx.registerCommand({
+      name: "${cmdName}",
+      description: "Quick command check from user:${safeSlug}",
+      run(args) {
+        return \`pong: \${args || "ok"} (user:${safeSlug})\`;
+      },
+    });
+
+    ctx.registerTool({
+      name: "${toolName}",
+      description: "Echo input text for quick tool-bus verification",
+      parameters: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Text to echo" },
+        },
+        required: ["text"],
+      },
+      execute(args) {
+        return String(args.text ?? "");
+      },
+    });
+
+    ctx.registerRoute({
+      method: "GET",
+      path: "/ping",
+      handler() {
+        return Response.json({ ok: true, plugin: "user:${safeSlug}" });
+      },
+    });
+  },
+};
+
+export default plugin;
+`;
 }
 
 const NEW_PLUGIN_TEMPLATE = `import type { VidecyPlugin } from "../src/core/types";
@@ -194,7 +262,7 @@ export function App() {
   const [edit, setEdit] = useState<{id: string; field: "title" | "groupName" | "cwd"; value: string} | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
-  const [presets, setPresets] = useState<AgentPreset[]>([]);
+  const [presets, setPresets] = useState<PresetWithOwner[]>([]);
   const [presetsBySession, setPresetsBySession] = useState<Record<string, string>>({});
   const selectedPresetId = activeSessionId ? presetsBySession[activeSessionId] : undefined;
   const updatePreset = useCallback((sessionId: string, presetId: string) => {
@@ -208,6 +276,9 @@ export function App() {
   const [plugins, setPlugins] = useState<PluginStatus[]>([]);
   const [pluginFiles, setPluginFiles] = useState<PluginFile[]>([]);
   const [commands, setCommands] = useState<CommandInfo[]>([]);
+  const [pluginRoutes, setPluginRoutes] = useState<RouteSummary[]>([]);
+  const [pluginTools, setPluginTools] = useState<ToolMetadata[]>([]);
+  const [pluginWidgets, setPluginWidgets] = useState<PluginWidgetSummary[]>([]);
   const [runningAction, setRunningAction] = useState<string | null>(null);
   const [commandOutput, setCommandOutput] = useState<string | null>(null);
   const [widgets, setWidgets] = useState<RenderedWidget[]>([]);
@@ -352,6 +423,9 @@ export function App() {
           setPluginFiles(data.files);
           setConfigs(data.configs);
           setCommands(data.commands);
+          setPluginRoutes(Array.isArray(data.routes) ? data.routes : []);
+          setPluginTools(Array.isArray(data.tools) ? data.tools : []);
+          setPluginWidgets(Array.isArray(data.widgets) ? data.widgets : []);
         }
       } catch (error) {
         if (current()) setChatError(previous => previous ?? errorText(error));
@@ -1167,6 +1241,26 @@ export function App() {
     setPluginNotice({ ok: true, text: `Drafted ${filename}. Click "Save & Hot-Reload" to mount.` });
   };
 
+  const handleNewPluginTemplate = () => {
+    const existingFiles = new Set(pluginFiles.map((f) => f.filename));
+    if (selectedFile) existingFiles.add(selectedFile);
+    const existingPlugins = new Set(plugins.map((p) => p.name));
+    let stem = "custom-plugin";
+    let index = 2;
+    while (existingFiles.has(`${stem}.ts`) || existingPlugins.has(`user:${stem}`)) {
+      stem = `custom-plugin-${index++}`;
+    }
+    const filename = `${stem}.ts`;
+    resetVerification();
+    setSelectedFile(filename);
+    setConfigDraft(null);
+    setEditorSource(buildStarterPluginTemplate(stem));
+    setPluginNotice({
+      ok: true,
+      text: `已预填最小插件模板 ${filename}，可直接点击 "Verify" → "Save & Hot-Reload"。`,
+    });
+  };
+
   const handleDeletePlugin = async () => {
     if (!selectedFile) return;
     resetVerification();
@@ -1227,6 +1321,8 @@ export function App() {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   const toggleInspector = useCallback(() => {
     if (!activeSession) return;
     setTab("chat");
@@ -1266,17 +1362,19 @@ export function App() {
     return () => document.removeEventListener("keydown", shortcut, true);
   }, [paletteOpen, toggleInspector, toggleArtifacts]);
 
-  async function exportSessionMarkdown(sessionId: string) {
+  async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
     setChatError(null);
     const epoch = chatErrorEpochRef.current;
     try {
-      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}/export`);
+      const query = format === "json" ? "?format=json" : "";
+      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}/export${query}`);
       const encoded = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
       if (!encoded) throw new Error("导出响应缺少附件文件名");
       const link = document.createElement("a");
       link.setAttribute("download", decodeURIComponent(encoded));
-      const blob = new Blob([await res.text()], {type:"text/markdown; charset=utf-8"});
+      const mime = format === "json" ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8";
+      const blob = new Blob([await res.text()], { type: mime });
       const url = URL.createObjectURL(blob);
       try {
         link.href = url;
@@ -1290,6 +1388,45 @@ export function App() {
       if (activeSessionIdRef.current === sessionId && epoch === chatErrorEpochRef.current) reportError(error);
     } finally {
       setExporting(false);
+    }
+  }
+
+  async function importSessionJson(file: File) {
+    if (file.size > 5 * 1024 * 1024) {
+      reportError("导入文件过大（最大 5 MB）");
+      return;
+    }
+    setImporting(true);
+    setChatError(null);
+    try {
+      const text = await file.text();
+      const res = await api("/api/sessions/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: text,
+      });
+      const data = (await res.json()) as SessionImportResult;
+      if (!mountedRef.current) return;
+      setTab("chat");
+      if (data.session.archivedAt !== undefined) {
+        ++sessionsReqIdRef.current;
+        const nextFilters = { ...defaultFilters, archivedFilter: "archived" as const };
+        sessionPath.current = "/api/sessions?archived=archived";
+        setFilters(nextFilters);
+        setEdit(null);
+        setSessions([data.session]);
+        selectSession(data.session.id);
+        await refreshSessions();
+      } else {
+        await openCreatedSession(data.session);
+      }
+      if (data.cwdFallback) {
+        setCommandOutput(`已导入会话「${data.session.title}」（原工作目录在当前机器不可用，已回退到：\`${data.session.cwd}\`）`);
+      }
+    } catch (error) {
+      reportError(error);
+    } finally {
+      if (mountedRef.current) setImporting(false);
     }
   }
 
@@ -1332,7 +1469,11 @@ export function App() {
     {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:"⌘⇧E",
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
-      disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSessionMarkdown(activeSession!.id)},
+      disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSession(activeSession!.id, "md")},
+    {id:"action:export-json",group:"action",label:"导出当前会话 JSON",keywords:"export json backup",
+      disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSession(activeSession!.id, "json")},
+    {id:"action:import-json",group:"action",label:"导入会话 JSON",keywords:"import json restore",
+      disabled:sessionBusy || importing,onSelect:() => importInputRef.current?.click()},
     ...sessions.map((s): CommandPaletteItem => ({
       id:"session:"+s.id,group:"session",label:s.title,description:[s.backendId,s.groupName].filter(Boolean).join(" · "),
       badge:runsBySession[s.id]?.running || reading === s.id ? "运行中" : undefined,
@@ -1539,7 +1680,11 @@ export function App() {
                       切换目录
                     </button>
                     <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
-                      onClick={() => void exportSessionMarkdown(activeSession.id)}>导出 MD</button>
+                      onClick={() => void exportSession(activeSession.id, "md")}>导出 MD</button>
+                    <button className="btn workspace-export-btn" data-action="export-json" disabled={sessionBusy || exporting}
+                      onClick={() => void exportSession(activeSession.id, "json")}>导出 JSON</button>
+                    <button className="btn workspace-export-btn" data-action="import-json" disabled={sessionBusy || importing}
+                      onClick={() => importInputRef.current?.click()}>导入 JSON</button>
                   </>
                 )}
               </div>
@@ -1771,7 +1916,14 @@ export function App() {
           <div className="plugins-pane">
             <div className="plugins-list">
               <div className="section-label">Mounted Kernel Plugins</div>
-              {plugins.map((p) => (
+              {plugins.map((p) => {
+                const pTools = p.status === "loaded" ? pluginTools.filter((t) => t.pluginName === p.name) : [];
+                const pRoutes = p.status === "loaded" ? pluginRoutes.filter((r) => r.pluginName === p.name) : [];
+                const pCommands = p.status === "loaded" ? commands.filter((c) => c.pluginName === p.name) : [];
+                const pWidgets = p.status === "loaded" ? pluginWidgets.filter((w) => w.pluginName === p.name) : [];
+                const pPresets = p.status === "loaded" ? presets.filter((pr) => pr.pluginName === p.name) : [];
+                const hasCapabilities = pTools.length + pRoutes.length + pCommands.length + pWidgets.length + pPresets.length > 0;
+                return (
                 <div key={p.name} className={`plugin-card ${p.status}`}>
                   <div className="plugin-card-head">
                     <strong>{p.name}</strong>
@@ -1788,9 +1940,76 @@ export function App() {
                       </button>
                     )}
                   </div>
+                  {hasCapabilities && (
+                    <div className="plugin-capabilities">
+                      {pTools.length > 0 && (
+                        <div className="plugin-cap-group">
+                          <span className="plugin-cap-label">Tools ({pTools.length})</span>
+                          <div className="plugin-cap-list">
+                            {pTools.map((t) => (
+                              <div key={t.name} className="plugin-cap-pill plugin-cap-tool" data-cap-kind="tool" title={t.description}>
+                                <code>{t.name}</code>
+                                <span className="plugin-cap-desc">{t.description}</span>
+                                <span className="plugin-cap-params">({summarizeToolParams(t.parameters)})</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pRoutes.length > 0 && (
+                        <div className="plugin-cap-group">
+                          <span className="plugin-cap-label">Routes ({pRoutes.length})</span>
+                          <div className="plugin-cap-list">
+                            {pRoutes.map((r) => (
+                              <span key={`${r.method} ${r.fullPath}`} className="plugin-cap-pill" data-cap-kind="route">
+                                <code>{r.method} {r.fullPath}</code>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pCommands.length > 0 && (
+                        <div className="plugin-cap-group">
+                          <span className="plugin-cap-label">Commands ({pCommands.length})</span>
+                          <div className="plugin-cap-list">
+                            {pCommands.map((c) => (
+                              <span key={c.name} className="plugin-cap-pill" data-cap-kind="command" title={c.description}>
+                                <code>/{c.name}</code>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pWidgets.length > 0 && (
+                        <div className="plugin-cap-group">
+                          <span className="plugin-cap-label">Widgets ({pWidgets.length})</span>
+                          <div className="plugin-cap-list">
+                            {pWidgets.map((w) => (
+                              <span key={w.id} className="plugin-cap-pill" data-cap-kind="widget">
+                                {w.title} [{w.slot}]
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {pPresets.length > 0 && (
+                        <div className="plugin-cap-group">
+                          <span className="plugin-cap-label">Presets ({pPresets.length})</span>
+                          <div className="plugin-cap-list">
+                            {pPresets.map((pr) => (
+                              <span key={pr.id} className="plugin-cap-pill" data-cap-kind="preset">
+                                {pr.name}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {p.error && <div className="plugin-err">{p.error}</div>}
                 </div>
-              ))}
+                );
+              })}
 
               <div className="section-label" style={{ marginTop: 16 }}>
                 Local Files (`plugins/`)
@@ -1829,6 +2048,9 @@ export function App() {
               <div className="editor-toolbar">
                 <strong>{selectedFile || "Select or draft a plugin"}</strong>
                 <div className="editor-actions">
+                  <button className="btn" data-action="new-plugin-template" onClick={handleNewPluginTemplate}>
+                    新建插件模板
+                  </button>
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
@@ -1876,6 +2098,18 @@ export function App() {
           </div>
         )}
       </main>
+      <input
+        ref={importInputRef}
+        type="file"
+        accept="application/json,.json"
+        data-action="import-json-input"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void importSessionJson(file);
+        }}
+      />
       <CommandPalette
         open={paletteOpen}
         items={paletteItems}

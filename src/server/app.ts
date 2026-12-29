@@ -1,4 +1,10 @@
-import { buildExportDisposition, buildSessionContext, formatSessionMarkdown } from "../core/context";
+import {
+  buildExportDisposition,
+  buildSessionContext,
+  formatSessionExportJson,
+  formatSessionMarkdown,
+  validateSessionImportPayload,
+} from "../core/context";
 import type { PluginHostService, RuntimeService, SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
@@ -71,6 +77,45 @@ function validateCwdDirectory(raw: unknown): { ok: true; cwd: string } | { ok: f
 
 function sseLine(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+async function readTextWithByteLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; tooLarge: true }> {
+  const rawLength = req.headers.get("content-length");
+  if (rawLength !== null) {
+    const contentLength = Number(rawLength);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+  if (!req.body) return { ok: true, text: "" };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
 export async function createVidecyApp(options: VidecyAppOptions): Promise<VidecyApp> {
@@ -156,6 +201,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
     const exportMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/export$/);
     if (method === "GET" && exportMatch) {
+      const formatValues = url.searchParams.getAll("format");
+      if (formatValues.length > 1 || (formatValues.length === 1 && formatValues[0] !== "md" && formatValues[0] !== "json")) {
+        return json({ error: "Invalid format" }, 400);
+      }
+      const format = (formatValues[0] ?? "md") as "md" | "json";
       const values = url.searchParams.getAll("includeTrace");
       if (values.length > 1 || (values.length === 1 && values[0] !== "0" && values[0] !== "1")) {
         return json({error:"Invalid includeTrace"}, 400);
@@ -169,6 +219,18 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
       const session = store.getSession(sessionId);
       if (!session) return json({error:"Session not found"}, 404);
+      if (format === "json") {
+        const payload = formatSessionExportJson(session, store.listMessages(sessionId), {
+          includeTrace: values[0] !== "0",
+        });
+        return new Response(JSON.stringify(payload, null, 2), {
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": buildExportDisposition(session, "json"),
+            "Cache-Control": "no-store",
+          },
+        });
+      }
       const parentTitle = session.branch ? store.getSession(session.branch.parentId)?.title : undefined;
       const markdown = formatSessionMarkdown(session, store.listMessages(sessionId), {
         includeTrace: values[0] !== "0", parentTitle,
@@ -244,6 +306,46 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         groupName: body.groupName ?? undefined,
       });
       return json({ session }, 201);
+    }
+
+    const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+    if (method === "POST" && pathname === "/api/sessions/import") {
+      const bodyResult = await readTextWithByteLimit(req, MAX_IMPORT_BYTES);
+      if (closing) return unavailable();
+      if (!bodyResult.ok) {
+        return json({ error: "Import payload too large (max 5 MB)" }, 413);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyResult.text);
+      } catch (error) {
+        if (error instanceof SyntaxError) return json({ error: "Invalid JSON payload" }, 400);
+        throw error;
+      }
+      const validated = validateSessionImportPayload(parsed);
+      if (!validated.ok) return json({ error: validated.error }, 400);
+      let cwd = options.cwd;
+      let cwdFallback = false;
+      if (validated.data.session.cwd !== undefined) {
+        const checked = validateCwdDirectory(validated.data.session.cwd);
+        if (checked.ok) {
+          cwd = checked.cwd;
+        } else {
+          cwdFallback = true;
+        }
+      }
+      const result = store.importSession({
+        session: { ...validated.data.session, cwd },
+        messages: validated.data.messages,
+      });
+      return json(
+        {
+          session: result.session,
+          importedMessages: result.importedMessages,
+          cwdFallback,
+        },
+        201,
+      );
     }
 
     const branchMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/branch$/);
@@ -375,9 +477,22 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({
         plugins: kernel.listPlugins(),
         configs: pluginHost.listPluginConfigs(),
-        presets: kernel.listPresets(),
+        presets: kernel.listPresets().map((p) => ({
+          ...p,
+          pluginName: kernel.getCapabilityOwner("preset", p.id),
+        })),
         files,
-        commands: kernel.listCommands().map((c) => ({ name: c.name, description: c.description })),
+        commands: kernel.listCommands().map((c) => ({
+          name: c.name,
+          description: c.description,
+          pluginName: kernel.getCapabilityOwner("command", c.name),
+        })),
+        widgets: kernel.listWidgets().map((w) => ({
+          id: w.id,
+          title: w.title,
+          slot: w.slot,
+          pluginName: kernel.getCapabilityOwner("widget", w.id),
+        })),
         routes: kernel.listRoutes(),
         tools: kernel.listTools(),
       });

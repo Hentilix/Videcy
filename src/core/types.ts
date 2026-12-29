@@ -427,6 +427,26 @@ export interface SessionRunSnapshot {
   queue: QueuedTurn[];
 }
 
+export interface PluginWidgetSummary {
+  id: string;
+  title: string;
+  slot: PluginWidget["slot"];
+  pluginName?: string;
+}
+
+export interface SessionExportPayload {
+  schemaVersion: 1;
+  exportedAt: number;
+  session: SessionRecord;
+  messages: MessageRecord[];
+}
+
+export interface SessionImportResult {
+  session: SessionRecord;
+  importedMessages: number;
+  cwdFallback: boolean;
+}
+
 export interface RunManagerEventMap {
   "run:start": Omit<ActiveRunSummary, "statusLine" | "cancelling">;
   "run:end": {

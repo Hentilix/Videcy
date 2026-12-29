@@ -2254,3 +2254,123 @@ try {
   await studio.close();
   await rm(pluginDir,{recursive:true,force:true});
 }
+
+// R17 end-to-end verification: Plugin Studio capability panorama, starter template forge, and JSON export/import round-trip.
+const r17Dir = await mkdtemp(resolve(tmpdir(), "videcy-r17-"));
+await Bun.write(resolve(r17Dir, "omni.ts"), `export default {
+  name: "user:r17-omni",
+  description: "All-in-one capability demo",
+  setup(ctx) {
+    ctx.registerCommand({ name: "omni", description: "Omni command", run: () => "omni-ok" });
+    ctx.registerPreset({ id: "omni-preset", name: "Omni Agent", instructions: "Act cleanly." });
+    ctx.registerWidget({ id: "omni-w", title: "Omni Panel", slot: "sidebar", render: () => ({ badge: "R17" }) });
+    ctx.registerRoute({ method: "GET", path: "/status", handler: () => Response.json({ ok: true }) });
+    ctx.registerTool({
+      name: "omni_read",
+      description: "Read a workspace target path",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, mode: { type: "string" } },
+        required: ["path"],
+      },
+      execute: () => "ok",
+    });
+  },
+};`);
+const r17App = await createVidecyApp({ cwd: process.cwd(), pluginsDir: r17Dir, dbPath: ":memory:", watchPlugins: false });
+const r17Downloads: Array<{ filename: string; blob: Blob }> = [];
+const r17CaptureDownload = (event: MouseEvent) => {
+  const link = event.target as HTMLElement;
+  if (!link.matches("a[download]")) return;
+  event.preventDefault();
+  const url = link.getAttribute("href")!;
+  const blob = resolveObjectURL(url);
+  if (blob) r17Downloads.push({ filename: link.getAttribute("download")!, blob });
+};
+document.addEventListener("click", r17CaptureDownload);
+intercept = (url, init) => r17App.fetch(new Request("http://localhost" + url, init));
+const r17Root = mount();
+try {
+  await wait(() => document.querySelector('.workspace-bar [data-action="export-json"]'), "r17 workspace buttons");
+  const r17Card = (name: string) => all(".plugin-card").find((c) => c.querySelector("strong")?.textContent === name);
+
+  // 1. Plugin Studio capability panorama
+  get(".tabs button:last-child").click();
+  await wait(() => r17Card("user:r17-omni")?.querySelector('[data-cap-kind="tool"]'), "r17 capability pills");
+  const omniCard = r17Card("user:r17-omni")!;
+  const toolPill = omniCard.querySelector('[data-cap-kind="tool"]')!;
+  assert.ok(toolPill.textContent?.includes("omni_read"), toolPill.textContent ?? "");
+  assert.ok(toolPill.textContent?.includes("Read a workspace target path"), toolPill.textContent ?? "");
+  assert.ok(toolPill.textContent?.includes("path*, mode"), toolPill.textContent ?? "");
+  assert.ok(omniCard.querySelector('[data-cap-kind="route"]')?.textContent?.includes("GET /api/ext/user:r17-omni/status"));
+  assert.ok(omniCard.querySelector('[data-cap-kind="command"]')?.textContent?.includes("/omni"));
+  assert.ok(omniCard.querySelector('[data-cap-kind="widget"]')?.textContent?.includes("Omni Panel [sidebar]"));
+  assert.ok(omniCard.querySelector('[data-cap-kind="preset"]')?.textContent?.includes("Omni Agent"));
+  console.log("PASS · Plugin Studio renders Tools (desc + params), Routes, Commands, Widgets and Presets per plugin");
+
+  // 2. One-click starter plugin template -> Verify -> Save & Hot-Reload
+  get('[data-action="new-plugin-template"]').click();
+  await wait(() => get(".editor-toolbar strong").textContent === "custom-plugin.ts", "starter template loaded");
+  const starterCode = get<HTMLTextAreaElement>(".code-editor").value;
+  for (const token of ["registerCommand", "registerTool", "registerRoute"]) {
+    assert.ok(starterCode.includes(token), "missing " + token);
+  }
+  get<HTMLButtonElement>('.editor-actions [data-action="verify-plugin"]').click();
+  await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("user:custom-plugin"), "starter verify ok");
+  get<HTMLButtonElement>(".editor-actions .btn-primary").click();
+  await wait(() => r17Card("user:custom-plugin")?.matches(".loaded") &&
+    r17Card("user:custom-plugin")?.querySelector('[data-cap-kind="tool"]') &&
+    r17Card("user:custom-plugin")?.querySelector('[data-cap-kind="route"]'), "starter hot-reloaded with capabilities");
+  console.log("PASS · New Plugin Template prefills valid skeleton -> Verify -> Save & Hot-Reload displays live capabilities");
+
+  // 3. Session JSON export & import round-trip + error recovery
+  get(".tabs button:first-child").click();
+  await wait(() => document.querySelector('.workspace-bar [data-action="export-json"]'), "back to workbench");
+  const origSession = r17App.store.listSessions()[0]!;
+  r17App.store.updateSession(origSession.id, { title: "R17 Backup", groupName: "ArchiveTest" });
+  r17App.store.appendMessage({ sessionId: origSession.id, role: "user", content: "Export me cleanly" });
+  r17App.store.appendMessage({
+    sessionId: origSession.id,
+    role: "assistant",
+    content: "Lossless JSON reply",
+    backendId: origSession.backendId,
+    meta: { thinking: "r17-thought", durationMs: 19 },
+  });
+  get<HTMLButtonElement>('.workspace-bar [data-action="export-json"]').click();
+  await wait(() => r17Downloads.length === 1, "json download captured");
+  assert.ok(r17Downloads[0]!.filename.endsWith(".json"), r17Downloads[0]!.filename);
+  const exportedJson = JSON.parse(await r17Downloads[0]!.blob.text()) as {
+    schemaVersion: number;
+    session: { id: string; title: string; cwd: string };
+    messages: Array<{ content: string }>;
+  };
+  assert.equal(exportedJson.schemaVersion, 1);
+  assert.equal(exportedJson.messages.length, 2);
+
+  // Import modified cross-machine backup via hidden file input
+  exportedJson.session.cwd = "/nonexistent/r17-other-machine";
+  const fileInput = get<HTMLInputElement>('[data-action="import-json-input"]');
+  const importFile = new File([JSON.stringify(exportedJson)], "backup.json", { type: "application/json" });
+  Object.defineProperty(fileInput, "files", { value: [importFile], configurable: true });
+  fileInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await wait(() => r17App.store.listSessions().length === 2 &&
+    document.querySelector(".messages")?.textContent?.includes("Lossless JSON reply"), "imported session opened");
+  const allSessions = r17App.store.listSessions();
+  const importedSession = allSessions.find((s) => s.id !== origSession.id)!;
+  assert.equal(importedSession.title, "R17 Backup");
+  assert.equal(importedSession.groupName, "ArchiveTest");
+  assert.equal(importedSession.cwd, process.cwd());
+  assert.equal(r17App.store.listMessages(origSession.id).length, 2);
+
+  // Invalid JSON file surfaces visible error without crashing
+  const badFile = new File(["{bad-json"], "broken.json", { type: "application/json" });
+  Object.defineProperty(fileInput, "files", { value: [badFile], configurable: true });
+  fileInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("Invalid JSON payload"), "import error surfaced");
+  console.log("PASS · Session JSON export/import round-trip, cross-machine cwd fallback and error surfacing");
+} finally {
+  document.removeEventListener("click", r17CaptureDownload);
+  r17Root.unmount();
+  await r17App.close();
+  await rm(r17Dir, { recursive: true, force: true });
+}

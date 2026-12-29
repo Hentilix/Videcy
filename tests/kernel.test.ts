@@ -498,3 +498,51 @@ test("registerRoute enforces namespace isolation, validates paths, rolls back du
   expect(kernel.listRoutes()).toEqual([]);
   expect(kernel.matchRoute("GET", "/api/ext/user:demo/items/list")).toEqual({ kind: "not_found" });
 });
+
+test("capability ownership tracks command/preset/widget across mount, rollback, reload and unmount", async () => {
+  const kernel = new VidecyKernel();
+  const status = await kernel.mountPlugin({
+    name: "user:cap-owner",
+    setup(ctx) {
+      ctx.registerCommand({ name: "/hello", description: "hi", run: () => "world" });
+      ctx.registerPreset({ id: "cap-preset", name: "Cap Preset", instructions: "test" });
+      ctx.registerWidget({ id: "cap-widget", title: "Cap Widget", slot: "sidebar", render: () => ({ badge: "1" }) });
+    },
+  });
+  expect(status.status).toBe("loaded");
+  expect(kernel.getCapabilityOwner("command", "hello")).toBe("user:cap-owner");
+  expect(kernel.getCapabilityOwner("preset", "cap-preset")).toBe("user:cap-owner");
+  expect(kernel.getCapabilityOwner("widget", "cap-widget")).toBe("user:cap-owner");
+  // Existing list return shapes remain unchanged
+  expect(Object.keys(kernel.listPresets()[0]!).includes("pluginName")).toBe(false);
+
+  // Failed mount rolls back ownership cleanly
+  const broken = await kernel.mountPlugin({
+    name: "user:broken-owner",
+    setup(ctx) {
+      ctx.registerCommand({ name: "ghost", description: "", run: () => "" });
+      ctx.registerPreset({ id: "ghost-preset", name: "Ghost", instructions: "" });
+      ctx.registerWidget({ id: "ghost-widget", title: "Ghost", slot: "header", render: () => ({}) });
+      throw new Error("rollback");
+    },
+  });
+  expect(broken.status).toBe("error");
+  expect(kernel.getCapabilityOwner("command", "ghost")).toBeUndefined();
+  expect(kernel.getCapabilityOwner("preset", "ghost-preset")).toBeUndefined();
+  expect(kernel.getCapabilityOwner("widget", "ghost-widget")).toBeUndefined();
+
+  // Remount updates ownership and unmount clears it
+  await kernel.mountPlugin({
+    name: "user:cap-owner",
+    setup(ctx) {
+      ctx.registerCommand({ name: "hello2", description: "hi2", run: () => "world2" });
+    },
+  });
+  expect(kernel.getCapabilityOwner("command", "hello")).toBeUndefined();
+  expect(kernel.getCapabilityOwner("preset", "cap-preset")).toBeUndefined();
+  expect(kernel.getCapabilityOwner("widget", "cap-widget")).toBeUndefined();
+  expect(kernel.getCapabilityOwner("command", "hello2")).toBe("user:cap-owner");
+
+  await kernel.unmountPlugin("user:cap-owner");
+  expect(kernel.getCapabilityOwner("command", "hello2")).toBeUndefined();
+});

@@ -1516,3 +1516,206 @@ test("GET /api/sessions/search validates query parameters, clamps limit, filters
     await app.close();
   }
 });
+
+test("GET /api/plugins exposes pluginName ownership for commands, presets, widgets, routes and tools", async () => {
+  const { app } = await fixture();
+  try {
+    await app.kernel.mountPlugin({
+      name: "user:omni",
+      setup(ctx) {
+        ctx.registerCommand({ name: "omni-cmd", description: "cmd desc", run: () => "ok" });
+        ctx.registerPreset({ id: "omni-preset", name: "Omni Preset", instructions: "be helpful" });
+        ctx.registerWidget({ id: "omni-widget", title: "Omni Widget", slot: "header", render: () => ({ badge: "ok" }) });
+        ctx.registerRoute({ method: "GET", path: "/status", handler: () => Response.json({ ok: true }) });
+        ctx.registerTool({
+          name: "omni_tool",
+          description: "tool desc",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          execute: () => "done",
+        });
+      },
+    });
+    const res = await app.fetch(new Request("http://localhost/api/plugins"));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      commands: Array<{ name: string; description: string; pluginName?: string }>;
+      presets: Array<{ id: string; name: string; pluginName?: string }>;
+      widgets: Array<{ id: string; title: string; slot: string; pluginName?: string }>;
+      routes: Array<{ method: string; fullPath: string; pluginName: string }>;
+      tools: Array<{ name: string; pluginName: string }>;
+    };
+    expect(data.commands).toContainEqual({ name: "omni-cmd", description: "cmd desc", pluginName: "user:omni" });
+    expect(data.presets.find((p) => p.id === "omni-preset")?.pluginName).toBe("user:omni");
+    expect(data.widgets).toContainEqual({ id: "omni-widget", title: "Omni Widget", slot: "header", pluginName: "user:omni" });
+    expect(data.routes.some((r) => r.pluginName === "user:omni" && r.fullPath === "/api/ext/user:omni/status")).toBe(true);
+    expect(data.tools.some((t) => t.pluginName === "user:omni" && t.name === "omni_tool")).toBe(true);
+
+    await app.kernel.unmountPlugin("user:omni");
+    const after = (await (await app.fetch(new Request("http://localhost/api/plugins"))).json()) as typeof data;
+    expect(after.commands.some((c) => c.name === "omni-cmd")).toBe(false);
+    expect(after.presets.some((p) => p.id === "omni-preset")).toBe(false);
+    expect(after.widgets.some((w) => w.id === "omni-widget")).toBe(false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("JSON session export and import preserve full data, enforce limits/schema, isolate IDs and handle cwd fallback", async () => {
+  const { app } = await fixture();
+  const exportReq = (id: string, qs = "") => app.fetch(new Request(`http://localhost/api/sessions/${id}/export${qs}`));
+  const importReq = (body: string, headers?: Record<string, string>) =>
+    app.fetch(new Request("http://localhost/api/sessions/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body,
+    }));
+  try {
+    // Format validation runs before includeTrace & lookup
+    for (const qs of ["?format=xml", "?format=", "?format=md&format=json", "?format=xml&includeTrace=bad"]) {
+      const bad = await exportReq("%", qs);
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: "Invalid format" });
+    }
+
+    // Seed session with branch, groupName, archivedAt and full trace meta
+    const parent = app.store.createSession({ cwd: process.cwd(), backendId: "test:a", model: "m-a", title: "Root", groupName: "Alpha" });
+    app.store.appendMessage({ sessionId: parent.id, role: "user", content: "hello" });
+    const reply = app.store.appendMessage({
+      sessionId: parent.id,
+      role: "assistant",
+      content: "world",
+      backendId: "test:a",
+      model: "m-a",
+      meta: {
+        thinking: "internal",
+        toolCalls: [{ id: "t1", name: "read", input: { f: "a" }, output: "ok", status: "ok" }],
+        usage: { inputTokens: 12, outputTokens: 8, costUsd: 0.02 },
+        durationMs: 33,
+      },
+    });
+    const child = app.store.branchSession(parent.id, reply.id, "test:b");
+    if (typeof child === "string") throw new Error(child);
+    app.store.updateSession(child.id, { archived: true });
+
+    // Export JSON with full trace
+    const jsonRes = await exportReq(child.id, "?format=json");
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(jsonRes.headers.get("cache-control")).toBe("no-store");
+    expect(jsonRes.headers.get("content-disposition")).toContain(`.json"`);
+    const exportedText = await jsonRes.text();
+    const exported = JSON.parse(exportedText) as {
+      schemaVersion: number;
+      exportedAt: number;
+      session: { id: string; title: string; cwd: string; groupName?: string; archivedAt?: number; branch?: unknown };
+      messages: Array<{ id: string; meta?: { thinking?: string; toolCalls?: unknown[]; durationMs?: number } }>;
+    };
+    expect(exported.schemaVersion).toBe(1);
+    expect(typeof exported.exportedAt).toBe("number");
+    expect(exported.session.id).toBe(child.id);
+    expect(exported.session.groupName).toBe("Alpha");
+    expect(exported.session.archivedAt).toBeGreaterThan(0);
+    expect(exported.messages).toHaveLength(2);
+    expect(exported.messages[1]!.meta?.thinking).toBe("internal");
+    expect(exported.messages[1]!.meta?.toolCalls).toHaveLength(1);
+
+    // Export JSON with includeTrace=0 strips thinking & toolCalls but preserves usage/durationMs
+    const noTraceRes = await exportReq(child.id, "?format=json&includeTrace=0");
+    expect(noTraceRes.status).toBe(200);
+    const noTrace = (await noTraceRes.json()) as typeof exported;
+    expect(noTrace.messages[1]!.meta?.thinking).toBeUndefined();
+    expect(noTrace.messages[1]!.meta?.toolCalls).toBeUndefined();
+    expect(noTrace.messages[1]!.meta?.durationMs).toBe(33);
+
+    // Lossless import assigns new sessionId and messageIds without overwriting original
+    const impRes = await importReq(exportedText);
+    expect(impRes.status).toBe(201);
+    const impData = (await impRes.json()) as {
+      session: { id: string; title: string; cwd: string; groupName?: string; archivedAt?: number; branch?: unknown };
+      importedMessages: number;
+      cwdFallback: boolean;
+    };
+    expect(impData.cwdFallback).toBe(false);
+    expect(impData.importedMessages).toBe(2);
+    expect(impData.session.id).not.toBe(child.id);
+    expect(impData.session.groupName).toBe("Alpha");
+    expect(impData.session.archivedAt).toBe(exported.session.archivedAt);
+    expect(impData.session.branch).toEqual(exported.session.branch);
+    const importedMsgs = app.store.listMessages(impData.session.id);
+    expect(importedMsgs).toHaveLength(2);
+    expect(importedMsgs[0]!.id).not.toBe(exported.messages[0]!.id);
+    expect(importedMsgs[1]!.id).not.toBe(exported.messages[1]!.id);
+    expect(importedMsgs[1]!.meta?.thinking).toBe("internal");
+
+    // Cross-machine nonexistent cwd falls back explicitly with cwdFallback: true
+    const crossMachine = structuredClone(exported);
+    crossMachine.session.cwd = "/definitely/nonexistent/videcy-cross-machine-dir";
+    const fallbackRes = await importReq(JSON.stringify(crossMachine));
+    expect(fallbackRes.status).toBe(201);
+    const fallbackData = (await fallbackRes.json()) as typeof impData;
+    expect(fallbackData.cwdFallback).toBe(true);
+    expect(fallbackData.session.cwd).toBe(process.cwd());
+
+    // Regular file path as cwd also triggers cwdFallback: true
+    const fileCwdPayload = structuredClone(exported);
+    fileCwdPayload.session.cwd = resolve(process.cwd(), "package.json");
+    const fileCwdRes = await importReq(JSON.stringify(fileCwdPayload));
+    expect(fileCwdRes.status).toBe(201);
+    const fileCwdData = (await fileCwdRes.json()) as typeof impData;
+    expect(fileCwdData.cwdFallback).toBe(true);
+    expect(fileCwdData.session.cwd).toBe(process.cwd());
+
+    // Size limit: > 5 MiB returns 413 (Content-Length, body, and chunked stream without Content-Length)
+    const oversizedHeader = await importReq("{}", { "Content-Length": String(5 * 1024 * 1024 + 1) });
+    expect(oversizedHeader.status).toBe(413);
+    const oversizedBody = await importReq("x".repeat(5 * 1024 * 1024 + 10));
+    expect(oversizedBody.status).toBe(413);
+
+    const totalChunks = 12;
+    let chunksPulled = 0;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksPulled >= totalChunks) {
+          controller.close();
+          return;
+        }
+        chunksPulled++;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    const chunkedRes = await app.fetch(
+      new Request("http://localhost/api/sessions/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: chunkedStream,
+      }),
+    );
+    expect(chunkedRes.status).toBe(413);
+    expect(chunksPulled).toBeLessThan(totalChunks);
+
+    // Invalid JSON and schema violations return 400
+    const badPayloads = [
+      "{not-json",
+      "[]",
+      JSON.stringify({ schemaVersion: 2, session: { title: "a", backendId: "b" }, messages: [] }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "   ", backendId: "b" }, messages: [] }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "a", backendId: "" }, messages: [] }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "a", backendId: "b", cwd: 123 }, messages: [] }),
+      JSON.stringify({
+        schemaVersion: 1,
+        session: { title: "a", backendId: "b", branch: { parentId: "p", messageId: "m", inheritedCount: 2 } },
+        messages: [{ role: "user", content: "only one" }],
+      }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "a", backendId: "b" }, messages: [{ role: "admin", content: "x" }] }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "a", backendId: "b" }, messages: [{ role: "user", content: 123 }] }),
+      JSON.stringify({ schemaVersion: 1, session: { title: "a", backendId: "b" }, messages: [{ role: "user", content: "x", meta: [] }] }),
+    ];
+    for (const payload of badPayloads) {
+      expect((await importReq(payload)).status).toBe(400);
+    }
+  } finally {
+    await app.close();
+  }
+  expect((await exportReq("x", "?format=json")).status).toBe(503);
+  expect((await importReq("{}")).status).toBe(503);
+});

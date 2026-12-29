@@ -227,6 +227,9 @@ export class VidecyKernel implements KernelView {
   private readonly presets = new Map<string, AgentPreset>();
   private readonly commands = new Map<string, SlashCommand>();
   private readonly widgets = new Map<string, PluginWidget>();
+  private readonly presetOwners = new Map<string, string>();
+  private readonly commandOwners = new Map<string, string>();
+  private readonly widgetOwners = new Map<string, string>();
   private readonly routes = new Map<string, RegisteredPluginRoute>();
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly services = new Map<string, unknown>();
@@ -280,7 +283,13 @@ export class VidecyKernel implements KernelView {
       if (stage && !stage.committed) stage.writes.push(write);
       else write();
     }
-    function register<T>(kind: string, registry: Map<string, T>, key: string, value: T) {
+    function register<T>(
+      kind: string,
+      registry: Map<string, T>,
+      key: string,
+      value: T,
+      owners?: Map<string, string>,
+    ) {
       const id = kind + ":" + key;
       const first = !owned.has(id);
       if (first) {
@@ -292,12 +301,18 @@ export class VidecyKernel implements KernelView {
       } else if (kind === "preset" || kind === "route") {
         throw new Error(`Duplicate ${kind}: ${key}`);
       }
-      publish(() => registry.set(key, value));
+      publish(() => {
+        registry.set(key, value);
+        owners?.set(key, scope.name);
+      });
       if (!first) return;
       owned.add(id);
       scope.add(() => {
         owned.delete(id);
-        if (!stage || stage.committed) registry.delete(key);
+        if (!stage || stage.committed) {
+          registry.delete(key);
+          owners?.delete(key);
+        }
       });
     }
     return {
@@ -316,13 +331,13 @@ export class VidecyKernel implements KernelView {
           throw new Error("Invalid or duplicate preset: " + preset.id);
         }
         if (preset.model && !preset.backendId) throw new Error("Model requires a backend");
-        register("preset", this.presets, preset.id, preset);
+        register("preset", this.presets, preset.id, preset, this.presetOwners);
       },
       registerCommand: (command) => {
         const key = command.name.replace(/^\//, "");
-        register("command", this.commands, key, { ...command, name: key });
+        register("command", this.commands, key, { ...command, name: key }, this.commandOwners);
       },
-      registerWidget: widget => register("widget", this.widgets, widget.id, widget),
+      registerWidget: widget => register("widget", this.widgets, widget.id, widget, this.widgetOwners),
       registerRoute: (route) => {
         const record = normalizePluginRoute(scope.name, route);
         register("route", this.routes, `${record.method} ${record.fullPath}`, record);
@@ -552,6 +567,12 @@ export class VidecyKernel implements KernelView {
 
   listWidgets(): PluginWidget[] {
     return Array.from(this.widgets.values());
+  }
+
+  getCapabilityOwner(kind: "command" | "preset" | "widget", key: string): string | undefined {
+    if (kind === "command") return this.commandOwners.get(key);
+    if (kind === "preset") return this.presetOwners.get(key);
+    return this.widgetOwners.get(key);
   }
 
   listRoutes(): Array<Omit<RegisteredPluginRoute, "handler">> {
