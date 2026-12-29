@@ -61,6 +61,7 @@ flowchart TB
 - **多会话并发与 FIFO 队列**：多会话互不阻塞运行，支持后台执行解耦、显式 `Stop` 取消、FIFO 排队、页面刷新/重连后的 SSE 流续订。
 - **跨会话消息全文检索**：`GET /api/sessions/search` 基于参数化 `LIKE ? ESCAPE '\'`（无额外表结构迁移，防 SQL 注入与通配符误匹配），通过命令面板 `Ctrl/Cmd+K` 或 **`Ctrl/Cmd+Shift+F`** 直达，支持 150ms 防抖与 `AbortController` 竞态取消、安全 `<mark>` 关键词高亮，点击一键跨分组/跨归档状态切换目标会话。
 - **安全渲染与便携导出**：支持安全 Markdown、Diff 代码块、GFM 表格（带 `MAX_TABLE_CELLS` 保护）与便携式会话 Markdown 导出。
+- **会话迁移**：支持无损 JSON 导出。导入时流式读取并限制为 5 MiB，防止超大请求耗尽内存。通过原型污染与嵌套深度校验后，在同一事务中为会话和消息分配全新 UUID 并写入。
 
 ### 2. Alma 风格工作区与 ADE 闭环
 - **4 标签页 Artifact 侧边栏（`Ctrl/Cmd+Shift+E`）**：
@@ -189,6 +190,7 @@ export default {
 ```
 
 ### 隔离干跑验证（Dry-Run Verify）与热重载
+- **Plugin Studio** 按插件展示 Tools、Routes、Commands、Widgets、Presets 5 类能力。点击「新建插件模板」即可一键预填最小插件源码。
 - **Plugin Studio** 内置 **Verify** 按钮，调用 `POST /api/plugins/verify` 在隔离微核中试跑源码与未保存配置，返回能力清单（`commands` / `presets` / `widgets` / `backends` / `routes` / `tools`）与缺失依赖，绝不污染运行中的主微核或磁盘文件。
 - 保存时由 `PluginHost` 执行原子热重载，若加载失败自动回滚到上一可用版本。
 
@@ -211,11 +213,14 @@ bun run build
 DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino bun run scripts/workbench-verify.ts
 ```
 
-当前实测基线（2026-12-29 R16）：
+R16（`00fdefa`）加入跨会话全文检索，R17（`df682b4`）新增 Plugin Studio 能力全景、插件模板与会话 JSON 迁移。
+
+当前实测基线（2026-12-29，R17-Evaluator-2 #95）：
 - `bun run typecheck`：PASS（0 错误）
-- `bun test`：**275 pass / 0 fail / 12,771 assertions**（17 个测试文件）
+- `bun test`：**280 pass / 0 fail / 12,898 assertions**（17 个测试文件）
 - `bun run build`：PASS（36 modules）
-- `scripts/workbench-verify.ts`：**69/69 组 PASS**
+- `scripts/workbench-verify.ts`：**72/72 PASS**
+- 在 `desktop/` 运行 `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build`：PASS（基于 pure-Go `egoist/mygo` 的 Windows `.exe`）
 
 ---
 
