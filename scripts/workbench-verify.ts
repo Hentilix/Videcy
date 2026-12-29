@@ -1,4 +1,5 @@
 // Offline integration checks. Use the same DOMINO_PATH as workbench-smoke.ts.
+import {DEFAULT_UI_SETTINGS} from "../src/core/settings-schema";
 import { resolveObjectURL } from "node:buffer";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
@@ -867,7 +868,7 @@ try {
     return slowMetadata.promise.then(() => request(url));
   };
   finishAbort.resolve();
-  await wait(() => pendingPaths.size === 3 && !area().disabled &&
+  await wait(() => pendingPaths.size === 3 && !document.querySelector(".msg-streaming") && !area().disabled &&
     lastReply()?.querySelector(".msg-body")?.textContent === "response hold", "run:end without metadata");
   assert.equal(lastReply().querySelector(".msg-meta-badge")!.textContent, "已中断");
   intercept = undefined;
@@ -2812,8 +2813,8 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 19);
-    assert.equal(all(".settings-nav-more [data-settings-tab]").length,8);
+    assert.equal(all("[data-settings-tab]").length, 22);
+    assert.equal(all(".settings-nav-more [data-settings-tab]").length,9);
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
     for (const label of ["Git","网络搜索","插件"]) {
@@ -2895,7 +2896,7 @@ try {
       key(modal, "Escape");
       await wait(() => !document.querySelector(".inline-confirm"), "dismiss deletion");
       singleDialog();
-      console.log("PASS · Phase 3 · 19 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
+      console.log("PASS · Phase 4 · 22 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
     } finally {
       await settingsApp.pluginHost.setPluginConfig("user:local-skills", {});
       await rm(skillsRoot, { recursive: true, force: true });
@@ -2925,6 +2926,7 @@ try {
       fontSize: "lg",
       defaultBackendId: "api:openai",
       confirmSessionDelete: true,
+      language:"zh-CN",translateTargetLanguage:"auto",autoResumeRateLimit:false,
     });
     key(modal, "Escape");
     await wait(() => !document.querySelector(modal), "close settings");
@@ -4657,6 +4659,7 @@ try {
   };
   try {
     root.render(createElement(TopBar, {
+      lang:"zh-CN",features:DEFAULT_UI_SETTINGS.visibleFeatures,
       session: null, count: 0, locked: false, collapsed: false, panel: "none",
       toggleSidebar() {}, setPanel() {}, patch() {}, actions: null, extras: null,
       reportError: error => errors.push(error),
@@ -4680,5 +4683,268 @@ try {
     root.unmount();
     delete window.__VIDECY_DESKTOP__;
     persistent.delete("videcy:toolbar-hidden");
+  }
+}
+
+// Phase 4 · live settings, key recording and independent session actions.
+{
+  persistent.clear();
+  storage.clear();
+  const server = await createVidecyApp({
+    cwd: process.cwd(),
+    pluginsDir: resolve("plugins"),
+    dbPath: ":memory:",
+    watchPlugins: false,
+  });
+  const api = (path: string, init?: RequestInit) => server.fetch(new Request("http://localhost" + path, init));
+  intercept = api;
+  const write = async (ns: string, body: object, method = "PUT") => {
+    const res = await api("/api/settings/" + ns, { method, body: JSON.stringify(body) });
+    assert.ok(res.ok, ns + " " + res.status);
+  };
+  const key = (key: string, mods: Partial<KeyboardEvent> = { ctrlKey: true }) => {
+    const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(event, { key, ...mods });
+    (document.querySelector(".settings-modal") ?? area()).dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const attr = (name: string) => document.documentElement.getAttribute(name);
+  const css = (name: string) => document.documentElement.style.getPropertyValue("--" + name);
+  const active = () => get(".session-item.active").getAttribute("data-session-id")!;
+  const tab = async (name: string) => {
+    get('[data-settings-tab="' + name + '"]').click();
+    await wait(() => document.querySelector('.settings-body[data-section="' + name + '"]'), name);
+    assert.equal(all('[role="dialog"][aria-modal="true"]').length, 1);
+  };
+  const ids = Array.from(
+    { length: 6 },
+    (_, i) => server.store.createSession({ cwd: process.cwd(), backendId: "local:harness", title: "Session " + i }).id,
+  );
+  server.store.updateSession(ids[0], { pinned: true });
+  server.store.appendMessage({ sessionId: ids[0], role: "user", content: "question" });
+  server.store.appendMessage({
+    sessionId: ids[0],
+    role: "assistant",
+    content: "$x^2$\n```ts\nlet x = 1\n```",
+    meta: { finishReason: "aborted" },
+  });
+  const root = mount();
+  try {
+    await wait(
+      () => document.querySelector(".code-block") && !area().disabled && document.querySelector(".device .online"),
+      "phase4 bootstrap",
+    );
+    assert.equal(all(".session-item").length, 6);
+    assert.equal(document.querySelector(".md-math"), null);
+    await write("general", { language: "en-US" });
+    await write("chat", { singleDollarMath: true, quickReplySuggestions: true });
+    await write("ui", {
+      visibleFeatures: { ...DEFAULT_UI_SETTINGS.visibleFeatures, board: false, sidechat: false },
+      sidebarWidth: 320,
+      replyStyle: "classic",
+      strongColor: "#E11D48",
+      fontFamily: "Inter",
+      codeFontFamily: "Mono",
+      terminalFontSize: 18,
+      terminalFontFamily: "Console",
+      wordWrap: true,
+      showLineNumbers: false,
+      projectRecentLimit: 2,
+      projectThreadSort: "title",
+    });
+    await wait(
+      () => attr("lang") === "en-US" && attr("data-reply-style") === "classic" && document.querySelector(".md-math"),
+      "language and math",
+    );
+    assert.equal(get('[data-composer-action="send"] .btn-primary').title, "Send");
+    assert.equal(css("font-sans"), "Inter");
+    assert.equal(css("font-mono"), "Mono");
+    assert.equal(css("strong-color"), "#E11D48");
+    assert.equal(css("sidebar-width"), "320px");
+    assert.equal(css("terminal-font-size"), "18px");
+    assert.equal(css("terminal-font-family"), "Console");
+    assert.equal(document.querySelector(".board-toggle,[data-toolbar-item=sidechat],.code-line-no"), null);
+    assert.ok(get('.code-block[data-line-numbers="off"][data-word-wrap="on"]'));
+    assert.equal(all(".session-item").length, 2);
+    get("[data-project-more]").click();
+    await wait(() => all(".session-item").length === 6, "expand recent");
+    await write("ui", { sidebarMode: "simple", fontFamily: "", showLineNumbers: true });
+    await wait(
+      () => document.querySelector(".code-line-no") && !document.querySelector(".group-heading"),
+      "simple sidebar",
+    );
+    assert.ok(!css("font-sans"));
+    const selectedNode = get(".msg-body").firstChild!;
+    window.getSelection = () => ({ anchorNode: selectedNode, focusNode: selectedNode, toString: () => "example" });
+    for (const target of ["ja", "en-US"]) {
+      await write("general", { translateTargetLanguage: target, language: target === "ja" ? "zh-CN" : "en-US" });
+      await wait(() => attr("lang") === (target === "ja" ? "zh-CN" : "en-US"), "translation target");
+      document.dispatchEvent(new window.Event("selectionchange"));
+      await wait(() => document.querySelector(".selection-action-bar"), "selection");
+      all(".selection-action-bar button")[1].click();
+      await wait(() => area().value.includes(target) && area().value.includes("example"), "translation " + target);
+    }
+    await write("chat", { selectionActions: [], singleDollarMath: false });
+    await wait(() => !document.querySelector(".md-math"), "plain markdown");
+    document.dispatchEvent(new window.Event("selectionchange"));
+    await Bun.sleep(20);
+    assert.equal(document.querySelector(".selection-action-bar"), null);
+    delete window.getSelection;
+    await type("");
+    await write("themes", { lightPreset: "solarized-light", darkPreset: "nord" });
+    await wait(() => css("surface-main") === "#fdf6e3", "light preset");
+    key("A", { ctrlKey: true, altKey: true, shiftKey: true });
+    await wait(() => css("surface-main") === "#2e3440", "dark preset");
+    await write("custom-themes", { id: "ink", name: "Ink", base: "dark", colors: { accent: "#abcdef" } }, "POST");
+    await write("themes", { darkPreset: "ink" });
+    await wait(() => css("accent") === "#abcdef", "custom palette");
+    await write("custom-themes/ink", {}, "DELETE");
+    await wait(() => !css("accent"), "delete active theme");
+    await write("voice", { inputEnabled: false });
+    await wait(() => !document.querySelector('[data-action="voice-input"]'), "dictation disabled");
+    assert.ok(key(","));
+    await wait(() => document.querySelector(".settings-modal"), "settings");
+    assert.ok(get(".settings-nav h2").textContent?.includes("Settings"));
+    for (const name of ["themes", "voice", "tokenSavings", "keybindings"]) await tab(name);
+    assert.equal(all("[data-binding]").length, 43);
+    const record = '[data-binding="openSettings"] [data-action="record"]';
+    get(record).click();
+    await wait(() => get(record).getAttribute("aria-pressed") === "true", "record settings");
+    key("n");
+    await wait(() => document.querySelector('[data-binding="newChat"][data-conflict="true"]'), "conflict");
+    key("h");
+    await wait(() => get(record).textContent?.includes("⌘H"), "rebound");
+    key("Escape", {});
+    await wait(() => !document.querySelector(".settings-modal"), "close");
+    assert.equal(get(".settings-toggle").title, "设置 (⌘H)");
+    assert.equal(key(","), false);
+    assert.equal(key("h", { ctrlKey: true, isComposing: true }), false);
+    assert.equal(key("h"), true);
+    await wait(() => document.querySelector(".settings-modal"), "new shortcut");
+    await tab("keybindings");
+    get('[data-binding="openSettings"] button:nth-child(1)[data-action="record"]').click();
+    await wait(() => get(record).getAttribute("aria-pressed") === "true", "record clear");
+    key("Delete", {});
+    await wait(() => get(record).textContent?.includes("未绑定"), "clear");
+    key("Escape", {});
+    await wait(() => !document.querySelector(".settings-modal"), "close cleared");
+    assert.equal(key("h"), false);
+    await write("reset", { namespace: "keybindings" }, "POST");
+    await write("general", { language: "zh-CN" });
+    await wait(() => attr("lang") === "zh-CN", "reset settings key");
+    assert.ok(key(","));
+    await wait(() => document.querySelector(".settings-modal"), "reset binding");
+    key("Escape", {});
+    await wait(() => !document.querySelector(".settings-modal"), "escape");
+    key("u");
+    await wait(() => document.querySelector('[data-section="usage"]'), "usage shortcut");
+    key("Escape", {});
+    await wait(() => !document.querySelector(".settings-modal"), "close usage");
+    key("p");
+    await wait(() => document.querySelector('[data-action="find-file"]'), "find file");
+    key("f", { ctrlKey: true, altKey: true });
+    await wait(() => document.querySelector(".artifact-panel.maximized"), "maximize");
+    key("Escape", {});
+    await wait(() => !document.querySelector(".artifact-panel"), "close panel");
+    await write("ui", { confirmStopRunningTerminal: true, terminalFontSize: 19 });
+    await wait(() => css("terminal-font-size") === "19px", "stop confirmation enabled");
+    key("j");
+    await wait(() => document.querySelector(".artifact-term-input"), "terminal shortcut");
+    const terminal = get<HTMLInputElement>(".artifact-term-input");
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(
+      terminal,
+      JSON.stringify(process.execPath) + ' -e "setTimeout(()=>{}, 30000)"',
+    );
+    terminal.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await wait(() => !get<HTMLButtonElement>('[data-action="terminal-run"]').disabled, "command ready");
+    get('[data-action="terminal-run"]').click();
+    const stop = '[data-action="terminal-stop"]';
+    await wait(() => !get<HTMLButtonElement>(stop).disabled, "command started");
+    get(stop).click();
+    await wait(() => document.querySelector("[data-confirm-stop-terminal]"), "inline stop");
+    get("[data-confirm-stop-terminal] button").click();
+    await wait(() => !document.querySelector("[data-confirm-stop-terminal]"), "cancel stop");
+    assert.equal(get<HTMLButtonElement>(stop).disabled, false);
+    get(stop).click();
+    await wait(() => document.querySelector("[data-confirm-stop-terminal]"), "confirm again");
+    all("[data-confirm-stop-terminal] button")[1].click();
+    await wait(
+      () => document.querySelector(".artifact-term-body .artifact-meta")?.textContent?.includes("stopped"),
+      "confirmed stop",
+    );
+    key("Escape", {});
+    await wait(() => !document.querySelector(".artifact-panel"), "close terminal");
+    let heard = "";
+    const spoken: Array<{ text: string; rate: number; voice: { name: string } }> = [];
+    window.SpeechRecognition = class {
+      lang = "";
+      start() {
+        heard = this.lang;
+      }
+      stop() {}
+    };
+    window.SpeechSynthesisUtterance = class {
+      constructor(public text: string) {}
+    };
+    window.speechSynthesis = { speak: (u: any) => spoken.push(u), getVoices: () => [{ name: "Example" }], cancel() {} };
+    assert.equal(key("v", { ctrlKey: true, shiftKey: true }), false);
+    await write("voice", {
+      inputEnabled: true,
+      language: "ja-JP",
+      ttsVoice: "Example",
+      ttsRate: 1.25,
+      autoReadReplies: true,
+      readNotifications: true,
+    });
+    await wait(() => document.querySelector('[data-action="voice-input"]'), "dictation enabled");
+    key("v", { ctrlKey: true, shiftKey: true });
+    await wait(() => heard === "ja-JP", "dictation language");
+    key("v", { ctrlKey: true, shiftKey: true });
+    const id = active(),
+      before = server.store.listMessages(id).length;
+    const shift = { ctrlKey: true, shiftKey: true };
+    key("y", shift);
+    await wait(
+      () =>
+        server.store.listMessages(id).length > before &&
+        !area().disabled &&
+        document.querySelector(".quick-reply-suggestions button"),
+      "retry and suggestions",
+    );
+    assert.ok(spoken.some((u) => u.rate === 1.25 && u.voice.name === "Example" && u.text.includes("question")));
+    const background = server.runManager.submit({ sessionId: ids[2], prompt: "background" });
+    assert.equal(background.kind, "stream");
+    if (background.kind === "stream") await new Response(background.stream).text();
+    await wait(() => spoken.some((u) => u.text === "后台任务完成"), "background speech");
+    delete window.SpeechRecognition;
+    delete window.speechSynthesis;
+    delete window.SpeechSynthesisUtterance;
+    get(".quick-reply-suggestions button").click();
+    await wait(() => area().value.length > 0, "apply suggestion");
+    key("Backspace", shift);
+    await wait(() => document.querySelector("[data-confirm-delete]"), "delete confirmation");
+    get('[data-action="cancel-delete"]').click();
+    assert.ok(server.store.getSession(id));
+    key("a", shift);
+    await wait(() => server.store.getSession(id)?.archivedAt && active() !== id, "archive thread");
+    for (const [i, folder] of ["src", "plugins", "tests"].entries()) {
+      const path = resolve(folder);
+      const sessionId = ids[i + 1];
+      server.store.updateSession(sessionId, { cwd: path });
+      server.store.saveWorktree({ path, sessionId, repoRoot: process.cwd(), branch: folder, createdAt: i });
+    }
+    for (const target of [ids[2], ids[3]]) {
+      get('.session-item[data-session-id="' + target + '"]').click();
+      await wait(() => active() === target && !area().disabled, "visit managed workspace");
+    }
+    key("w", { ctrlKey: true, altKey: true });
+    await wait(() => active() === ids[2], "return to last visited worktree");
+    console.log(
+      "PASS · Phase 4 settings SSE, presets, typography, selection, terminal stop confirmation, speech, panels, key recording, conflict, clear, reset, retry, suggestions, delete gate, archive and previous worktree",
+    );
+  } finally {
+    root.unmount();
+    intercept = undefined;
+    await server.close();
   }
 }

@@ -1,3 +1,5 @@
+import {isValidGitRef} from "../src/core/settings-schema";
+import {redactText} from "../src/core/redaction";
 import { readFile, appendFile, mkdir, lstat, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { isPathInside, terminateProcessTree } from "../src/core/process";
@@ -350,7 +352,7 @@ export async function applySnapshotIgnore(cwd: string, mode: GitSettings["ignore
 function badge(text: string, policy?: GitSettings) {
   return policy?.appendVidecyBadge && !text.includes("Powered by Videcy") ? text + "\n\nPowered by Videcy" : text;
 }
-async function writeGit(ctx: PluginRouteContext, commit: boolean|"message"|"ignore") {
+async function writeGit(ctx: PluginRouteContext, commit: boolean|"message"|"ignore"|"checkout") {
   const body = await ctx.req.json().catch((error) => {
     if (error instanceof SyntaxError) return null;
     throw error;
@@ -389,12 +391,20 @@ async function writeGit(ctx: PluginRouteContext, commit: boolean|"message"|"igno
   }
 }
 
-async function writeGitLocked(cwd: string, body: Record<string, unknown>, commit: boolean|"message"|"ignore",runtime:RuntimeService|undefined,signal:AbortSignal,sessionId:string|null) {
+async function writeGitLocked(cwd: string, body: Record<string, unknown>, commit: boolean|"message"|"ignore"|"checkout",runtime:RuntimeService|undefined,signal:AbortSignal,sessionId:string|null) {
   const top = await runGit(["rev-parse","--show-toplevel"],cwd);
   if (top.exitCode) return json({error:"当前目录不是 Git 仓库"},400);
   // A commit consumes the whole index, including paths outside a nested workspace.
   if (await realpath(top.stdout.trim()) !== cwd) return json({error:"请将仓库根目录设为工作区"},403);
   const git = (args:string[]) => runGit(["--literal-pathspecs",...args],cwd);
+  if (commit === "checkout") {
+    const { branch } = body;
+    if (!isValidGitRef(branch)) return json({ error: "无效分支名" }, 400);
+    if ((await git(["show-ref", "--verify", "--quiet", "refs/heads/" + branch])).exitCode)
+      return json({ error: "本地分支不存在" }, 404);
+    const result = await git(["checkout", branch, "--"]);
+    return result.exitCode ? json({ error: "切换失败，请检查本地更改" }, 409) : json({ ok: true, branch });
+  }
   const policy = runtime?.settings?.getGit();
   if (commit === "ignore")
     return json({ ok: true, changed: await applySnapshotIgnore(cwd, policy?.ignoreMode ?? "exclude") });
@@ -497,6 +507,67 @@ const workspaceArtifactsPlugin: VidecyPlugin = {
   name: "workspace-artifacts",
   description: "Provides workspace file tree, file preview, Git diff, staging and commit routes for the Artifact sidebar.",
   setup(ctx) {
+    ctx.registerRoute({ method: "POST", path: "/checkout", handler: (route) => writeGit(route, "checkout") });
+    for (const path of ["/branches", "/search"])
+      ctx.registerRoute({
+        method: "GET",
+        path,
+        async handler(route) {
+          const root = await resolveWorkspaceRoot(route);
+          if (!root.ok) return root.response;
+          const cwd = root.realRoot,
+            params = route.url.searchParams;
+          if (
+            (!params.get("sessionId")?.trim() && !isPathInside(await realpath(route.cwd), cwd)) ||
+            cwd.split(sep).includes(".git")
+          )
+            return json({ error: "工作区路径越界" }, 403);
+          const values =
+            ctx.getService<import("../src/core/types").SecretsService>("secrets")?.getRedactionValues() ?? [];
+          if (path === "/branches") {
+            const result = await runGit(["branch", "--format=%(refname:short)"], cwd);
+            const current = result.exitCode ? "" : (await runGit(["branch", "--show-current"], cwd)).stdout.trim();
+            return json({
+              isGitRepo: result.exitCode === 0,
+              current: redactText(current, values),
+              branches: result.stdout.split("\n").filter((b) => b && redactText(b, values) === b),
+            });
+          }
+          const q = params.get("q")?.trim().toLowerCase();
+          if (!q || q.length > 500) return json({ error: "无效搜索词" }, 400);
+          const limit = clampInt(params.get("maxResults"), 50, 1, 200);
+          const tree = await buildTree(cwd, 12, 5000);
+          const matches: { path: string; line: number; snippet: string }[] = [];
+          let truncated = tree.truncated;
+          const queue = tree.entries.slice();
+          for (const entry of queue) {
+            route.req.signal.throwIfAborted();
+            if (entry.children) {
+              queue.push(...entry.children);
+              continue;
+            }
+            if (entry.path.split("/").includes(".git")) continue;
+            const file = await realpath(join(cwd, entry.path));
+            if (!isPathInside(cwd, file) || toPosixRel(cwd, file).split("/").includes(".git")) continue;
+            const data = await Bun.file(file).slice(0, 524288).bytes();
+            if (data.includes(0)) continue;
+            if ((entry.size ?? 0) > data.length) truncated = true;
+            let line = 0;
+            for (const text of new TextDecoder().decode(data).split(/\r?\n/)) {
+              line++;
+              const i = text.toLowerCase().indexOf(q);
+              if (i < 0) continue;
+              if (matches.length >= limit) return json({ matches, truncated: true });
+              matches.push({
+                path: redactText(entry.path, values),
+                line,
+                snippet: redactText(text, values).slice(Math.max(0, i - 80), i + 160),
+              });
+            }
+          }
+          return json({ matches, truncated });
+        },
+      });
     ctx.registerRoute({ method: "POST", path: "/commit-message", handler: (route) => writeGit(route, "message") });
     ctx.registerRoute({ method: "POST", path: "/apply-ignore", handler: (route) => writeGit(route, "ignore") });
     ctx.registerRoute({

@@ -1,3 +1,4 @@
+import type {CommandSavingRecord} from "./types";
 import {isPathInside} from "./process";
 import type {AgentPreset,ProjectRecord,ManagedWorktreeRecord} from "./types";
 import type { UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
@@ -159,6 +160,18 @@ function remapCompaction(meta: Record<string, unknown> | undefined, ids: Map<str
   }};
 }
 
+export function usageCost(u: import("./types").UsageInfo, price?: ModelPricing) {
+  if (u.costUsd || !price) return u.costUsd ?? 0;
+
+  const cached = u.cachedInputTokens ?? 0;
+  return (
+    (Math.max(0, (u.inputTokens ?? 0) - cached) * (price.inputPerMillion ?? 0) +
+      cached * (price.cacheReadPerMillion ?? 0) +
+      (u.outputTokens ?? 0) * (price.outputPerMillion ?? 0) +
+      (u.cacheWriteTokens ?? 0) * (price.cacheWritePerMillion ?? 0)) /
+    1e6
+  );
+}
 export class SessionStore {
   private readonly db: Database;
 
@@ -174,6 +187,15 @@ export class SessionStore {
 
   private initSchema(): void {
     this.db.exec(`
+CREATE TABLE IF NOT EXISTS command_savings (
+  id TEXT PRIMARY KEY,
+  command_prefix TEXT NOT NULL,
+  raw_chars INTEGER NOT NULL,
+  compact_chars INTEGER NOT NULL,
+  saved_tokens INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(created_at DESC);
       CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS managed_worktrees(path TEXT PRIMARY KEY,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agent_presets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
@@ -701,6 +723,33 @@ export class SessionStore {
     });
   }
 
+  recordSaving(entry:Omit<CommandSavingRecord,"id"|"createdAt">){
+    const row={...entry,id:crypto.randomUUID(),createdAt:Date.now()};
+    this.db.run("INSERT INTO command_savings VALUES (?,?,?,?,?,?)",[row.id,row.commandPrefix,row.rawChars,row.compactChars,row.savedTokens,row.createdAt]);
+    return row;
+  }
+  savingsStats(limit=50){
+    const totals=this.db.query<{runs:number;rawChars:number;compactChars:number;savedTokens:number;avgSavingsRatio:number},[]>(
+      "SELECT count(*) runs,total(raw_chars) rawChars,total(compact_chars) compactChars,total(saved_tokens) savedTokens,coalesce(avg(1.0-1.0*compact_chars/raw_chars),0) avgSavingsRatio FROM command_savings").get()!;
+    const recent=this.db.query<CommandSavingRecord,[number]>("SELECT id,command_prefix commandPrefix,raw_chars rawChars,compact_chars compactChars,saved_tokens savedTokens,created_at createdAt FROM command_savings ORDER BY created_at DESC,rowid DESC LIMIT ?").all(limit);
+    return {totals:{...totals,savedChars:totals.rawChars-totals.compactChars},recent};
+  }
+  clearSavings(){return this.db.run("DELETE FROM command_savings").changes}
+  archiveInactiveSessions(days:number,isRunning:(id:string)=>boolean){
+    if(!days)return 0;
+    return this.db.transaction(()=>{
+      const old=this.db.query<{id:string},[number]>("SELECT id FROM sessions WHERE archived_at IS NULL AND pinned_at IS NULL AND favorite=0 AND updated_at<?").all(Date.now()-days*86400000);
+      let count=0;
+      for(const {id} of old)if(!isRunning(id))count+=this.db.run("UPDATE sessions SET archived_at=? WHERE id=?",[Date.now(),id]).changes;
+      return count;
+    })();
+  }
+  listGroupStats(){
+    return this.db.query<{name:string;count:number;archivedCount:number},[]>("SELECT group_name name,sum(archived_at IS NULL) count,sum(archived_at IS NOT NULL) archivedCount FROM sessions WHERE group_name<>'' GROUP BY group_name ORDER BY name").all();
+  }
+  renameGroup(name:string,next:string){return this.db.run("UPDATE sessions SET group_name=? WHERE group_name=?",[next,name]).changes}
+  clearGroup(name:string){return this.db.run("UPDATE sessions SET group_name=NULL WHERE group_name=?",[name]).changes}
+
   listGroups(archived: SessionArchiveFilter = "active"): string[] {
     return this.db.query<{group_name:string}, []>(`
       SELECT DISTINCT s.group_name FROM sessions s
@@ -1010,15 +1059,7 @@ export class SessionStore {
       const u = mergeUsage(undefined, usage ?? {});
       const price = pricing?.(backendId, name);
       const priced = !!u.costUsd || (!!price && Object.keys(price).length > 0);
-      if (!u.costUsd && price) {
-        const cached = u.cachedInputTokens ?? 0;
-        u.costUsd =
-          (Math.max(0, (u.inputTokens ?? 0) - cached) * (price.inputPerMillion ?? 0) +
-            cached * (price.cacheReadPerMillion ?? 0) +
-            (u.outputTokens ?? 0) * (price.outputPerMillion ?? 0) +
-            (u.cacheWriteTokens ?? 0) * (price.cacheWritePerMillion ?? 0)) /
-          1e6;
-      }
+      if(price)u.costUsd=usageCost(u,price);
       const meta = { usage: u, durationMs };
       replies.push(meta);
       add(backends, backendId, meta);

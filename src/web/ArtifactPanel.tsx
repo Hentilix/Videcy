@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CodeBlock } from "./Markdown";
 
 export interface ArtifactTreeEntry {
@@ -120,6 +120,9 @@ const QUICK_COMMANDS = ["bun test", "bun run typecheck", "bun run build"] as con
 export type ArtifactTab = "files" | "changes" | "commit" | "terminal" | "preview";
 
 export interface ArtifactPanelProps {
+  maximized:boolean;
+  request?:{type:"findFile"|"searchInProject"|"runLastAction"};
+  ui:import("../core/types").UiSettings;
   activeTab: ArtifactTab;
   onTabChange: (tab:ArtifactTab)=>void;
   sessionId: string;
@@ -176,7 +179,7 @@ async function readExtError(res: Response, fallback: string): Promise<string> {
 }
 
 export function ArtifactPanel({
-  activeTab:mode, onTabChange:setMode,
+  ui,maximized,request,activeTab:mode, onTabChange:setMode,
   sessionId,
   cwd,
   pluginVersion,
@@ -291,6 +294,7 @@ export function ArtifactPanel({
   // Reset all workspace-scoped state when switching session or cwd
   useEffect(() => {
     cancelAllTerminalAsync();
+    setSearch("");setFileFilter("");setHits(undefined);
     setTreeData(null);
     setTreeError(null);
     setChangesData(null);
@@ -604,6 +608,59 @@ export function ArtifactPanel({
     [termCommand, termSubmitting, sessionId, cwd, connectTermStream, loadTermRuns],
   );
 
+  const [fileFilter, setFileFilter] = useState("");
+  const [search, setSearch] = useState("");
+  const [hits, setHits] = useState<{
+    matches: { path: string; line: number; snippet: string }[];
+    truncated: boolean;
+  }>();
+  const [searchError, setSearchError] = useState("");
+  const filterRef = useRef<HTMLInputElement>(null),
+    searchRef = useRef<HTMLInputElement>(null),
+    terminalRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (request?.type === "findFile") filterRef.current?.focus();
+    if (request?.type === "searchInProject") searchRef.current?.focus();
+    if (request?.type !== "runLastAction") return;
+    const controller = new AbortController();
+    void fetch("/api/ext/workspace-runner/list?" + baseQuery(), { signal: controller.signal })
+      .then(async (r) => {
+        if (!r.ok) throw Error(await readExtError(r, "无法读取命令历史"));
+        const { runs } = await r.json();
+        if (controller.signal.aborted) return;
+        if (runs.length) void runTerminalCommand(runs[0].command);
+        else terminalRef.current?.focus();
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setTermError(String(e));
+      });
+    return () => controller.abort();
+  }, [request]);
+  useEffect(() => {
+    setHits(undefined);
+    setSearchError("");
+    if (!search.trim()) return;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        void fetch("/api/ext/workspace-artifacts/search?" + baseQuery({ q: search }), { signal: controller.signal })
+          .then(async (r) => {
+            if (!r.ok) throw Error(await readExtError(r, "项目搜索失败"));
+            const result = await r.json();
+            if (!controller.signal.aborted) setHits(result);
+          })
+          .catch((e) => {
+            if (!controller.signal.aborted) setSearchError(String(e));
+          }),
+      200,
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [search, baseQuery]);
+  const [confirmStop, setConfirmStop] = useState<string>();
+  useLayoutEffect(() => setConfirmStop(undefined), [activeRunId, mode, termStatus, ui.confirmStopRunningTerminal]);
   const stopActiveRun = useCallback(async () => {
     if (!activeRunId) return;
     try {
@@ -641,10 +698,11 @@ export function ArtifactPanel({
     });
   };
 
+  const matchesFilter=(entry:ArtifactTreeEntry):boolean=>!fileFilter||entry.path.toLowerCase().includes(fileFilter.toLowerCase())||!!entry.children?.some(matchesFilter);
   const renderTree = (entries: ArtifactTreeEntry[], depth = 0) =>
-    entries.map((entry) => {
+    entries.filter(matchesFilter).map((entry) => {
       if (entry.kind === "dir") {
-        const expanded = expandedDirs.has(entry.path);
+        const expanded = !!fileFilter||expandedDirs.has(entry.path);
         return (
           <div key={entry.path} className="artifact-tree-group">
             <button
@@ -696,7 +754,7 @@ export function ArtifactPanel({
     });
 
   return (
-    <aside className="artifact-panel" aria-label="Workspace Artifacts">
+    <aside className={maximized?"artifact-panel maximized":"artifact-panel"} aria-label="Workspace Artifacts">
       <div className="artifact-header">
         <div className="artifact-subtabs" role="tablist">
           <button
@@ -766,6 +824,11 @@ export function ArtifactPanel({
 
       {mode === "files" && (
         <div className="artifact-body">
+          <input ref={filterRef} data-action="find-file" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
+          <input ref={searchRef} data-action="search-in-project" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
+          {searchError&&<p role="alert">{searchError}</p>}
+          {hits&&<div className="artifact-tree">{hits.matches.map(m=><button key={m.path+":"+m.line} className="artifact-tree-row" onClick={()=>setSelectedFile(m.path)}>{m.path}:{m.line} · {m.snippet}</button>)}
+          {!hits.matches.length&&"没有匹配结果"}{hits.truncated&&<small>结果已截断</small>}</div>}
           {treeError ? (
             <div className="artifact-error" role="alert">
               {treeError}
@@ -819,7 +882,7 @@ export function ArtifactPanel({
                         <span>文件较大，仅展示前 {formatBytes(fileData.content.length)}</span>
                       </div>
                     )}
-                    <CodeBlock language={languageForPath(fileData.path)} text={fileData.content} />
+                    <CodeBlock showLineNumbers={ui.showLineNumbers} wordWrap={ui.wordWrap} language={languageForPath(fileData.path)} text={fileData.content} />
                   </>
                 )
               ) : null}
@@ -922,7 +985,7 @@ export function ArtifactPanel({
                     </div>
                   )}
                   {changesData.diff ? (
-                    <CodeBlock language="diff" text={changesData.diff} />
+                    <CodeBlock showLineNumbers={ui.showLineNumbers} wordWrap={ui.wordWrap} language="diff" text={changesData.diff} />
                   ) : changesData.files.length > 0 ? (
                     <div className="artifact-empty">
                       暂无可展示的文本 Diff（可能为未跟踪文件或二进制改动）。
@@ -946,7 +1009,7 @@ export function ArtifactPanel({
           >
             <input
               type="text"
-              className="artifact-term-input"
+              ref={terminalRef} className="artifact-term-input"
               placeholder="输入工作区命令（如 bun test）"
               value={termCommand}
               onChange={(e) => setTermCommand(e.target.value)}
@@ -965,12 +1028,15 @@ export function ArtifactPanel({
               className="btn"
               data-action="terminal-stop"
               disabled={!activeRunId || termStatus !== "running"}
-              onClick={() => void stopActiveRun()}
+              onClick={() => ui.confirmStopRunningTerminal?setConfirmStop(activeRunId!):void stopActiveRun()}
             >
               停止
             </button>
           </form>
 
+          {confirmStop&&confirmStop===activeRunId&&<div data-confirm-stop-terminal="">停止当前命令？
+           <button className="btn" onClick={()=>setConfirmStop(undefined)}>取消</button>
+           <button className="btn" onClick={()=>{setConfirmStop(undefined);void stopActiveRun()}}>确认停止</button></div>}
           <div className="artifact-term-quick">
             {QUICK_COMMANDS.map((cmd) => (
               <button

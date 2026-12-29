@@ -1,3 +1,6 @@
+import { presets, validTheme } from "./theme-registry";
+import type { CustomThemeDefinition, UiSettings, VoiceSettings } from "./types";
+import {validateToolsPatch,validateKeybindingsPatch,validateVoicePatch,validateThemesPatch} from "./settings-schema";
 import { statSync } from "node:fs";
 import { publicBackendId, snapshotToolInput, redactText } from "./redaction";
 import type { SessionStore } from "./store";
@@ -362,6 +365,7 @@ export class SettingsManager {
     const show = (v: string) => publicModelSpec(v, values, hasBackend);
     return {
       ...chat,
+      selectionActions: publicProviderFields(chat.selectionActions, values),
       skillModel: show(chat.skillModel),
       newChatModel: show(chat.newChatModel),
       fallbackModels: chat.fallbackModels.map(show),
@@ -392,10 +396,10 @@ export class SettingsManager {
       ...validateWebSearchPatch(v),
     }));
   }
-  private publicFields<T extends object>(data: T): T {
+  private publicFields<T extends object>(data: T, fields = Object.keys(data)): T {
     const copy = { ...data },
       values = this.collectRedactionValues();
-    for (const [k, v] of Object.entries(copy)) if (typeof v === "string") Reflect.set(copy, k, redactText(v, values));
+    for (const [k, v] of Object.entries(copy)) if (fields.includes(k) && typeof v === "string") Reflect.set(copy, k, redactText(v, values));
     return copy;
   }
   getModels() {
@@ -431,15 +435,101 @@ export class SettingsManager {
       }
   }
 
+  getTools() {
+    const defaults = structuredClone(SETTINGS_DEFAULTS.tools);
+    return this.read("tools", defaults, (v) => ({ ...defaults, ...validateToolsPatch(v) }));
+  }
+  getThemes() {
+    const defaults = structuredClone(SETTINGS_DEFAULTS.themes);
+    return this.read("themes", defaults, (v) => ({ ...defaults, ...validateThemesPatch(v) }));
+  }
+  getKeybindings() {
+    const defaults = structuredClone(SETTINGS_DEFAULTS.keybindings);
+    return this.read("keybindings", defaults, (v) => ({ ...defaults, ...validateKeybindingsPatch(v) }));
+  }
+  getVoice() {
+    const defaults = structuredClone(SETTINGS_DEFAULTS.voice);
+    return this.read("voice", defaults, (v) => ({ ...defaults, ...validateVoicePatch(v) }));
+  }
+
+  getCustomThemes() {
+    return this.read<CustomThemeDefinition[]>("customThemes", [], (v) => {
+      if (!Array.isArray(v) || !v.every((x) => validTheme(x) && Number.isFinite(Reflect.get(x, "updatedAt"))))
+        throw new SettingsError("主题格式错误");
+      return v;
+    });
+  }
+  private publicUi(ui: UiSettings) {
+    return this.publicFields(ui, ["fontFamily", "codeFontFamily", "terminalFontFamily"]);
+  }
+
+  private publicVoice(voice: VoiceSettings) {
+    return this.publicFields(voice, [
+      "asrBaseUrl",
+      "asrModel",
+      "ttsBaseUrl",
+      "ttsModel",
+      "ttsVoice",
+      "ttsCloudVoice",
+      "ttsStyle",
+    ]);
+  }
+
+  private publicThemes() {
+    const values = this.collectRedactionValues();
+    return this.getCustomThemes()
+      .filter((theme) => redactText(theme.id, values) === theme.id)
+      .map((theme) => ({ ...theme, name: redactText(theme.name, values) }));
+  }
+  private checkSecrets(input: unknown) {
+    const values = this.collectRedactionValues();
+    function visit(v: unknown) {
+      if (typeof v === "string" && (redactText(v, values) !== v || /\bsk-[\w-]{10,}/.test(v)))
+        throw new SettingsError("设置包含密钥");
+      if (v && typeof v === "object") Object.values(v).forEach(visit);
+    }
+    visit(input);
+  }
+  customTheme(method: string, id: string | undefined, body: Record<string, unknown>) {
+    const customThemes = this.getCustomThemes(),
+      themes = this.getThemes();
+    const create = method === "POST";
+    if (create ? !!id : !id) throw new SettingsError("主题路径错误");
+    checkFields(
+      body,
+      method === "DELETE" ? [] : create ? ["id", "name", "base", "colors"] : ["name", "base", "colors"],
+    );
+    this.checkSecrets(body);
+    const index = customThemes.findIndex((t) => t.id === id);
+    if (!create && index < 0) throw new SettingsError("主题不存在", 404);
+    let theme: CustomThemeDefinition | undefined;
+    if (method === "DELETE") customThemes.splice(index, 1);
+    else {
+      const next = { ...(create ? { id: crypto.randomUUID() } : customThemes[index]), ...body, updatedAt: Date.now() };
+      if (!validTheme(next)) throw new SettingsError("无效主题或颜色");
+      theme = next;
+      if (create) {
+        if ([...presets, ...customThemes].some((t) => t.id === next.id)) throw new SettingsError("主题已存在", 409);
+        if (customThemes.length >= 30) throw new SettingsError("最多 30 个主题");
+        customThemes.push(next);
+      } else customThemes[index] = next;
+    }
+    if (themes.lightPreset === id && theme?.base !== "light") themes.lightPreset = SETTINGS_DEFAULTS.themes.lightPreset;
+    if (themes.darkPreset === id && theme?.base !== "dark") themes.darkPreset = SETTINGS_DEFAULTS.themes.darkPreset;
+    this.store.setSettings({ "settings:customThemes": customThemes, "settings:themes": themes });
+    const visible = this.publicThemes();
+    return { ok: true, theme: visible.find((item) => item.id === theme?.id), customThemes: visible, themes };
+  }
   getPublicSnapshot(hasBackend: (id: string) => boolean): PublicSettingsSnapshot {
     return {
+      tools:this.getTools(), themes:this.getThemes(), keybindings:this.getKeybindings(), voice:this.publicVoice(this.getVoice()), customThemes:this.publicThemes(),
       agents: this.publicFields(this.getAgents()),
       projects: this.publicFields(this.getProjects()),
       git: this.publicFields(this.getGit()),
       webSearch: this.publicFields(this.getWebSearch()),
       general: this.publicGeneral(this.getGeneral(), hasBackend),
       chat: this.publicChat(this.getChat(), hasBackend),
-      ui: this.getUi(),
+      ui: this.publicUi(this.getUi()),
       security: this.getSecurity(),
       models: this.publicModels(hasBackend),
       memory: this.publicFields(this.getMemory()),
@@ -469,8 +559,8 @@ export class SettingsManager {
     return next;
   }
 
-  getChat() { return this.read("chat", { ...SETTINGS_DEFAULTS.chat }, decodeChat); }
-  getUi() { return this.read("ui", { ...SETTINGS_DEFAULTS.ui }, decodeUi); }
+  getChat() { return this.read("chat", structuredClone(SETTINGS_DEFAULTS.chat), decodeChat); }
+  getUi() { return this.read("ui", structuredClone(SETTINGS_DEFAULTS.ui), decodeUi); }
   getSecurity() { return this.read("security", { ...SETTINGS_DEFAULTS.security }, decodeSecurity); }
 
   updateChat(input: unknown, hasBackend: (id: string) => boolean) {
@@ -502,7 +592,36 @@ export class SettingsManager {
       if (Object.values(patch).some((v) => typeof v === "string" && redactText(v, values) !== v))
         throw new SettingsError("设置包含密钥");
     }
+    if(ns==="chat")this.checkSecrets(patch.selectionActions);
+    if(["ui","voice","keybindings","themes","tools"].includes(ns))this.checkSecrets(patch);
     switch (ns) {
+      case "tools": {
+        const next = { ...this.getTools(), ...validateToolsPatch(patch) };
+        this.store.setSetting("settings:tools", next);
+        return next;
+      }
+      case "themes": {
+        const next = { ...this.getThemes(), ...validateThemesPatch(patch) };
+        const all = [...presets, ...this.getCustomThemes()];
+        if (
+          !all.some((t) => t.id === next.lightPreset && t.base === "light") ||
+          !all.some((t) => t.id === next.darkPreset && t.base === "dark")
+        )
+          throw new SettingsError("主题不存在或明暗模式不匹配");
+        this.store.setSetting("settings:themes", next);
+        return next;
+      }
+      case "keybindings": {
+        const next = { ...this.getKeybindings(), ...validateKeybindingsPatch(patch) };
+        this.store.setSetting("settings:keybindings", next);
+        return next;
+      }
+      case "voice": {
+        const next = { ...this.getVoice(), ...validateVoicePatch(patch) };
+        this.store.setSetting("settings:voice", next);
+        return this.publicVoice(next);
+      }
+
       case "agents": {
         const next = { ...this.getAgents(), ...validateAgentsPatch(patch) };
         if (next.codingAgentBackendId && !hasBackend(next.codingAgentBackendId)) throw new SettingsError("后端未注册");
@@ -543,7 +662,7 @@ export class SettingsManager {
       case "chat":
         return this.publicChat(this.updateChat(patch, hasBackend), hasBackend);
       case "ui":
-        return this.updateUi(patch);
+        return this.publicUi(this.updateUi(patch));
       case "security":
         return this.updateSecurity(patch);
       default:
@@ -564,6 +683,7 @@ export class SettingsManager {
       targets = req.targets;
     }
     const current = {
+      tools:this.getTools(), themes:this.getThemes(), keybindings:this.getKeybindings(), voice:this.getVoice(),
       agents: this.getAgents(),
       projects: this.getProjects(),
       git: this.getGit(),
@@ -581,7 +701,7 @@ export class SettingsManager {
         throw new SettingsError("无效的重置目标");
       checkFields(target, ["namespace","field"]);
       const ns = target.namespace as SettingsNamespace;
-      const defaults = SETTINGS_DEFAULTS[ns];
+      const defaults = structuredClone(SETTINGS_DEFAULTS[ns]);
       const field = target.field;
       if (field === undefined) Object.assign(current[ns], defaults);
       else {

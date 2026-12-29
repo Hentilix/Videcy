@@ -13,6 +13,7 @@ import { Icon } from "./icons";
 import { pathBasename } from "./Sidebar";
 
 type Props = {
+  sendLabel:string;
   followUpBehavior?: FollowUpBehavior;
   sendShortcut?: SendShortcut;
   session: SessionRecord | null;
@@ -51,7 +52,7 @@ export function Composer(p: Props) {
   const { session: s, prompt, composerRef, attachImages, request, reportError } = p;
   const steer = p.running && p.followUpBehavior === "steer";
   const shortcut = p.sendShortcut === "mod+enter" ? "⌘ / Ctrl + Enter" : "Enter";
-  const primary = p.running ? (steer ? "立即插队" : "加入队列") : "发送";
+  const primary = p.running ? (steer ? "立即插队" : "加入队列") : p.sendLabel;
   const imageInput = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const compositionEnd = useRef<number | undefined>(undefined);

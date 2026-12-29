@@ -1,3 +1,8 @@
+import {display, KeybindingRegistry, matchBinding} from "./keybindings";
+import {applyColors,presets as themePresets,isSafeCssColor,isSafeFontFamily} from "./themes";
+import {resolveUiLanguage,t,selectionPrompt} from "./i18n";
+import {playSound} from "./sound";
+import {SETTINGS_DEFAULTS} from "../core/settings-schema";
 import {Composer} from "./Composer";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Sidebar } from "./Sidebar";
@@ -290,7 +295,7 @@ const compareSessions = (a: SessionRecord, b: SessionRecord) =>
   (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
 type SettingsResource = "memories" | "hooks";
-type SettingsSection = "prompts" | "secrets" | "providers";
+type SettingsSection = "custom-themes" | "prompts" | "secrets" | "providers";
 type SettingsWrite = keyof GeneralSettings | SettingsSection | SettingsResource | Exclude<SettingsNamespace,"general"> | "reset";
 
 function WorkersBar({session, runs, revision, onSelect, onCreated}: {
@@ -379,12 +384,21 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
   const [theme, setTheme] = useState<ThemeMode>(loadTheme);
-  const [dialog, setDialog] = useState<"settings" | ImageAttachment | null>(null);
-  const settingsOpen = dialog === "settings";
+  const [dialog, setDialog] = useState<"settings" | "usage" | ImageAttachment | null>(null);
+  const settingsOpen = dialog === "settings" || dialog === "usage";
   const lightboxImage = settingsOpen ? null : dialog;
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const settingsRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
+  const initialTab = dialog === "usage" ? "usage" : undefined;
+  const ui = settings?.ui ?? SETTINGS_DEFAULTS.ui;
+  const features = ui.visibleFeatures;
+  const lang = resolveUiLanguage(settings?.general.language);
+  const latest = useRef(settings);
+  latest.current = settings;
+  const [selection, setSelection] = useState("");
+  const suggestionRequest = useRef(0);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
   const [fontSize, setFontSize] = useState<UiFontSize>("md");
   const [density, setDensity] = useState<UiDensity>("comfortable");
   const [savingProviders, setSavingProviders] = useState<string[]>([]);
@@ -395,7 +409,7 @@ export function App() {
   const settingsEscapeRef = useRef<(() => boolean) | null>(null);
   const refreshPending = useRef(false);
   const [approvals,setApprovals] = useState<KernelEventMap["tool:approval_requested"][]>([]);
-  const generalVersions = useRef({confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
+  const generalVersions = useRef({language:0,translateTargetLanguage:0,autoResumeRateLimit:0,confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(()=>window.innerWidth<760);
   const [hostname,setHostname]=useState("");
   const [archivedCount,setArchivedCount]=useState(0);
@@ -455,6 +469,45 @@ export function App() {
   },[theme]);
   const resolvedTheme = theme === "system" ? (systemDark ? "dark" : "light") : theme;
   const isDark = resolvedTheme === "dark" || resolvedTheme === "soft-dark";
+  const scheme = isDark ? settings?.themes?.darkPreset : settings?.themes?.lightPreset;
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.lang = lang;
+    root.setAttribute("data-reply-style", ui.replyStyle);
+    const style = root.style;
+    applyColors(style, [...themePresets, ...(settings?.customThemes ?? [])].find((t) => t.id === scheme)?.colors ?? {});
+    style.setProperty("--sidebar-width", ui.sidebarWidth + "px");
+    style.setProperty("--terminal-font-size", ui.terminalFontSize + "px");
+    for (const [key, font] of [
+      ["--font-sans", ui.fontFamily],
+      ["--font-mono", ui.codeFontFamily],
+      ["--terminal-font-family", ui.terminalFontFamily],
+    ]) {
+      if (font && isSafeFontFamily(font)) style.setProperty(key, font);
+      else style.removeProperty(key);
+    }
+    if (ui.strongColor === "accent") style.setProperty("--strong-color", "var(--accent)");
+    else if (isSafeCssColor(ui.strongColor)) style.setProperty("--strong-color", ui.strongColor);
+    else style.removeProperty("--strong-color");
+  }, [ui, lang, scheme, settings?.customThemes]);
+  useEffect(() => {
+    ++suggestionRequest.current;
+    setSelection("");
+    setSuggestions([]);
+    if (!settings?.chat.selectionActions?.length) return;
+    const select = () => {
+      const range = window.getSelection?.(),
+        node = range?.anchorNode;
+      const body = (node?.nodeType === 1 ? (node as Element) : node?.parentElement)?.closest(".msg-body");
+      setSelection(body && body.contains(range!.focusNode) ? range!.toString().trim() : "");
+    };
+    document.addEventListener("selectionchange", select);
+    document.addEventListener("mouseup", select);
+    return () => {
+      document.removeEventListener("selectionchange", select);
+      document.removeEventListener("mouseup", select);
+    };
+  }, [activeSessionId, settings?.chat.quickReplySuggestions, settings?.chat.selectionActions?.length]);
   const chatWidth = settings?.ui.chatWidth ?? "narrow";
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -668,6 +721,10 @@ export function App() {
   const [pendingAttachmentsBySession, setPendingAttachments] = useState<Record<string,ImageAttachment[]>>({});
   const pending = activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : [];
   const [readingImages,setReadingImages] = useState(false);
+  const voice = settings?.voice ?? SETTINGS_DEFAULTS.voice;
+  const recorder = useRef<MediaRecorder | null>(null);
+  const recordingSequence = useRef(0);
+  const cloudAudio = useRef<HTMLAudioElement | null>(null);
   const Recognition = getSpeechRecognitionCtor();
   const speech = getSpeechSynthesisApi();
   const recognition = useRef<InstanceType<SpeechRecognitionCtor> | null>(null);
@@ -692,7 +749,14 @@ export function App() {
     }
   }
 
+  const canListen=voice.asrProvider==="openai"?typeof MediaRecorder!=="undefined"&&!!navigator.mediaDevices?.getUserMedia:!!Recognition;
   const stopListening = useCallback(() => {
+    ++recordingSequence.current;
+    const audio = recorder.current;
+    recorder.current = null;
+    if (audio && audio.state !== "inactive") audio.stop();
+    audio?.stream.getTracks().forEach((track) => track.stop());
+    setListening(false);
     const current = recognition.current;
     if (!current) return;
     recognition.current = null;
@@ -702,13 +766,66 @@ export function App() {
     current.stop();
   }, []);
 
+  useEffect(() => stopListening(), [voice.inputEnabled, voice.asrProvider, stopListening]);
+  async function recordCloud(id: string) {
+    const sequence = ++recordingSequence.current;
+    setListening(true);
+    let stream: MediaStream | undefined;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (sequence !== recordingSequence.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const audio = new MediaRecorder(stream);
+      recorder.current = audio;
+      const chunks: Blob[] = [];
+      audio.ondataavailable = (e) => chunks.push(e.data);
+      audio.onerror = () => {
+        stopListening();
+        setChatError("录音失败");
+      };
+      audio.onstop = async () => {
+        audio.stream.getTracks().forEach((track) => track.stop());
+        if (sequence !== recordingSequence.current) return;
+        recorder.current = null;
+        setListening(false);
+        const body = new FormData();
+        body.append("file", new Blob(chunks, { type: audio.mimeType }), "audio.webm");
+        body.append("language", voice.language);
+        try {
+          const { text } = await (await api("/api/voice/transcribe", { method: "POST", body })).json();
+          if (sequence === recordingSequence.current && id === activeSessionIdRef.current)
+            setDrafts((prev) => ({ ...prev, [id]: (prev[id] ?? "") + text }));
+        } catch (error) {
+          if (sequence === recordingSequence.current) reportError(error);
+        }
+      };
+      audio.start();
+    } catch (error) {
+      stream?.getTracks().forEach((t) => t.stop());
+      if (sequence === recordingSequence.current) {
+        recorder.current = null;
+        setListening(false);
+        reportError(error);
+      }
+    }
+  }
   function toggleListening() {
+    if (!voice.inputEnabled || !canListen || stashDisabled || !activeSessionId) return;
+    if (voice.asrProvider === "openai") {
+      if (recorder.current) {
+        if (recorder.current.state === "recording") recorder.current.stop();
+        return;
+      }
+      return listening ? stopListening() : void recordCloud(activeSessionId);
+    }
     if (recognition.current) return stopListening();
     const id = activeSessionId;
     if (!Recognition || !id) return;
     const current = new Recognition();
     recognition.current = current;
-    current.lang = document.documentElement.lang || "zh-CN";
+    current.lang = voice.language==="auto"?lang:voice.language;
     current.continuous = current.interimResults = true;
     current.onresult = event => {
       if (recognition.current !== current || activeSessionIdRef.current !== id) return;
@@ -739,17 +856,53 @@ export function App() {
 
   const stopSpeaking = useCallback(() => {
     ++speechSequence.current;
+    if(cloudAudio.current){cloudAudio.current.pause();URL.revokeObjectURL(cloudAudio.current.src);cloudAudio.current=null}
     activeSynth.current?.cancel();
     activeSynth.current = null;
     setSpeakingMessageId(null);
   }, []);
 
-  function speak(message: MessageRecord) {
-    if (!speech) return;
+  function speak(message: Pick<MessageRecord,"id"|"content">) {
+    const v=latest.current?.voice??SETTINGS_DEFAULTS.voice;
+    const speech=getSpeechSynthesisApi();
     stopSpeaking();
     if (speakingMessageId === message.id) return;
     const sequence = speechSequence.current;
+    if (v.ttsProvider === "openai") {
+      setSpeakingMessageId(message.id);
+      void api("/api/voice/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: stripMarkdownForSpeech(message.content) }),
+      })
+        .then((r) => r.blob())
+        .then((blob) => {
+          if (sequence !== speechSequence.current) return;
+          const audio = new Audio(URL.createObjectURL(blob));
+          cloudAudio.current = audio;
+          audio.onended = () => {
+            if (sequence === speechSequence.current) stopSpeaking();
+          };
+          audio.onerror = () => {
+            if (sequence === speechSequence.current) {
+              stopSpeaking();
+              setChatError("音频播放失败");
+            }
+          };
+          return audio.play();
+        })
+        .catch((error) => {
+          if (sequence === speechSequence.current) {
+            stopSpeaking();
+            reportError(error);
+          }
+        });
+      return;
+    }
+    if (!speech) return;
     const utterance = new speech.Utterance(stripMarkdownForSpeech(message.content));
+    utterance.rate=v.ttsRate;
+    if(v.ttsVoice)utterance.voice=speech.synth.getVoices().find(x=>x.name===v.ttsVoice)??null;
     const finish = () => {
       if (sequence !== speechSequence.current) return;
       activeSynth.current = null;
@@ -769,7 +922,7 @@ export function App() {
   useLayoutEffect(() => () => {
     stopListening();
     stopSpeaking();
-    setDialog(current => current === "settings" ? current : null);
+    setDialog(current => typeof current === "string" ? current : null);
   }, [activeSessionId,tab,stopListening,stopSpeaking]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -929,7 +1082,8 @@ export function App() {
         method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
       const data = await res.json();
-      setSettings(prev => prev && { ...prev, [section]: data[section],...(section==="providers"&&{acpProviders:data.acpProviders}) });
+      if(section==="custom-themes")setSettings(prev=>prev&&{...prev,customThemes:data.customThemes,themes:data.themes});
+      else setSettings(prev => prev && { ...prev, [section]: data[section],...(section==="providers"&&{acpProviders:data.acpProviders}) });
       if (section === "providers") void refreshMetadata();
     }).finally(() => {
       if (providerId) setSavingProviders(prev => prev.filter(id => id !== providerId));
@@ -1099,13 +1253,13 @@ export function App() {
     await refreshSessions();
   }, [refreshSessions, selectSession]);
 
-  const createSession = useCallback(async (backendId?: string,project?:SessionRecord) => {
+  const createSession = useCallback(async (backendId?: string,project?:SessionRecord,useWorktree?:boolean) => {
     setChangingSession(true);
     try {
       const res = await api("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backendId,cwd:project?.cwd,groupName:project?.groupName }),
+        body: JSON.stringify({ backendId,useWorktree,cwd:project?.cwd,groupName:project?.groupName }),
       });
       const { session } = await res.json();
       await openCreatedSession(session);
@@ -1162,11 +1316,13 @@ export function App() {
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
       if (event === "settings:updated") {
+        if(payload.namespaces.includes("sessions")){void refreshSessions();return}
         refreshSettings();
         if (payload.namespaces.includes("providers") || payload.namespaces.includes("agents")) void refreshMetadata();
         return;
       }
       if (event === "tool:approval_requested") {
+        if(latest.current?.voice?.readNotifications)speak({id:payload.id,content:"有工具调用等待审批"});
         setApprovals(prev=>[...prev,payload]);
         return;
       }
@@ -1189,13 +1345,15 @@ export function App() {
         // Read authoritative state even for delayed end events from a previous turn.
         void refreshRuns();
       }
+      if(event==="run:end"&&payload.sessionId!==activeSessionIdRef.current&&latest.current?.voice?.readNotifications)
+        speak({id:payload.runId,content:payload.error?"后台任务失败":"后台任务完成"});
       if (event === "run:end" && payload.sessionId === activeSessionIdRef.current) {
         if (!streamRef.current) void loadMessages(payload.sessionId);
         if (payload.error && !payload.aborted) reportError(payload.error);
       }
     };
     return () => es.close();
-  }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync, refreshSettings]);
+  }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync, refreshSettings,refreshSessions]);
 
   useLayoutEffect(()=>{
     const el=messagesRef.current;
@@ -1438,9 +1596,26 @@ export function App() {
           const event = JSON.parse(line.slice(5)) as RunStreamEvent;
           switch (event.type) {
             case "user_message":
+              ++suggestionRequest.current;setSuggestions([]);
               setMessages(prev => upsertMessage(prev, event.message));
               break;
             case "assistant_message":
+              if (latest.current?.voice?.autoReadReplies && isCompletedReply(event.message)) speak(event.message);
+              if (latest.current?.chat.quickReplySuggestions && isCompletedReply(event.message)) {
+                const id = event.message.sessionId,
+                  version = ++suggestionRequest.current;
+                void api("/api/sessions/" + id + "/suggestions", { method: "POST", body: "{}" })
+                  .then((r) => r.json())
+                  .then((data) => {
+                    if (
+                      version === suggestionRequest.current &&
+                      activeSessionIdRef.current === id &&
+                      latest.current?.chat.quickReplySuggestions
+                    )
+                      setSuggestions(data.suggestions);
+                  })
+                  .catch(reportError);
+              }
               sawDone = true;
               setMessages(prev => upsertMessage(prev, event.message));
               clearStreamingMessage();
@@ -1461,7 +1636,11 @@ export function App() {
             case "usage":
               setStreamingUsage(prev => mergeUsage(prev, event));
               break;
-            case "text_delta": setStreamingText(prev => prev + event.text); break;
+            case "text_delta": {
+              const chat=latest.current?.chat;
+              if(chat?.soundEffectsEnabled&&typeof AudioContext!=="undefined")playSound(true,chat.soundPreset,chat.soundVolume);
+              setStreamingText(prev=>prev+event.text);break;
+            }
             case "error": setChatError(event.message); break;
             case "done":
               sawDone = true;
@@ -1997,7 +2176,19 @@ export function App() {
     };
   }, [inspectId, inspectorRevision, resourceVersions, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
 
+  const [maximized, setMaximized] = useState(false);
+  const [panelRequest, setPanelRequest] = useState<import("./ArtifactPanel").ArtifactPanelProps["request"]>();
+  const [quickItems, setQuickItems] = useState<CommandPaletteItem[]>();
+
+  useEffect(() => {
+    if (typeof rightPanel !== "object") {
+      setMaximized(false);
+      setPanelRequest(undefined);
+    }
+  }, [rightPanel]);
+  const turnCursor = useRef<string | undefined>(undefined);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  useEffect(()=>{if(!paletteOpen)setQuickItems(undefined)},[paletteOpen]);
   const [boardOpen, setBoardOpen] = useState(false);
   const [boardRevision, setBoardRevision] = useState(0);
   const boardWrites = useRef<Promise<unknown>>(Promise.resolve());
@@ -2039,8 +2230,11 @@ export function App() {
     setRightPanel(panel => (tab === "plugins" || typeof panel !== "object" ? {kind:"artifacts",tab:"files"} : "none"));
   }, [activeSession, tab]);
 
+  useEffect(()=>{setPanelRequest(undefined);turnCursor.current=undefined},[activeSessionId]);
+
   useLayoutEffect(() => {
     function shortcut(e: KeyboardEvent) {
+      if (settingsOpen && document.querySelector('[data-binding] [data-action="record"][aria-pressed="true"]')) return;
       if (e.isComposing || e.keyCode===229) return;
       if (e.key==="Escape" && !lightboxImage && !paletteOpen && !settingsOpen && !boardOpen &&
           !mentionState && !promptPopoverState && !edit && rightPanel!=="none" &&
@@ -2072,57 +2266,251 @@ export function App() {
         setBoardOpen(false);
         return;
       }
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (!e.altKey && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
-        e.preventDefault();
-        setPaletteOpen(false);
-        setBoardOpen(false);
-        setDialog(current => current === "settings" ? null : "settings");
+      const action = matchBinding(e, settings?.keybindings?.overrides);
+      if (!action || e.repeat) return;
+      if (action === "toggleVoiceInput" && (!voice.inputEnabled || !canListen || stashDisabled)) return;
+      if (
+        (settingsOpen || paletteOpen || boardOpen || lightboxImage) &&
+        !["openSettings", "cycleTheme", "commandPalette", "toggleBoard", "openUsage"].includes(action)
+      )
         return;
+      e.preventDefault();
+      const s = activeSession;
+      const id = s?.id;
+      const post = (path: string, body: object) =>
+        api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      function neighbor(direction: number) {
+        const ids = Array.from(document.querySelectorAll<HTMLElement>(".session-item[data-session-id]"), (el) =>
+          el.getAttribute("data-session-id")!,
+        );
+        const index = ids.indexOf(id!);
+        return ids[(index + direction + ids.length) % ids.length];
       }
-      const key = e.key.toLowerCase();
-      if (e.altKey && e.shiftKey && (key === "a" || key === "å" || e.code === "KeyA")) {
-        e.preventDefault();
-        toggleTheme();
-        return;
+      function panel(tab: import("./ArtifactPanel").ArtifactTab, request?: typeof panelRequest) {
+        if (!s || !features.artifacts) return;
+        setTab("chat");
+        setPanelRequest(request);
+        setRightPanel(
+          !request && typeof rightPanel === "object" && rightPanel.tab === tab ? "none" : { kind: "artifacts", tab },
+        );
       }
-      if (e.altKey && !e.shiftKey && (key === "s" || key === "ß" || e.code === "KeyS")) {
-        e.preventDefault();
-        toggleSideChat();
-        return;
+      switch (action) {
+        case "openSettings":
+        case "openUsage":
+          setPaletteOpen(false);
+          setBoardOpen(false);
+          setDialog(action === "openUsage" ? "usage" : settingsOpen ? null : "settings");
+          return;
+        case "cycleTheme":
+          toggleTheme();
+          return;
+        case "toggleBoard":
+          if (features.board) {
+            setPaletteOpen(false);
+            setDialog(null);
+            setBoardOpen((open) => !open);
+          }
+          return;
+        case "commandPalette":
+          if (lightboxImage) setDialog(null);
+          setBoardOpen(false);
+          setPaletteOpen((open) => !open);
+          return;
+        case "openSearch":
+          setPaletteOpen(true);
+          return;
+        case "chooseTheme":
+          setQuickItems(
+            [...themePresets, ...(settings?.customThemes ?? [])].map((item) => ({
+              group: "action",
+              id: "theme:" + item.id,
+              label: item.name,
+              active: item.id === scheme,
+              onSelect: async () => {
+                try {
+                  await saveNamespace("themes", { [item.base === "dark" ? "darkPreset" : "lightPreset"]: item.id });
+                  if (item.base !== resolvedTheme) await saveGeneral("theme", item.base);
+                } catch (error) {
+                  reportError(error);
+                }
+              },
+            })),
+          );
+          setPaletteOpen(true);
+          return;
+        case "toggleSidebar":
+          toggleSidebar();
+          return;
+        case "toggleInspector":
+          if (features.inspector) toggleInspector();
+          return;
+        case "toggleSideChat":
+          if (features.sidechat) toggleSideChat();
+          return;
+        case "toggleWorkspacePanel":
+          if (features.artifacts) toggleArtifacts();
+          return;
+        case "maximizeWorkspacePanel":
+          if (s && features.artifacts) {
+            setTab("chat");
+            if (typeof rightPanel !== "object") setRightPanel({ kind: "artifacts", tab: "files" });
+            setMaximized((x) => !x);
+          }
+          return;
+        case "toggleTerminal":
+          panel("terminal");
+          return;
+        case "toggleChanges":
+          panel("changes");
+          return;
+        case "togglePreview":
+          panel("preview");
+          return;
+        case "findFile":
+        case "searchInProject":
+          panel("files", { type: action });
+          return;
+        case "runLastAction":
+          panel("terminal", { type: action });
+          return;
+        case "newChat":
+        case "newChatNoProject":
+        case "newLocalChat":
+          if (!sessionBusy)
+            void createSession(
+              undefined,
+              action === "newChatNoProject" ? undefined : (s ?? undefined),
+              action === "newLocalChat" ? false : undefined,
+            );
+          return;
+        case "goBack":
+        case "goForward":
+          navigate(action === "goBack" ? -1 : 1)?.();
+          return;
+        case "nextThread":
+        case "prevThread": {
+          const next = neighbor(action === "nextThread" ? 1 : -1);
+          if (!sessionBusy && next) selectSession(next);
+          return;
+        }
+        case "toggleVoiceInput":
+          toggleListening();
+          return;
+        case "focusInput":
+          composerRef.current?.focus();
+          return;
+        case "chooseModel":
+          document.querySelector<HTMLElement>('[data-composer-action="select-model"]')?.click();
+          document.getElementById("backend-select")?.focus();
+          return;
+        case "selectProject":
+          document.querySelector<HTMLElement>('[data-composer-action="select-cwd"]')?.click();
+          return;
+        case "previousWorktree":
+          void api("/api/projects")
+            .then((r) => r.json())
+            .then(({ worktrees }: { worktrees: import("../core/types").ManagedWorktreeRecord[] }) => {
+              if (activeSessionIdRef.current !== id) return;
+              const other = worktrees.filter((tree) => tree.path !== s?.cwd && tree.sessionId !== id);
+              const { ids, index } = navigation.current;
+              const previous = ids.slice(0, index).reverse().find((sessionId) => other.some((tree) => tree.sessionId === sessionId));
+              const tree = previous
+                ? other.find((tree) => tree.sessionId === previous)
+                : other.sort((a, b) => b.createdAt - a.createdAt)[0];
+              if (!tree) throw Error("没有其他受管工作树");
+              if (tree.sessionId) return openLinkedSession(tree.sessionId);
+              if (s) void patchSession(s.id, { cwd: tree.path });
+            })
+            .catch(reportError);
+          return;
       }
-      if (e.altKey) return;
-      if (e.shiftKey && (key === "k" || e.code === "KeyK")) {
-        e.preventDefault();
-        setPaletteOpen(false);
-        setDialog(null);
-        setBoardOpen(open => !open);
-      } else if (!e.shiftKey && key === "k") {
-        e.preventDefault();
-        setPaletteOpen(open => !open);
-      } else if (!e.shiftKey && key === "b") {
-        e.preventDefault();
-        toggleSidebar();
-      } else if (!e.shiftKey && key === "s" && tab === "chat" && activeSessionId) {
-        e.preventDefault();
-        toggleStash(activeSessionId);
-      } else if (e.shiftKey && key === "f") {
-        e.preventDefault();
-        setPaletteOpen(true);
-      } else if (e.shiftKey && key === "i") {
-        e.preventDefault();
-        toggleInspector();
-      } else if (e.shiftKey && key === "e") {
-        e.preventDefault();
-        toggleArtifacts();
-      } else if (e.shiftKey && key === "p" && activeSession) {
-        e.preventDefault();
-        void patchSessionRef.current(activeSession.id, { favorite: !activeSession.favorite });
+      if (!s) return;
+      switch (action) {
+        case "stashMessage":
+          if (tab === "chat" && !stashDisabled) toggleStash(s.id);
+          return;
+        case "favoriteThread":
+          void patchSessionRef.current(s.id, { favorite: !s.favorite });
+          return;
+        case "copyThreadRef":
+          void navigator.clipboard.writeText("videcy://session/" + s.id).catch(reportError);
+          return;
+        case "regenerateTitle":
+          if (!locked)
+            void post("/api/sessions/" + s.id + "/title", {})
+              .then(() => refreshSessions())
+              .catch(reportError);
+          return;
+        case "previousTurn":
+        case "nextTurn": {
+          const turns = messages.filter((m) => m.role === "user");
+          const i = turns.findIndex((m) => m.id === turnCursor.current);
+          const target =
+            turns[
+              i < 0 ? (action === "previousTurn" ? turns.length - 1 : 0) : i + (action === "previousTurn" ? -1 : 1)
+            ];
+          if (target) {
+            turnCursor.current = target.id;
+            document.getElementById("msg-" + target.id)?.scrollIntoView({ block: "start" });
+          }
+          return;
+        }
+        case "archiveThread":
+        case "archiveAndNext": {
+          const next = neighbor(1);
+          void patchSession(s.id, { archived: true }, () => {
+            if (action === "archiveAndNext" && next && next !== s.id) selectSession(next);
+          });
+          return;
+        }
+        case "deleteThread":
+          if (!rowBusy(s.id)) requestDeleteSession(s.id);
+          return;
+        case "retryInterruptedTurn":
+          if (lastUser && !locked) void handleSend(lastUser.content, { repeat: lastUser });
+          return;
+        case "cycleReasoningEffort": {
+          const steps = { default: "low", low: "medium", medium: "high", high: null } as const;
+          void patchSession(s.id, { reasoningEffort: steps[s.reasoningEffort ?? "default"] });
+          return;
+        }
+        case "openInEditor":
+          void post("/api/system/open-editor", { sessionId: s.id }).catch(reportError);
+          return;
+        case "switchBranch": {
+          const path = "/api/ext/workspace-artifacts/";
+          void api(path + "branches?" + new URLSearchParams({ sessionId: s.id, cwd: s.cwd }))
+            .then((r) => r.json())
+            .then(({ branches, current }: { branches: string[]; current: string }) => {
+              if (activeSessionIdRef.current !== s.id) return;
+              if (!branches.length) throw Error("没有本地 Git 分支");
+              setQuickItems(
+                branches.map((branch) => ({
+                  id: "branch:" + branch,
+                  label: branch,
+                  group: "action",
+                  active: current === branch,
+                  onSelect: async () => {
+                    try {
+                      await post(path + "checkout", { sessionId: s.id, cwd: s.cwd, branch });
+                      workspaceFilesCacheRef.current.delete(s.cwd);
+                      setRightPanel({ kind: "artifacts", tab: "changes" });
+                    } catch (error) {
+                      reportError(error);
+                    }
+                  },
+                })),
+              );
+              setPaletteOpen(true);
+            })
+            .catch(reportError);
+          return;
+        }
       }
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [lightboxImage, paletteOpen, settingsOpen, boardOpen, rightPanel, mentionState, promptPopoverState, edit, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  });
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -2232,6 +2620,14 @@ export function App() {
     }
   }
 
+  function bindingLabel(id:typeof KeybindingRegistry[number][0]) {
+    const key=settings?.keybindings?.overrides[id] ?? KeybindingRegistry.find(row=>row[0]===id)![1];
+    return display(key);
+  }
+  function shortcutTitle(label:string,id:typeof KeybindingRegistry[number][0]){
+    const key=bindingLabel(id);
+    return key ? label+" ("+key+")" : label;
+  }
   const paletteItems: CommandPaletteItem[] = paletteOpen ? [
     {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
       onSelect:() => createSession()},
@@ -2239,24 +2635,24 @@ export function App() {
       onSelect:() => setTab("chat")},
     {id:"action:plugins",group:"action",label:"切换到 Plugin Studio",keywords:"插件",active:tab === "plugins",
       onSelect:() => setTab("plugins")},
-    {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:"⌘⇧I",
+    {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:bindingLabel("toggleInspector"),
       disabled:!activeSession,onSelect:toggleInspector},
-    {id:"action:sidechat",group:"action",label:"侧边问答 (Side Chat)",keywords:"sidechat",badge:"⌘⌥S",
+    {id:"action:sidechat",group:"action",label:"侧边问答 (Side Chat)",keywords:"sidechat",badge:bindingLabel("toggleSideChat"),
       disabled:!activeSession,onSelect:toggleSideChat},
-    {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:"⌘⇧E",
+    {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:bindingLabel("toggleWorkspacePanel"),
       disabled:!activeSession,onSelect:toggleArtifacts},
-    {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
+    {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:bindingLabel("toggleSidebar"),
       onSelect:toggleSidebar},
-    {id:"action:board",group:"action",label:"任务看板 (Board)",keywords:"kanban board cards tasks dispatch 看板",badge:"⌘⇧K",onSelect:openBoard},
-    {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:"⌘,",
+    {id:"action:board",group:"action",label:"任务看板 (Board)",keywords:"kanban board cards tasks dispatch 看板",badge:bindingLabel("toggleBoard"),onSelect:openBoard},
+    {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:bindingLabel("openSettings"),
       onSelect:() => setDialog("settings")},
-    {id:"action:theme",group:"action",label:isDark ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
+    {id:"action:theme",group:"action",label:isDark ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:bindingLabel("cycleTheme"),
       onSelect:toggleTheme},
     {id:"action:pin",group:"action",label:activeSession?.pinnedAt ? "取消置顶当前会话" : "置顶当前会话",keywords:"pin sidebar",
       disabled:!activeSession || rowBusy(activeSession.id),onSelect:() => { if (activeSession) return patchSession(activeSession.id, { pinned: !activeSession.pinnedAt }); }},
-    {id:"action:favorite",group:"action",label:activeSession?.favorite ? "取消收藏当前会话" : "收藏当前会话",keywords:"favorite star",badge:"⌘⇧P",
+    {id:"action:favorite",group:"action",label:activeSession?.favorite ? "取消收藏当前会话" : "收藏当前会话",keywords:"favorite star",badge:bindingLabel("favoriteThread"),
       disabled:!activeSession || rowBusy(activeSession.id),onSelect:() => { if (activeSession) return patchSession(activeSession.id, { favorite: !activeSession.favorite }); }},
-    {id:"action:stash",group:"action",label:stashedPrompt && !prompt ? "恢复暂存草稿" : "暂存当前输入 (Stash)",keywords:"stash draft",badge:"⌘S",
+    {id:"action:stash",group:"action",label:stashedPrompt && !prompt ? "恢复暂存草稿" : "暂存当前输入 (Stash)",keywords:"stash draft",badge:bindingLabel("stashMessage"),
       disabled:stashDisabled || (!prompt && !stashedPrompt),onSelect:() => { if (activeSessionId) toggleStash(activeSessionId); }},
     {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
       disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSession(activeSession!.id, "md")},
@@ -2288,6 +2684,8 @@ export function App() {
       })),
   ] : [];
 
+  const hiddenActions = new Set(Object.entries(features).filter(([,visible])=>!visible).map(([name])=>"action:"+name));
+
   const renderWidgets = (slot: "sidebar" | "header" | "composer") => {
     const items = widgets.filter(w => w.slot === slot);
     if (!items.length) return null;
@@ -2315,7 +2713,7 @@ export function App() {
 
   return (
     <div className={`layout${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
-      <Sidebar sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
+      <Sidebar collapseTitle={shortcutTitle("折叠侧栏","toggleSidebar")} ui={ui} onWidth={sidebarWidth=>void saveNamespace("ui",{sidebarWidth}).catch(reportError)} sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
         runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
         select={selectSession} create={project=>void createSession(undefined,project)} patch={patchSession}
         pendingDeleteId={pendingDeleteId} onConfirmDelete={handleDeleteSession} onCancelDelete={()=>setPendingDeleteId(null)}
@@ -2347,19 +2745,19 @@ export function App() {
           </select>
         </div>}
         footer={<>
-          <button className="settings-toggle" title="设置 (⌘,)" aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setDialog("settings")}}><Icon name="settings"/></button>
+          <button className="settings-toggle" title={shortcutTitle("设置","openSettings")} aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setDialog("settings")}}><Icon name="settings"/></button>
           <button title="已归档" aria-pressed={archivedFilter==="archived"} disabled={sessionBusy} onClick={()=>changeFilters({...defaultFilters,archivedFilter:archivedFilter==="active"?"archived":"active"})}><Icon name="archive"/>已归档 {archivedCount}</button>
-          <button className="board-toggle" title="看板" aria-expanded={boardOpen} onClick={openBoard}><Icon name="board"/></button>
-          <button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>
+          {features.board&&<button className="board-toggle" title="看板" aria-expanded={boardOpen} onClick={openBoard}><Icon name="board"/></button>}
+          {features.plugins&&<button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>}
           <button className="theme-toggle" data-theme={resolvedTheme} title="切换主题" onClick={toggleTheme}><Icon name={isDark?"sun":"moon"}/></button>
         </>}/>
       <main className="main">
-        <TopBar session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
+        <TopBar features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
           toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
           patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
           extras={<>
-            <button className="inspector-toggle" aria-expanded={inspectorOpen} disabled={!activeSession} onClick={toggleInspector}>上下文检查器</button>
-            <button className="command-palette-trigger" aria-haspopup="dialog" aria-expanded={paletteOpen} onClick={()=>setPaletteOpen(open=>!open)}>命令面板 ⌘K</button>
+            {features.inspector&&<button className="inspector-toggle" aria-expanded={inspectorOpen} disabled={!activeSession} onClick={toggleInspector}>上下文检查器</button>}
+            <button className="command-palette-trigger" aria-haspopup="dialog" aria-expanded={paletteOpen} onClick={()=>setPaletteOpen(open=>!open)}>命令面板 {bindingLabel("commandPalette")}</button>
             {activeSession&&<>
                     <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
                       onClick={() => void exportSession(activeSession.id, "md")}>导出 MD</button>
@@ -2368,13 +2766,13 @@ export function App() {
                     <button className="btn workspace-export-btn" data-action="import-json" disabled={sessionBusy || importing}
                       onClick={() => importInputRef.current?.click()}>导入 JSON</button>
             </>}
-                  <button className="btn" data-action="voice-input" aria-pressed={listening}
-                    disabled={!Recognition || stashDisabled} onClick={toggleListening}
-                    title={!Recognition ? "当前浏览器不支持语音输入 (Web Speech API)" : "麦克风听写"}>
+                  {voice.inputEnabled&&<button className="btn" data-action="voice-input" aria-pressed={listening}
+                    disabled={!canListen || stashDisabled} onClick={toggleListening}
+                    title={!canListen ? "当前浏览器不支持语音输入 (Web Speech API)" : "麦克风听写"}>
                     {listening ? "停止听写" : "听写"}
-                  </button>
+                  </button>}
                   {activeSessionId && (prompt.trim() || stashedPrompt) && (
-                    <button className="btn stash-btn" type="button" title="暂存或恢复草稿 (⌘S)" disabled={stashDisabled}
+                    <button className="btn stash-btn" type="button" title={shortcutTitle("暂存或恢复草稿","stashMessage")} disabled={stashDisabled}
                       onClick={() => toggleStash(activeSessionId)}>
                       {stashedPrompt && !prompt.trim() ? "恢复暂存" : "暂存"}
                     </button>
@@ -2396,7 +2794,7 @@ export function App() {
           </>}/>
 
         {commandOutput !== null && <div className="command-output-bar" role="status">
-          <div><Markdown enabled={settings?.chat.enableMarkdown} text={commandOutput} /></div>
+          <div><Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={commandOutput} /></div>
           <button className="icon-btn" aria-label="关闭命令输出" onClick={() => setCommandOutput(null)}>×</button>
         </div>}
         {replayError && (
@@ -2445,15 +2843,17 @@ export function App() {
                       {summary && <span className="msg-meta-badge">上下文摘要</span>}
                       {m.backendId && <span className="msg-backend">{m.backendId}</span>}
                       {m.model && <span className="msg-model">{m.model}</span>}
-                      {m.meta?.finishReason === "aborted" ? (
+                      {m.meta?.finishReason === "time_limit" || m.meta?.finishReason === "cost_limit" ? (
+                        <span className="msg-meta-badge">{m.meta.finishReason === "time_limit" ? "已达时长上限" : "已达费用上限"}</span>
+                      ) : m.meta?.finishReason === "aborted" ? (
                         <span className="msg-meta-badge">已中断</span>
                       ) : (m.meta?.error || m.meta?.finishReason === "error") ? (
                         <span className="msg-meta-badge">错误</span>
                       ) : null}
                       {m.role === "assistant" && <MessageMetrics showTokenUsage={settings?.chat.showTokenUsage} durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
                     </div>
-                    {m.role === "assistant" && <MessageTrace autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
-                    <div className="msg-body">{m.role !== "user" ? <Markdown enabled={settings?.chat.enableMarkdown} text={m.content} /> : m.content}</div>
+                    {m.role === "assistant" && <MessageTrace showEditDiffPreview={ui.showEditDiffPreview} autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
+                    <div className="msg-body">{m.role !== "user" ? <Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={m.content} /> : m.content}</div>
                     {!!m.meta?.attachments?.length && (
                       <div className="msg-attachments">
                         {m.meta.attachments.map((image,index) => (
@@ -2469,7 +2869,7 @@ export function App() {
                           onClick={() => setBranchDraft({ messageId: m.id, backendId: activeSession.backendId })}>
                           从这里分支
                         </button>
-                        <button className="btn" data-action="speak-message" disabled={!speech}
+                        <button className="btn" data-action="speak-message" disabled={voice.ttsProvider==="browser"&&!speech}
                           title={!speech ? "当前浏览器不支持语音朗读 (Speech Synthesis)" : undefined}
                           onClick={() => speak(m)}>{speakingMessageId === m.id ? "停止朗读" : "朗读"}</button>
                         {branch && idx >= branch.inheritedCount && (
@@ -2506,8 +2906,8 @@ export function App() {
                     <MessageMetrics showTokenUsage={settings?.chat.showTokenUsage} usage={streamingUsage} />
                     {statusLine && <span className="msg-status">{statusLine}</span>}
                   </div>
-                  <MessageTrace autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} streaming hasOutputText={!!streamingText} thinking={streamingThinking} toolCalls={streamingTools} />
-                  <div className="msg-body">{streamingText?<Markdown enabled={settings?.chat.enableMarkdown} text={streamingText}/>:<div className="skeleton"/>}</div>
+                  <MessageTrace showEditDiffPreview={ui.showEditDiffPreview} autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} streaming hasOutputText={!!streamingText} thinking={streamingThinking} toolCalls={streamingTools} />
+                  <div className="msg-body">{streamingText?<Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={streamingText}/>:<div className="skeleton"/>}</div>
                 </div>
               )}
 
@@ -2572,7 +2972,11 @@ export function App() {
                       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approved}),
                     }).catch(reportError)}>{approved?"批准":"拒绝"}</button>)}
                 </div>)}
-              <Composer followUpBehavior={settings?.chat.followUpBehavior} sendShortcut={settings?.chat.sendShortcut} key={activeSessionId} session={activeSession} prompt={prompt} composerRef={composerRef}
+              {activeSessionId&&selection&&!!settings?.chat.selectionActions?.length&&<div className="selection-action-bar">{settings.chat.selectionActions.map(action=><button key={action.id} className="btn" onMouseDown={e=>e.preventDefault()} onClick={()=>{
+                updateDraft(activeSessionId,selectionPrompt(action.prompt,selection,settings.general.translateTargetLanguage,lang));setSelection("");composerRef.current?.focus()
+              }}>{action.label}</button>)}</div>}
+              {settings?.chat.quickReplySuggestions&&activeSessionId&&suggestions.length>0&&<div className="quick-reply-suggestions">{suggestions.map((value,i)=><button className="btn" key={i} onClick={()=>{updateDraft(activeSessionId,value);setSuggestions([]);composerRef.current?.focus()}}>{value}</button>)}</div>}
+              <Composer sendLabel={t(lang,"send")} followUpBehavior={settings?.chat.followUpBehavior} sendShortcut={settings?.chat.sendShortcut} key={activeSessionId} session={activeSession} prompt={prompt} composerRef={composerRef}
                 locked={locked} disabled={composerDisabled} sendDisabled={sendDisabled} attachmentDisabled={stashDisabled||readingImages}
                 attachments={pending}
                 removeAttachment={imageId => setPendingAttachments(prev => ({
@@ -2704,7 +3108,7 @@ export function App() {
             compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
           {artifactsOpen && tab === "chat" && activeSession && (
-            <ArtifactPanel activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
+            <ArtifactPanel maximized={maximized} request={panelRequest} ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
               key={`${activeSession.id}:${activeSession.cwd}`}
               sessionId={activeSession.id}
               cwd={activeSession.cwd}
@@ -2930,16 +3334,16 @@ export function App() {
       <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
         backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
         onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
-      <SettingsModal onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}
         escapeHandlerRef={settingsEscapeRef} onNamespaceChange={saveNamespace} onResetSettings={resetSettings} onSectionChange={saveSection} onInsertPrompt={handleInsertPrompt} />
       <CommandPalette
         open={paletteOpen}
-        items={paletteItems}
+        items={quickItems??paletteItems.filter(item=>!hiddenActions.has(item.id))}
         onClose={() => setPaletteOpen(false)}
-        onSearchMessages={searchMessages}
+        onSearchMessages={quickItems?undefined:searchMessages}
         onSelectSearchHit={selectSearchHit}
         activeSessionId={activeSessionId}
         sessionBusy={sessionBusy}

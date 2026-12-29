@@ -977,7 +977,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
                 durationMs: run.durationMs,
                 previewUrls: run.previewUrls,
                 truncated: run.truncated,
-                output: combinedOutput,
+                output: ctx.getService<import("../src/core/types").CommandCompactorService>("command-compactor")?.compact(command,combinedOutput).output ?? combinedOutput,
               },
               null,
               2,

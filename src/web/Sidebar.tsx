@@ -16,6 +16,8 @@ function relativeTime(time: number, now: number) {
         : Math.floor(minutes / 1440) + "d";
 }
 type Props = {
+  collapseTitle: string;
+  ui:import("../core/types").UiSettings;onWidth:(width:number)=>void;
   pendingDeleteId?: string | null;
   onConfirmDelete?: (id:string)=>void;
   onCancelDelete?: ()=>void;
@@ -43,6 +45,14 @@ type Props = {
   forward?: () => void;
 };
 export function Sidebar(p: Props) {
+  const [more, setMore] = useState<Record<string, boolean>>({});
+  const simple = p.ui.sidebarMode === "simple";
+  const limit = simple ? 0 : p.ui.projectRecentLimit;
+  const sorted = [...p.sessions].sort(
+    (a, b) =>
+      (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) ||
+      (p.ui.projectThreadSort === "title" ? a.title.localeCompare(b.title) : b.updatedAt - a.updatedAt),
+  );
   const [search, setSearch] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [expandedChildren, setExpanded] = useState<Record<string, boolean>>({});
@@ -55,12 +65,13 @@ export function Sidebar(p: Props) {
   const children = new Map<string, SessionRecord[]>(),
     groups = new Map<string, SessionRecord[]>();
   function parent(s: SessionRecord) {
+    if(!p.ui.foldLeadThreads)return;
     return byId.get(s.parentSessionId ?? "") ?? byId.get(s.branch?.parentId ?? "");
   }
-  for (const s of p.sessions) {
+  for (const s of sorted) {
     const owner = parent(s);
     const map = owner ? children : groups;
-    const key = owner?.id ?? projectName(s);
+    const key = owner?.id ?? (simple?"all":projectName(s));
     if (!map.has(key)) map.set(key, []);
     map.get(key)!.push(s);
   }
@@ -78,7 +89,7 @@ export function Sidebar(p: Props) {
     const group = projectName(current);
     setCollapsed((prev) => (prev[group] === true ? { ...prev, [group]: false } : prev));
     if (Object.keys(requiredOpen).length) setExpanded((prev) => ({ ...prev, ...requiredOpen }));
-  }, [p.sessions, p.activeId, p.pendingDeleteId]);
+  }, [p.sessions, p.activeId, p.pendingDeleteId,p.ui.foldLeadThreads,p.ui.sidebarMode]);
 
   function row(s: SessionRecord, depth: number, order: number) {
     const busy = p.locked(s.id);
@@ -175,15 +186,19 @@ export function Sidebar(p: Props) {
     // Preserve recency order for keyboard traversal, with project hierarchy in visual order.
     return (
       <div className="session-tree">
-        {p.sessions.map((s) => rows.get(s.id))}
+        {sorted.map((s) => rows.get(s.id))}
         {toggles}
       </div>
     );
   }
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" data-sidebar-mode={p.ui.sidebarMode}>
+      <div className="sidebar-resize" role="separator" aria-label="调整侧栏宽度" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
+       onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))document.documentElement.style.setProperty("--sidebar-width",Math.max(220,Math.min(360,e.clientX))+"px")}}
+       onPointerCancel={()=>document.documentElement.style.setProperty("--sidebar-width",p.ui.sidebarWidth+"px")}
+       onPointerUp={e=>p.onWidth(Math.max(220,Math.min(360,Math.round(e.clientX))))}/>
       <div className="sidebar-tools">
-        <button className="sidebar-toggle" title="折叠侧栏 (⌘B)" onClick={p.toggle}>
+        <button className="sidebar-toggle" title={p.collapseTitle} onClick={p.toggle}>
           <Icon name="sidebar" />
         </button>
         <button title="后退" disabled={!p.back || p.busy} onClick={p.back}>
@@ -221,7 +236,7 @@ export function Sidebar(p: Props) {
       <div className="session-list">
         {[...groups].map(([name, roots]) => (
           <section key={name}>
-            <div className="group-heading">
+            {!simple&&<div className="group-heading">
               <button
                 title={roots[0].cwd}
                 aria-expanded={collapsed[name] !== true}
@@ -233,8 +248,11 @@ export function Sidebar(p: Props) {
               <button title="在此项目中新建聊天" disabled={p.busy} onClick={() => p.create(roots[0])}>
                 <Icon name="plus" />
               </button>
-            </div>
-            {collapsed[name] !== true && tree(roots)}
+            </div>}
+            {(simple||collapsed[name]!==true)&&<>
+            {tree(!limit||more[name]||roots.length<=limit?roots:roots.filter((s,i)=>i<limit||s.id===current?.id))}
+            {limit>0&&roots.length>limit&&<button className="btn" data-project-more={name} onClick={()=>setMore(prev=>({...prev,[name]:!prev[name]}))}>{more[name]?"收起":"显示全部 "+roots.length}</button>}
+            </>}
           </section>
         ))}
         {!p.sessions.length && !p.busy && <div className="session-empty">没有匹配的会话</div>}

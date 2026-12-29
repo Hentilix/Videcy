@@ -1,7 +1,27 @@
+import { readFileSync, writeFileSync, renameSync, unlinkSync, lstatSync } from "node:fs";
 import { lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { isPathInside, terminateProcessTree } from "../src/core/process";
-import type { ToolExecutionContext, ToolExecutionResult, VidecyPlugin } from "../src/core/types";
+import type { RuntimeService, ToolExecutionContext, ToolExecutionResult, VidecyPlugin } from "../src/core/types";
+
+const anchor = (line: string, i: number) => i + 1 + ":" + Bun.hash.crc32(line).toString(16).padStart(8, "0").slice(-4);
+function diff(before: string, after: string) {
+  const a = before.split("\n"),
+    b = after.split("\n");
+  let i = 0,
+    j = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  while (j < Math.min(a.length, b.length) - i && a.at(-1 - j) === b.at(-1 - j)) j++;
+  if (i === a.length && i === b.length) return "";
+  return [
+    "",
+    "@@ line " + (i + 1) + " @@",
+    ...a.slice(i, a.length - j).map((s) => "-" + s),
+    ...b.slice(i, b.length - j).map((s) => "+" + s),
+  ]
+    .join("\n")
+    .slice(0, 16000);
+}
 
 export interface WorkspaceToolsConfig {
   allowWrite?: boolean;
@@ -207,6 +227,7 @@ const workspaceToolsPlugin: VidecyPlugin = {
   name: "workspace-tools",
   description: "Provides workspace-bounded file listing, reading, text search, git diff, and optional controlled file writing tools.",
   setup(ctx) {
+    const hashEnabled=()=>ctx.getService<RuntimeService>("runtime")?.settings?.getTools().hashlineEdit;
     const cfg = ctx.getConfig<WorkspaceToolsConfig>();
     const allowWrite = cfg.allowWrite === true;
     const maxReadBytesCfg = clampInt(cfg.maxReadBytes, 65_536, 1024, 524_288);
@@ -340,6 +361,7 @@ const workspaceToolsPlugin: VidecyPlugin = {
         }
 
         let content = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+        if(hashEnabled())content=content.split(/\r?\n/).map((s,i)=>anchor(s,i)+"|"+s).join("\n");
         const hasLineRange = args.startLine !== undefined || args.endLine !== undefined;
         if (hasLineRange) {
           const allLines = content.split(/\r?\n/);
@@ -527,6 +549,70 @@ const workspaceToolsPlugin: VidecyPlugin = {
 
     if (allowWrite) {
       ctx.registerTool({
+        name: "workspace_hashline_edit",
+        description: "Replace lines by exact line:hash anchors from workspace_read_file. All edits must match.",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            edits: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { anchor: { type: "string" }, content: { type: "string" } },
+                required: ["anchor", "content"],
+              },
+            },
+          },
+          required: ["path", "edits"],
+        },
+        async execute(args, execCtx) {
+          if (!hashEnabled()) return { isError: true, output: "Hashline editing disabled" };
+          if (typeof args.path !== "string" || !args.path || !Array.isArray(args.edits) || !args.edits.length)
+            throw Error("Invalid edits");
+          const root = await resolveWorkspaceRoot(execCtx.cwd);
+          const { realTarget, target, relPath } = await resolveReadPath(root, args.path);
+          const st = lstatSync(realTarget);
+          if (
+            !st.isFile() ||
+            lstatSync(target).isSymbolicLink() ||
+            isGitInternalPath(relPath) ||
+            isGitInternalPath(toPosixRel(root, realTarget)) ||
+            st.size > maxWriteBytesCfg
+          )
+            throw Error("Unsafe file or maxWriteBytes exceeded");
+          const before = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(realTarget));
+          if (before.includes("\0")) throw Error("Binary file");
+          const lines = before.split("\n"),
+            seen = new Set<number>();
+          for (const edit of args.edits) {
+            const i = Number(edit?.anchor?.split(":")[0]) - 1;
+            if (
+              typeof edit?.content !== "string" ||
+              seen.has(i) ||
+              lines[i] === undefined ||
+              anchor(lines[i].replace(/\r$/, ""), i) !== edit.anchor
+            )
+              return { isError: true, output: "Stale or invalid hashline anchor" };
+            seen.add(i);
+            lines[i] = edit.content + (lines[i].endsWith("\r") ? "\r" : "");
+          }
+          const after = lines.join("\n");
+          if (Buffer.byteLength(after) > maxWriteBytesCfg) throw Error("maxWriteBytes exceeded");
+          execCtx.signal.throwIfAborted();
+          const temp = realTarget + "." + crypto.randomUUID();
+          writeFileSync(temp, after, { flag: "wx", mode: st.mode });
+          try {
+            if (readFileSync(realTarget, "utf8") !== before) throw Error("File changed during edit");
+            renameSync(temp, realTarget);
+          } catch (error) {
+            unlinkSync(temp);
+            throw error;
+          }
+          return { output: "Edited " + relPath + diff(before, after), isError: false };
+        },
+      });
+      ctx.registerTool({
         name: "workspace_write_file",
         description: "Write UTF-8 text content to a file inside the current workspace (enabled only when allowWrite=true).",
         parameters: {
@@ -615,9 +701,11 @@ const workspaceToolsPlugin: VidecyPlugin = {
             return { output: "Writing inside .git directory is forbidden", isError: true };
           }
 
+          let preview="";
           // Re-check target is not a symlink right before writing
           try {
             const finalStat = await lstat(target);
+            if(finalStat.isFile()&&finalStat.size<=maxWriteBytesCfg)preview=diff(readFileSync(target,"utf8"),content);
             if (finalStat.isSymbolicLink() || finalStat.isDirectory()) {
               return { output: "Refusing to overwrite symbolic link or directory", isError: true };
             }
@@ -627,7 +715,7 @@ const workspaceToolsPlugin: VidecyPlugin = {
           }
 
           await writeFile(target, content, "utf8");
-          return { output: `Wrote ${relPath} (${byteLength} bytes)`, isError: false };
+          return { output: `Wrote ${relPath} (${byteLength} bytes)`+preview, isError: false };
         },
       });
     }

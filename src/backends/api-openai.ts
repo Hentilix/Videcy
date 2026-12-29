@@ -1,3 +1,4 @@
+import {setTimeout as delay} from "node:timers/promises";
 import { resolveToolsForRequest,contextHistory } from "../core/context";
 import { anthropicBody,anthropicDecoder } from "./api-anthropic";
 import { SENSITIVE_PROVIDER_HEADER,buildCloudflareGatewayUrl,normalizeProviderBaseUrl } from "../core/settings";
@@ -224,6 +225,16 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       const optimizing = req.sessionId.startsWith("optimize:") || utility;
       const prefs = config.resolveChatSettings?.();
       const chat = optimizing ? undefined : prefs;
+      if (chat?.imageOffloadAt) {
+        let remaining = Math.max(0, chat.imageOffloadAt - (req.attachments?.length ?? 0));
+        for (let i = messages.length - 2; i >= 0; i--) {
+          const msg = messages[i];
+          if (msg.role !== "user" || !Array.isArray(msg.content)) continue;
+          for (let j = msg.content.length - 1; j >= 0; j--)
+            if (msg.content[j].type === "image_url" && remaining-- <= 0)
+              msg.content[j] = { type: "text", text: "[已卸载历史图片: " + (i + 1) + "]" };
+        }
+      }
       const stream = (utility ? prefs : chat)?.streamResponse ?? true;
       const allowTools = !optimizing && options?.capabilities?.tools !== false;
       // In all mode a tool may install more tools during this very turn.
@@ -313,6 +324,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
 
         let response: Response;
         try {
+          for(let attempt=0;;attempt++){
           response = await fetch(chatUrl, {
             method: "POST",
             headers,
@@ -320,6 +332,15 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             body: JSON.stringify(anthropic ? anthropicBody(requestBody, messages) : requestBody),
             signal: req.signal,
           });
+          if(response.status!==429||!req.autoResumeRateLimit||attempt>=3)break;
+          const header=response.headers.get("Retry-After");
+          const wait=header?(/^\d+$/.test(header)?Number(header)*1000:Date.parse(header)-Date.now()):NaN;
+          const ms=Number.isFinite(wait)?Math.max(0,wait):1000*2**attempt;
+          if(ms>2147483647)break;
+          await response.body?.cancel();
+          emit({type:"status",message:"HTTP 429，"+Math.ceil(ms/1000)+" 秒后重试"});
+          await delay(ms,undefined,{signal:req.signal});
+          }
         } catch (err) {
           if (req.signal.aborted) {
             emit({ type: "done", finishReason: "aborted" });

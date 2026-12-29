@@ -1,3 +1,4 @@
+import {DEFAULT_UI_SETTINGS} from "../src/core/settings-schema";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import memory from "../plugins/memory";
 import { Database } from "bun:sqlite";
@@ -228,7 +229,7 @@ test("settings mask free text without changing enum values or route identifiers"
   expect(general).toMatchObject({theme:"dark",density:"comfortable",fontSize:"md",defaultBackendId:"api:openai"});
   for (const data of [await call("/settings"), (await call("/settings/reset","POST",{namespace:"ui"})).settings]) {
     expect(data.general).toEqual(general);
-    expect(data.ui).toEqual({chatWidth:"narrow",toolCardDefaultExpand:"auto"});
+    expect(data.ui).toEqual({...DEFAULT_UI_SETTINGS,chatWidth:"narrow",toolCardDefaultExpand:"auto"});
     expect(data.security.defaultToolMode).toBe("auto");
     expect(data.chat).toMatchObject({followUpBehavior:"queue",sendShortcut:"enter"});
     expect(data.providers).toContainEqual(expect.objectContaining({

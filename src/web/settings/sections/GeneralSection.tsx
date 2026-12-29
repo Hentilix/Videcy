@@ -37,6 +37,9 @@ export function GeneralSection({
           ))}
         </SettingSelect>
         <SettingToggle id="general.confirmSessionDelete" />
+        <SettingSelect id="general.language" options={{auto:"跟随系统","zh-CN":"简体中文","en-US":"English"}}/>
+        <SettingSelect id="general.translateTargetLanguage" options={{auto:"界面语言","zh-CN":"中文","en-US":"English",ja:"日本語",ko:"한국어",fr:"Français",de:"Deutsch",es:"Español"}}/>
+        <SettingToggle id="general.autoResumeRateLimit" hint="HTTP 429 时按服务端建议退避，最多重试 3 次"/>
       </SettingGroup>
       <SettingGroup title="后台模型">
         <SettingText id="models.toolModel" hint="留空或 auto 跟随会话，可指定 后端::模型。" />

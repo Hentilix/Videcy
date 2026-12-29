@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { HookRunner } from "./hooks";
 import { boundedRedactedText, initialSessionTitle, normalizeImageAttachments, redactMessage, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
 import type { VidecyKernel } from "./kernel";
-import type { SessionStore } from "./store";
+import { usageCost,type SessionStore } from "./store";
 import type {
   ActiveRunSummary, Disposable, ImageAttachment, QueuedTurn, RunManagerEventMap, RunStreamEvent, SessionRunSnapshot,
 } from "./types";
@@ -203,6 +203,7 @@ export class RunManager {
     private readonly options: {
       getRedactionValues?: () => readonly string[];
       settings?:SettingsManager;
+      minuteMs?:number;
       updateTitle?:(session:SessionRecord)=>void;
       runUtilityTurn?:(spec:string,session:SessionRecord,system:string,prompt:string,signal:AbortSignal,attachments?:ImageAttachment[])=>Promise<string>;
       compact?:(session:SessionRecord,opts:CompactSessionOptions,signal:AbortSignal,automatic:boolean)=>Promise<ReturnType<SessionStore["compactSession"]>>;
@@ -405,6 +406,15 @@ export class RunManager {
     let error: string | undefined;
     let finishReason: string | undefined;
     let autoCompactedThisTurn=false;
+    let limitReason: "time_limit" | "cost_limit" | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let spent = 0, limitSaved = false;
+    const stop = (reason: "time_limit" | "cost_limit") => {
+      if (signal.aborted) return;
+      limitReason = reason;
+      run.abortController.abort();
+    };
+    let maxCost = 0;
     try {
       for (let round = 0; round <= MAX_KEEP_WORKING_ROUNDS; round++) {
         const validated = this.validate(item);
@@ -422,6 +432,11 @@ export class RunManager {
         const { settings, compact, runUtilityTurn } = this.options;
         const chat = settings?.getChat(),
           models = settings?.getModels();
+        if (round === 0 && chat) {
+          maxCost = chat.maxTurnCostUsd;
+          if (chat.maxTurnMinutes)
+            timer = setTimeout(() => stop("time_limit"), chat.maxTurnMinutes * (this.options.minuteMs ?? 60000));
+        }
         const primaryModel = preset?.model ?? model ?? this.kernel.getBackend(backendId)?.defaultModel;
         const modelConfig = settings?.resolveProviderOverride(backendId)?.models?.find((m) => m.id === primaryModel);
         if (chat?.autoCompactEnabled && !autoCompactedThisTurn && compact && !/^\/compact\b/.test(prompt)) {
@@ -461,7 +476,7 @@ export class RunManager {
         const ctx = {sessionId,workspacePath:session.cwd,prompt};
         const extra = hookRunner && await hookRunner.runBeforeRun({...ctx,signal});
         if (signal.aborted) {
-          finishReason = "aborted";
+          finishReason = limitReason??"aborted";
           broadcast(run, {type:"done",finishReason});
           return;
         }
@@ -563,6 +578,7 @@ export class RunManager {
           result = await this.toolPolicy.run({isolated:preset?.isolated,servers:item.allowedMcpServers},()=>this.kernel.runTurn(
             {
               sessionId,
+              autoResumeRateLimit:settings?.getGeneral().autoResumeRateLimit,
               prompt: input,
               attachments: images,
               scheduled:item.scheduled,allowedMcpServers:item.allowedMcpServers,
@@ -585,6 +601,14 @@ export class RunManager {
               signal,
             },
             (event) => {
+              if (event.type === "usage" && maxCost) {
+                const price = settings
+                  ?.resolveProviderOverride(target)
+                  ?.models?.find((m) => m.id === (chosen ?? this.kernel.getBackend(target)?.defaultModel))?.pricing;
+                spent += usageCost(event, price);
+                if (spent >= maxCost) stop("cost_limit");
+              }
+              if (limitReason && event.type === "done") event = { type: "done", finishReason: limitReason };
               if (["text_delta", "thinking_delta", "tool_call", "tool_result"].includes(event.type)) visible = true;
               if (backups.length && !visible && (event.type === "error" || event.type === "done")) {
                 pending.push(event);
@@ -617,7 +641,7 @@ export class RunManager {
                 result.error,
               );
           if (!backups.length || visible || !retry || signal.aborted || result.finishReason === "aborted") {
-            if (signal.aborted && pending.length) broadcast(run, { type: "done", finishReason: "aborted" });
+            if (signal.aborted && pending.length) broadcast(run, { type: "done", finishReason: limitReason??"aborted" });
             else
               for (const event of pending) {
                 if (event.type === "error") sawError = true;
@@ -636,18 +660,19 @@ export class RunManager {
         refreshSecrets(run);
         const latest = [...run.secrets];
         error = result.error && redactText(omitImageData(result.error),latest);
-        finishReason = signal.aborted ? "aborted" : doneReason ?? result.finishReason ?? (sawError ? "error" : undefined);
+        finishReason = signal.aborted ? limitReason??"aborted" : doneReason ?? result.finishReason ?? (sawError ? "error" : undefined);
         const { usage, durationMs } = result;
         const assistantText = redactText(result.assistantText,latest);
         const thinking = result.thinking && redactText(result.thinking,latest);
         const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
-        if (assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
+        if (limitReason||assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
           const reply = this.store.appendMessage({
             sessionId, role: "assistant", content: assistantText, backendId: publicBackendId(result.backendId, latest, this.hasBackend),
             model: result.model && redactText(result.model,latest), meta: {
               ...(fallbackFrom && {fallbackFrom:publicBackendId(fallbackFrom, latest, this.hasBackend)}),
               presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
           });
+          limitSaved=!!limitReason;
           broadcast(run, { type: "assistant_message", message: reply });
           if(models?.autoUpdateTitle&&!error&&!signal.aborted&&round===0&&history.some(m=>m.role==="assistant"))this.options.updateTitle?.(session);
         }
@@ -660,19 +685,25 @@ export class RunManager {
             finishReason === "plugin_short_circuit" ||
             finishReason === "aborted" || /(?:^|\n)[^\S\n]*DONE[.!。！]*\s*$/.test(assistantText) || !assistantText.trim() ||
             this.queues.get(sessionId)?.length || !this.store.getSession(sessionId)?.keepWorking) {
-          broadcast(run,{type:"done",finishReason:signal.aborted ? "aborted" : finishReason});
+          broadcast(run,{type:"done",finishReason:signal.aborted ? limitReason??"aborted" : finishReason});
           break;
         }
         item = {...item, attachments:undefined, prompt:"继续完成上一轮未完成的任务。"};
       }
 
     } catch (cause) {
-      if(signal.aborted){finishReason="aborted";broadcast(run,{type:"done",finishReason});return}
+      if(signal.aborted){finishReason=limitReason??"aborted";broadcast(run,{type:"done",finishReason});return}
       error = redactText(omitImageData(cause instanceof Error ? cause.message : String(cause)),run.secrets);
       finishReason = "error";
       broadcast(run, { type: "error", message: error });
       broadcast(run, { type: "done", finishReason });
     } finally {
+      clearTimeout(timer);
+      if (limitReason && !limitSaved) {
+        finishReason = limitReason;
+        const message = this.store.appendMessage({ sessionId, role: "assistant", content: "", meta: { finishReason } });
+        broadcast(run, { type: "assistant_message", message });
+      }
       run.finished = true;
       if (this.activeRuns.get(sessionId) === run) this.activeRuns.delete(sessionId);
       const queue = this.queues.get(sessionId)!;

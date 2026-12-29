@@ -1,3 +1,4 @@
+import {proxyVoiceTts,proxyVoiceTranscribe} from "../core/voice-proxy";
 import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
 import {parseNewChatModelSpec,validateModelsPatch} from "../core/settings-schema";
@@ -401,6 +402,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const m=settings.getMemory();
     return {memories:m.source==="builtin"&&m.enabled&&m.autoRetrieve?store.listMemories():[],memoryMaxItems:m.maxRetrievedMemories,memoryBudgetChars:m.maxChars};
   }
+  function archiveInactive() {
+    if (store.archiveInactiveSessions(settings.getChat().autoArchiveInactiveDays, (id) => runManager.isRunning(id)))
+      kernel.emitEvent("settings:updated", { namespaces: ["sessions"], updatedAt: Date.now() });
+  }
+  archiveInactive();
+  const archiveTimer = setInterval(archiveInactive, 60000);
   const memory:MemoryService = {
     isEnabled:()=>settings.getMemory().enabled,
     clear:filter=>store.clearMemories(filter),
@@ -478,7 +485,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         },
       });
       ctx.provideService<RuntimeService>("runtime", {
-        settings:{getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
+        commandSavings:{
+          record:entry=>store.recordSaving({...entry,commandPrefix:redactText(entry.commandPrefix,getRedactionValues()).slice(0,80)}),
+          stats:limit=>{
+            const result=store.savingsStats(limit);
+            const values=getRedactionValues();
+            for(const row of result.recent)row.commandPrefix=redactText(row.commandPrefix,values).slice(0,80);
+            return result;
+          },clear:()=>store.clearSavings()
+        },
+        settings:{getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
         allowsMcp:name=>runManager.allowsMcp(name),
         runUtilityTurn,createSession:input=>store.createSession(input),
         get cwd() {
@@ -620,6 +636,26 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const { pathname } = url;
     const method = req.method;
 
+    if (method === "POST" && ["/api/voice/tts", "/api/voice/tts/test", "/api/voice/transcribe"].includes(pathname)) {
+      const test = pathname.endsWith("/test"),
+        start = Date.now();
+      const ctx = {
+        settings: settings.getVoice(),
+        secrets,
+        values: new Set(getRedactionValues()),
+        port: Number(url.port || (url.protocol === "https:" ? 443 : 80)),
+        signal: AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(60000)]),
+      };
+      try {
+        return await trackTask(
+          pathname.endsWith("/transcribe") ? proxyVoiceTranscribe(req, ctx) : proxyVoiceTts(req, ctx, test),
+        );
+      } catch (err) {
+        const invalid = err instanceof SettingsError || err instanceof SyntaxError;
+        const error = err instanceof SettingsError ? err.message : invalid ? "请求格式错误" : "语音服务调用失败";
+        return test ? json({ ok: false, error, latencyMs: Date.now() - start }) : json({ error }, invalid ? 400 : 502);
+      }
+    }
     if (method === "GET" && pathname === "/api/health") {
       const instanceToken = process.env.VIDECY_INSTANCE_TOKEN;
       return json({
@@ -1091,7 +1127,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       kernel.emitEvent("settings:updated", { namespaces: ["projects"], updatedAt: Date.now() });
       return json({ ok: true, project }, old ? 200 : 201);
     }
-    const setting = pathname.match(/^\/api\/settings\/(agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    const setting = pathname.match(/^\/api\/settings\/(custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -1103,8 +1139,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           kernel.emitEvent("settings:updated", { namespaces, updatedAt: Date.now() });
           return json(data, status);
         }
-        if (method === "PUT" && !id && ["agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
+        if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
+        if (method === "PUT" && !id && ["voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
           const result=settings.updateNamespace(section,body,hasBackend);
+          if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
           return updated({ [section]: result });
         }
@@ -1480,6 +1518,56 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({session:publicSession(session)}, 201);
     }
 
+    const groupsMatch = pathname.match(/^\/api\/sessions\/groups(?:\/([^/]+))?$/);
+    if (groupsMatch) {
+      const groups = () =>
+        store.listGroupStats().map((g) => ({ ...g, name: redactText(g.name, getRedactionValues()) }));
+      if (method === "GET" && !groupsMatch[1]) return json({ groups: groups() });
+      const name = groupsMatch[1] && decodeSessionId(groupsMatch[1]);
+      const valid = (s: unknown): s is string =>
+        typeof s === "string" &&
+        !!s.trim() &&
+        s.length <= 80 &&
+        !s.includes("\0") &&
+        redactText(s, getRedactionValues()) === s;
+      if (!valid(name)) return json({ error: "无效分组" }, 400);
+      if (method === "DELETE") return json({ ok: true, cleared: store.clearGroup(name), groups: groups() });
+      const next = (await readObjectBody(req))?.newName;
+      if (closing) return unavailable();
+      if (method !== "PUT" || !valid(next)) return json({ error: "无效分组" }, 400);
+      return json({ ok: true, updated: store.renameGroup(name, next.trim()), groups: groups() });
+    }
+    const suggestions = pathname.match(/^\/api\/sessions\/([^/]+)\/suggestions$/);
+    if (method === "POST" && suggestions) {
+      const session = store.getSession(decodeSessionId(suggestions[1]) ?? "");
+      if (!session) return json({ error: "Session not found" }, 404);
+      if (!settings.getChat().quickReplySuggestions) return json({ suggestions: [] });
+      const last = store
+        .listMessages(session.id)
+        .slice(-2)
+        .map((m) => m.content)
+        .join("\n")
+        .slice(-4000);
+      if (session.backendId !== "local:harness" && last) {
+        const response = await trackTask(
+          runUtilityTurn(
+            settings.getModels().toolModel,
+            session,
+            "生成三个简短追问，每行一个，仅输出问题。",
+            redactText(last, getRedactionValues()),
+            req.signal,
+          ),
+        ).catch(() => "");
+        if (closing) return unavailable();
+        const items = redactText(response, getRedactionValues())
+          .split("\n")
+          .map((s) => s.trim().slice(0, 180))
+          .filter(Boolean)
+          .slice(0, 3);
+        if (items.length >= 2) return json({ source: "model", suggestions: items });
+      }
+      return json({ source: "heuristic", suggestions: ["能举个例子吗？", "有哪些边界情况？", "总结一下关键步骤"] });
+    }
     const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (sessionMatch) {
       const sessionId = decodeURIComponent(sessionMatch[1]!);
@@ -2046,6 +2134,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return serveStatic(url.pathname);
     },
     async close(): Promise<void> {
+      clearInterval(archiveTimer);
       closing = true;
       const idleClosed = builtin.closePool();
       shutdown.abort();

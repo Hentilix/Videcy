@@ -20,8 +20,7 @@ async function createTestApp(workspaceDir: string, pluginsDir?: string): Promise
   const source = await readFile(join(process.cwd(), "plugins/workspace-artifacts.ts"), "utf8");
   // Point relative imports to the real project src/ so the isolated pluginsDir loads cleanly.
   const rewritten = source
-    .replace("../src/core/process", join(process.cwd(), "src/core/process"))
-    .replace("../src/core/types", join(process.cwd(), "src/core/types"));
+    .replaceAll("../src/core/", join(process.cwd(), "src/core/"));
   await writeFile(join(pDir, "fixture-workspace-artifacts.ts"), rewritten, "utf8");
 
   const app = await createVidecyApp({
@@ -328,8 +327,7 @@ describe("workspace-artifacts plugin", () => {
         body: JSON.stringify({
           filename: "workspace-artifacts.ts",
           source: realSource
-            .replace("../src/core/process", join(process.cwd(), "src/core/process"))
-            .replace("../src/core/types", join(process.cwd(), "src/core/types")),
+            .replaceAll("../src/core/", join(process.cwd(), "src/core/")),
         }),
       }),
     );
@@ -338,6 +336,9 @@ describe("workspace-artifacts plugin", () => {
     expect(data.ok).toBe(true);
     expect(data.pluginName).toBe("workspace-artifacts");
     expect(data.capabilities.routes).toEqual([
+      "POST /api/ext/workspace-artifacts/checkout",
+      "GET /api/ext/workspace-artifacts/branches",
+      "GET /api/ext/workspace-artifacts/search",
       "POST /api/ext/workspace-artifacts/commit-message",
       "POST /api/ext/workspace-artifacts/apply-ignore",
       "GET /api/ext/workspace-artifacts/git-info",
@@ -372,6 +373,18 @@ describe("workspace-artifacts plugin", () => {
     await symlink(join(gitRepo, "loop-a"), join(gitRepo, "loop-b"));
 
     const app = await createTestApp(gitRepo);
+
+    await git(gitRepo, "branch", "phase4/topic");
+    const base = "http://localhost/api/ext/workspace-artifacts";
+    const branches = () => app.fetch(new Request(base + "/branches")).then((r) => r.json());
+    expect(await branches()).toMatchObject({ isGitRepo: true, branches: expect.arrayContaining(["phase4/topic"]) });
+    for (const [branch, status] of [["--detach", 400], ["missing", 404], ["phase4/topic", 200]] as const) {
+      const response = await app.fetch(new Request(base + "/checkout", {
+        method: "POST", body: JSON.stringify({ branch }),
+      }));
+      expect(response.status).toBe(status);
+    }
+    expect(await branches()).toMatchObject({ current: "phase4/topic" });
 
     // UTF-8 filename appears unescaped in git status and works with single-file diff
     const rUtf8 = await app.fetch(

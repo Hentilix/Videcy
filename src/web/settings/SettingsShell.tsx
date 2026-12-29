@@ -1,3 +1,7 @@
+import {VoiceSection} from "./sections/VoiceSection";
+import {t} from "../i18n";
+import {ThemesSection} from "./sections/ThemesSection";
+import {TokenSavingsSection} from "./sections/TokenSavingsSection";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { PromptTemplate, SettingsNamespace, SettingsResetRequest } from "../../core/types";
 import { searchSettingItems, SETTINGS_ITEM_REGISTRY, type SettingsTab } from "../../core/settings-schema";
@@ -14,7 +18,7 @@ import { ProviderDetailView } from "./sections/ProviderDetailView";
 import { HooksSection } from "./sections/HooksSection";
 import { MemorySection } from "./sections/MemorySection";
 import { UsageSection } from "./sections/UsageSection";
-import { KeybindingsSection } from "./sections/LegacySections";
+import { KeybindingsSection } from "./sections/KeybindingsSection";
 
 import { SkillsSection } from "./sections/SkillsSection";
 import { PluginsSection } from "./sections/PluginsSection";
@@ -31,6 +35,7 @@ const MORE_TABS = new Set<SettingsTab>([
   "hooks",
   "webSearch",
   "git",
+  "tokenSavings",
   "secrets",
   "usage",
 ]);
@@ -38,6 +43,7 @@ const tabs: Record<SettingsTab, string> = {
   general: "通用",
   chat: "聊天",
   appearance: "外观",
+  themes:"配色方案", voice:"语音", tokenSavings:"Token 节省",
   providers: "提供商",
   agents: "智能体团队",
   projects: "项目",
@@ -75,7 +81,7 @@ export function SettingsShell(props: SettingsModalProps) {
     onSectionChange,
     escapeHandlerRef,
   } = props;
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(props.initialTab??"general");
   const [path, setPath] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
   const [danger, setDanger] = useState<{ message: string; action: () => void }>();
@@ -86,7 +92,8 @@ export function SettingsShell(props: SettingsModalProps) {
     setError("");
   }
   const provider = [...(settings?.providers ?? []), ...(settings?.acpProviders ?? [])].find((p) => p.id === path[0]);
-  const [detail, setDetail] = useState(false);
+  const lang=settings?.general.language??"zh-CN";
+  const [detail, setDetail] = useState(!!props.initialTab);
   const [query, setQuery] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [template, setTemplate] = useState<PromptTemplate>();
@@ -100,7 +107,7 @@ export function SettingsShell(props: SettingsModalProps) {
   }, [tab, query, matchesMore]);
   const targets =
     tab === "keybindings"
-      ? [{ namespace: "chat" as const, field: "sendShortcut" }]
+      ? [{namespace:"keybindings" as const},{ namespace: "chat" as const, field: "sendShortcut" }]
       : SETTINGS_ITEM_REGISTRY.filter((item) => item.tab === tab && item.id.includes(".")).map((item) => {
           const [namespace, field] = item.id.split(".");
           return { namespace: namespace as SettingsNamespace, field };
@@ -219,7 +226,7 @@ export function SettingsShell(props: SettingsModalProps) {
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="设置中心"
+        aria-label={t(lang,"settings")}
         onKeyDown={(e) => {
           if (e.key !== "Tab") return;
           const nodes = Array.from(
@@ -240,11 +247,11 @@ export function SettingsShell(props: SettingsModalProps) {
       >
         <nav className="settings-nav" aria-label="设置分区">
           <div className="settings-nav-search">
-            <h2>设置中心{close}</h2>
+            <h2>{t(lang,"settings")}{close}</h2>
             <input
               data-action="settings-search"
               aria-label="搜索设置"
-              placeholder="搜索设置"
+              placeholder={t(lang,"search")}
               value={query}
               disabled={busy}
               onChange={(e) => {
@@ -406,7 +413,10 @@ export function SettingsShell(props: SettingsModalProps) {
                   {tab === "projects" && <ProjectsSection {...section} />}
                   {tab === "agents" && <AgentsSection {...section} backends={backends} />}
                   {tab === "chat" && <ChatSection backends={backends} />}
-                  {tab === "appearance" && <AppearanceSection />}
+                  {tab === "appearance" && <AppearanceSection {...section} refresh={props.refreshGroups}/>}
+                  {tab==="voice"&&<VoiceSection/>}
+                  {tab==="themes"&&<ThemesSection {...section} write={onSectionChange}/>}
+                  {tab==="tokenSavings"&&<TokenSavingsSection {...section}/>}
                   {tab === "providers" &&
                     (!path.length ? (
                       <ProvidersSection
@@ -475,7 +485,7 @@ export function SettingsShell(props: SettingsModalProps) {
                       submit={submit}
                     />
                   )}
-                  {tab === "keybindings" && <KeybindingsSection shortcut={settings.chat.sendShortcut} />}
+                  {tab === "keybindings" && <KeybindingsSection />}
                   {tab === "about" && <AboutSection shortcuts={() => navigate("keybindings")} />}
                 </PreferenceContext.Provider>
               ))}

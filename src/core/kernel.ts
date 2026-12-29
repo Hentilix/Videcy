@@ -208,7 +208,7 @@ export class PluginScope {
 }
 
 export function isMutatingTool(name: string) {
-  return name.startsWith("mcp__") || ["workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
+  return name.startsWith("mcp__") || ["workspace_hashline_edit","workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
 }
 
 export function isHighRiskToolCall(name: string, args: unknown) {
@@ -218,6 +218,7 @@ export function isHighRiskToolCall(name: string, args: unknown) {
       typeof args.command !== "string" ||
       !/^git\s+status(?:\s+(?:-s|-b|--short|--branch|--porcelain))*$/.test(args.command.trim())
     );
+  if(name==="workspace_hashline_edit")return true;
   if (name === "workspace_write_file")
     return (
       typeof args.path !== "string" ||

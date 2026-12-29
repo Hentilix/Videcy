@@ -10,15 +10,17 @@ export function sanitizeLinkUrl(raw: string): string | null {
   }
 }
 
-export function parseInlineNodes(text: string): ReactNode[] {
+export function parseInlineNodes(text: string,math=false): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|\[([^[\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g;
+  const inline = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|\[([^[\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g;
+  const pattern=math?new RegExp(inline.source+String.raw`|(?<![\\$])\$(?!\s|\d+(?:\.\d+)?(?:\s|$))([^$\n]+?)(?<!\s)\$(?!\$)`,"g"):inline;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
-    const [raw, code, strong, em, label, link] = match;
+    const [raw, code, strong, em, label, link,formula] = match;
     const key = match.index;
     if (key > offset) nodes.push(text.slice(offset, key));
-    if (code) nodes.push(<code key={key}>{code}</code>);
+    if(formula)nodes.push(<span key={key} className="md-math" data-math="inline">{formula.split(/([\^_](?:\{[^{}]+\}|\w))/).map((part,i)=>i%2?part[0]==="^"?<sup key={i}>{part.slice(1).replace(/[{}]/g,"")}</sup>:<sub key={i}>{part.slice(1).replace(/[{}]/g,"")}</sub>:part)}</span>);
+    else if (code) nodes.push(<code key={key}>{code}</code>);
     else if (strong) nodes.push(<strong key={key}>{strong}</strong>);
     else if (em) nodes.push(<em key={key}>{em}</em>);
     else {
@@ -171,7 +173,8 @@ function diffClass(line: string) {
   if (line.startsWith("-")) return "diff-del";
 }
 
-export function CodeBlock({language, text}: {language: string; text: string}) {
+type CodeOptions={showLineNumbers?:boolean;wordWrap?:boolean}
+export function CodeBlock({language, text,showLineNumbers,wordWrap}: {language: string; text: string}&CodeOptions) {
   const [copyLabel, setCopyLabel] = useState("复制");
   async function copy() {
     try {
@@ -183,22 +186,22 @@ export function CodeBlock({language, text}: {language: string; text: string}) {
     }
   }
   const diff = language === "diff" || language === "patch";
-  return <div className="code-block">
+  return <div className="code-block" data-line-numbers={showLineNumbers===undefined?undefined:showLineNumbers?"on":"off"} data-word-wrap={wordWrap===undefined?undefined:wordWrap?"on":"off"}>
     <div className="code-bar"><span>{language || "text"}</span><button className="btn" onClick={copy}>{copyLabel}</button></div>
-    <pre><code>{diff ? text.split("\n").map((line, i) =>
-      <Fragment key={i}>{i > 0 && "\n"}<span className={diffClass(line)}>{line}</span></Fragment>
+    <pre><code>{diff||showLineNumbers ? text.split("\n").map((line, i) =>
+      <Fragment key={i}>{i > 0 && "\n"}{showLineNumbers&&<span className="code-line-no" aria-hidden="true">{i+1}</span>}<span className={diff?diffClass(line):undefined}>{line}</span></Fragment>
     ) : text}</code></pre>
   </div>;
 }
 
-export const Markdown = memo(function Markdown({text,enabled=true}: {text: string; enabled?:boolean}) {
+export const Markdown = memo(function Markdown({text,enabled=true,singleDollarMath,...options}: {text: string; enabled?:boolean;singleDollarMath?:boolean}&CodeOptions) {
   if (!enabled) return <div className="markdown-plain" data-markdown="off">{text}</div>;
   return <>{parseMarkdownBlocks(text).map((block, i) => {
-    if (block.type === "code") return <CodeBlock key={i} {...block} />;
+    if (block.type === "code") return <CodeBlock key={i} {...block} {...options} />;
     if (block.type === "table") {
       const renderCells = (cells: string[], Cell: "th" | "td") => cells.map((cell, j) => {
         const align = block.alignments[j];
-        return <Cell key={j} style={align ? {textAlign: align} : undefined}>{parseInlineNodes(cell)}</Cell>;
+        return <Cell key={j} style={align ? {textAlign: align} : undefined}>{parseInlineNodes(cell,singleDollarMath)}</Cell>;
       });
       return <div key={i} className="md-table-wrap">
         <table className="md-table">
@@ -211,9 +214,9 @@ export const Markdown = memo(function Markdown({text,enabled=true}: {text: strin
     }
     if ("items" in block) {
       const List = block.type;
-      return <List key={i}>{block.items.map((item, j) => <li key={j}>{parseInlineNodes(item)}</li>)}</List>;
+      return <List key={i}>{block.items.map((item, j) => <li key={j}>{parseInlineNodes(item,singleDollarMath)}</li>)}</List>;
     }
     const Tag = block.type;
-    return <Tag key={i}>{parseInlineNodes(block.text)}</Tag>;
+    return <Tag key={i}>{parseInlineNodes(block.text,singleDollarMath)}</Tag>;
   })}</>;
 });

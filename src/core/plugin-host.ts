@@ -10,6 +10,7 @@ import { isPathInside } from "./process";
 
 export const BUILTIN_PLUGIN_FILES = new Set([
   "agent-presets.ts",
+  "command-compactor.ts",
   "lead-mode.ts",
   "local-skills.ts",
   "mcp-client.ts",

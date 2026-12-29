@@ -195,7 +195,7 @@ export interface BranchOrigin {
 
 export function isCompletedReply(message: MessageRecord): boolean {
   return message.role === "assistant" && !!message.content.trim() && !message.meta?.error &&
-    !["aborted", "error"].includes(String(message.meta?.finishReason));
+    !["aborted", "error","time_limit","cost_limit"].includes(String(message.meta?.finishReason));
 }
 
 export type SessionArchiveFilter = "active" | "archived" | "all";
@@ -369,6 +369,7 @@ export interface BoardCardDispatchResult {
 
 
 export interface RunRequest {
+  autoResumeRateLimit?: boolean;
   scheduled?: boolean;
   allowedMcpServers?: string[];
   reasoningEffort?: ReasoningEffort;
@@ -543,11 +544,46 @@ export interface PluginHostService {
   ): Promise<{ status: PluginStatus; rolledBack: boolean; path: string }>;
 }
 
+export interface CommandSavingRecord {
+  id: string;
+  commandPrefix: string; // 已脱敏，截断 <= 80 字符
+  rawChars: number;
+  compactChars: number;
+  savedTokens: number;
+  createdAt: number;
+}
+export interface CommandSavingsStats {
+  enabled: boolean;
+  totals: {
+    runs: number;
+    rawChars: number;
+    compactChars: number;
+    savedChars: number;
+    savedTokens: number;
+    avgSavingsRatio: number; // 0..1
+  };
+  recent: CommandSavingRecord[];
+}
+export interface CommandCompactorService {
+  compact(
+    command: string,
+    rawOutput: string,
+    opts?: { record?: boolean },
+  ): {
+    output: string;
+    rawChars: number;
+    compactChars: number;
+    savedTokens: number;
+    compacted: boolean;
+  };
+}
 export interface RuntimeService {
+ commandSavings:{record(entry:Omit<CommandSavingRecord,"id"|"createdAt">):CommandSavingRecord;stats(limit?:number):Omit<CommandSavingsStats,"enabled">;clear():number};
+
   allowsMcp?(name: string): boolean;
   readonly settings?: Pick<
     import("./settings").SettingsManager,
-    "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
+    "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
   >;
   runUtilityTurn?(
     spec: string,
@@ -720,8 +756,90 @@ export type FollowUpBehavior = "queue" | "steer";
 export type SendShortcut = "enter" | "mod+enter";
 export type ToolPermissionMode = "ask" | "auto" | "bypass";
 
+export type UiLanguage = "auto" | "zh-CN" | "en-US";
+export type TranslateTargetLanguage = "auto" | "zh-CN" | "en-US" | "ja" | "ko" | "fr" | "de" | "es";
+export type ReplyStyle = "reading" | "classic";
+export type SidebarMode = "project" | "simple";
+export type ProjectThreadSort = "recent" | "title";
+export type SoundPreset = "classic" | "ethereal" | "digital" | "retro" | "off";
+export type VoiceAsrProvider = "browser" | "openai";
+export type VoiceTtsProvider = "browser" | "openai";
+
+export interface VisibleFeaturesConfig {
+  board: boolean; // default true
+  plugins: boolean; // default true
+  sidechat: boolean; // default true
+  artifacts: boolean; // default true
+  inspector: boolean; // default true
+  outline: boolean; // default true
+}
+
+export interface SelectionActionItem {
+  id: string; // /^[a-z0-9][a-z0-9_-]{0,31}$/
+  label: string; // 1..32 chars
+  prompt: string; // 1..2000 chars, supports {{selection}} & {{targetLanguage}}
+}
+
+export interface ToolsSettings {
+  hashlineEdit: boolean; // CHAT-30, default false
+  compressCommandOutput: boolean; // RTK-01, default false
+}
+
+export interface KeybindingsSettings {
+  /** actionId -> 规范化快捷键串（如 "Mod+Shift+K"），空串 "" 表示显式清除 */
+  overrides: Record<string, string>; // KEY-00..KEY-44, default {}
+}
+
+export interface ThemesSettings {
+  lightPreset: string; // THM-02, default "apple-light"
+  darkPreset: string; // THM-02, default "apple-dark"
+}
+
+export interface CustomThemeColors {
+  surfaceSidebar?: string;
+  surfaceMain?: string;
+  surfaceSubtle?: string;
+  surfaceElevated?: string;
+  surfaceCode?: string;
+  textPrimary?: string;
+  textSecondary?: string;
+  accent?: string;
+  accentHover?: string;
+  borderSubtle?: string;
+  borderStrong?: string;
+}
+
+export interface CustomThemeDefinition {
+  id: string; // /^[a-z0-9][a-z0-9_-]{0,47}$/
+  name: string; // 1..60 chars
+  base: "light" | "dark";
+  colors: CustomThemeColors; // 每项必须通过 isSafeCssColor 白名单
+  updatedAt: number;
+}
+
+export interface VoiceSettings {
+  inputEnabled: boolean; // VOI-01, default true（保持 workbench-verify:L4450 兼容）
+  asrProvider: VoiceAsrProvider; // VOI-02, default "browser"
+  language: string; // VOI-04, "auto" | BCP-47 白名单, default "auto"
+  asrBaseUrl: string; // VOI-05, default ""
+  asrModel: string; // VOI-05, default "whisper-1"
+  asrApiKeySecret: string; // VOI-05, Secret 键名（绝不存明文 Key）, default ""
+  ttsProvider: VoiceTtsProvider; // VOI-06, default "browser"
+  ttsVoice: string; // VOI-06, 浏览器语音名, default ""
+  ttsRate: number; // VOI-06, finite 0.5..2.0, default 1.0
+  autoReadReplies: boolean; // VOI-07, default false
+  readNotifications: boolean; // VOI-08, default false
+  ttsBaseUrl: string; // VOI-11, default ""
+  ttsModel: string; // VOI-11, default "tts-1"
+  ttsApiKeySecret: string; // VOI-11, Secret 键名（绝不存明文 Key）, default ""
+  ttsCloudVoice: string; // VOI-11, default "alloy"
+  ttsStyle: string; // VOI-11, <=400 chars, default ""
+  allowLocalEndpoint: boolean; // VOI-05/11, 显式允许本机 127.0.0.1/localhost 兼容服务（仍禁私网/169.254）, default false
+}
+
+
 export type SettingsNamespace =
-  "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch";
+  "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch" | "tools" | "keybindings" | "themes" | "voice";
 
 export type SkillSelectionMode = "explicit" | "auto" | "all" | "none";
 export type WorkerReasoningPolicy = "inherit" | ReasoningEffort;
@@ -846,6 +964,8 @@ export interface MemorySettings {
 
 
 export interface GeneralSettings {
+  language: UiLanguage;                            translateTargetLanguage: TranslateTargetLanguage;// GEN-02, default "auto"
+  autoResumeRateLimit: boolean;                    // GEN-14, default false
   defaultBackendId: string;
   theme: ThemeMode;
   fontSize: UiFontSize;
@@ -854,6 +974,8 @@ export interface GeneralSettings {
 }
 
 export interface ChatSettings {
+  maxTurnMinutes: number;                  maxTurnCostUsd: number;                  singleDollarMath: boolean;               quickReplySuggestions: boolean;          selectionActions: SelectionActionItem[]; // CHAT-21, 0..12 items, default 3 Builtins (explain/translate/summarize)
+  imageOffloadAt: number;                  autoArchiveInactiveDays: number;         soundEffectsEnabled: boolean;            soundPreset: SoundPreset;                soundVolume: number;                     // CHAT-45, finite 0..1, default 0.3
   defaultSkillSelection: SkillSelectionMode; // CHAT-26, default "explicit"
   listUnpickedSkills: boolean; // CHAT-27, default true
   skillModel: string; // CHAT-29, default ""
@@ -885,6 +1007,7 @@ export interface ChatSettings {
 }
 
 export interface UiSettings {
+  visibleFeatures: VisibleFeaturesConfig;  fontFamily: string;                      codeFontFamily: string;                  replyStyle: ReplyStyle;                  strongColor: string;                     showEditDiffPreview: boolean;            sidebarMode: SidebarMode;                sidebarWidth: number;                    projectRecentLimit: number;              projectThreadSort: ProjectThreadSort;    foldLeadThreads: boolean;                showLineNumbers: boolean;                wordWrap: boolean;                       terminalFontFamily: string;              terminalFontSize: number;                confirmStopRunningTerminal: boolean;     // UI-29, default false（保持 workbench-verify:L2204 立即停止兼容）
   chatWidth: ChatWidthMode;
   toolCardDefaultExpand: ToolCardExpandMode;
 }
@@ -1063,6 +1186,7 @@ export interface SecretsService {
 }
 
 export interface PublicSettingsSnapshot {
+ tools:ToolsSettings; keybindings:KeybindingsSettings; themes:ThemesSettings; voice:VoiceSettings; customThemes:CustomThemeDefinition[];
   agents: AgentsSettings;
   projects: ProjectsSettings;
   git: GitSettings;

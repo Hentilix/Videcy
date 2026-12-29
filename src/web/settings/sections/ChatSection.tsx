@@ -1,3 +1,6 @@
+import {useContext} from "react";
+import {PreferenceContext} from "../controls";
+import {playSound} from "../../sound";
 import type { SettingsModalProps } from "../../SettingsModal";
 import {
   ModelInput,
@@ -11,6 +14,7 @@ import {
 } from "../controls";
 
 export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) {
+  const {settings:{chat},change}=useContext(PreferenceContext)!;
   return (
     <>
       <SettingGroup title="新对话">
@@ -68,6 +72,71 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
         <SettingToggle id="chat.autoCollapseReasoning" />
         <SettingSelect id="chat.followUpBehavior" options={{ queue: "加入队列", steer: "立即插队" }} />
         <SendShortcutSelect />
+        <SettingToggle id="chat.singleDollarMath" />
+        <SettingToggle id="chat.quickReplySuggestions" />
+        <SettingRow id="chat.selectionActions" hint="{{selection}} 代表选区，{{targetLanguage}} 代表翻译目标">
+          <button
+            className="btn"
+            disabled={chat.selectionActions.length >= 12}
+            onClick={() =>
+              change("chat", {
+                selectionActions: [
+                  ...chat.selectionActions,
+                  { id: crypto.randomUUID().slice(0, 12), label: "新动作", prompt: "{{selection}}" },
+                ],
+              })
+            }
+          >
+            添加动作
+          </button>
+        </SettingRow>
+        {chat.selectionActions.map((a, i) => (
+          <div key={a.id + a.label + a.prompt} className="setting-row">
+            {(["label", "prompt"] as const).map((k) => (
+              <input
+                key={k}
+                aria-label={k}
+                defaultValue={a[k]}
+                maxLength={k === "label" ? 32 : 2000}
+                onBlur={(e) => {
+                  const value = e.target.value.trim();
+                  if (value !== a[k])
+                    change("chat", {
+                      selectionActions: chat.selectionActions.map((x) => (x === a ? { ...a, [k]: value } : x)),
+                    });
+                }}
+              />
+            ))}
+            <button
+              className="btn"
+              onClick={() => change("chat", { selectionActions: chat.selectionActions.filter((_, j) => j !== i) })}
+            >
+              移除
+            </button>
+          </div>
+        ))}
+      </SettingGroup>
+      <SettingGroup title="限制与工具 · 0 表示关闭限制">
+        <SettingNumber id="chat.maxTurnMinutes" min={0} max={1440} step={1} />
+        <SettingNumber id="chat.maxTurnCostUsd" min={0} max={1000} step="any" />
+        <SettingNumber id="chat.imageOffloadAt" min={0} max={50} step={1} />
+        <SettingNumber id="chat.autoArchiveInactiveDays" min={0} max={3650} step={1} />
+        <SettingToggle id="tools.hashlineEdit" hint="实验性 · 编辑前校验行号和哈希" />
+      </SettingGroup>
+      <SettingGroup title="流式音效">
+        <SettingToggle id="chat.soundEffectsEnabled" />
+        <SettingSelect
+          id="chat.soundPreset"
+          options={{ classic: "经典", ethereal: "空灵", digital: "数字", retro: "复古", off: "关闭" }}
+        />
+        <SettingNumber id="chat.soundVolume" min={0} max={1} step={0.05} />
+        <button
+          className="btn"
+          disabled={chat.soundPreset === "off" || typeof AudioContext === "undefined"}
+          onClick={() => playSound(true, chat.soundPreset, chat.soundVolume)}
+        >
+          试听
+        </button>
       </SettingGroup>
     </>
   );

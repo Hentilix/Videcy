@@ -1,3 +1,4 @@
+import {CodeBlock} from "./Markdown";
 import { mergeUsage } from "../core/context";
 import type { MessageTraceMeta, ToolCardExpandMode } from "../core/types";
 
@@ -16,9 +17,9 @@ export function MessageMetrics({durationMs, usage: rawUsage, showTokenUsage=true
   </>;
 }
 
-export function MessageTrace({thinking, toolCalls, streaming=false, hasOutputText=false,
+export function MessageTrace({showEditDiffPreview=true,thinking, toolCalls, streaming=false, hasOutputText=false,
   autoCollapseReasoning=true, toolCardDefaultExpand="auto"}: MessageTraceMeta & {
-  streaming?:boolean; hasOutputText?:boolean; autoCollapseReasoning?:boolean; toolCardDefaultExpand?:ToolCardExpandMode;
+  showEditDiffPreview?:boolean; streaming?:boolean; hasOutputText?:boolean; autoCollapseReasoning?:boolean; toolCardDefaultExpand?:ToolCardExpandMode;
 }) {
   const tools = Array.isArray(toolCalls) ? toolCalls.filter(tool =>
     tool !== null && typeof tool === "object" &&
@@ -35,7 +36,9 @@ export function MessageTrace({thinking, toolCalls, streaming=false, hasOutputTex
         open={toolCardDefaultExpand==="always" || (toolCardDefaultExpand==="auto" && tool.status!=="ok")}>
         <summary>{tool.name} · <span>{tool.status}</span></summary>
         <pre>{typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input, null, 2)}</pre>
-        {tool.output !== undefined && <pre>{tool.output}</pre>}
+        {tool.output !== undefined && (["workspace_write_file","workspace_hashline_edit"].includes(tool.name)&&tool.output.includes("\n@@ ")?
+        <div data-diff-preview={showEditDiffPreview?"on":"off"}><pre>{tool.output.split("\n",1)[0]}</pre>
+        {showEditDiffPreview&&<CodeBlock language="diff" text={tool.output.slice(tool.output.indexOf("\n")+1)}/>}</div>:<pre>{tool.output}</pre>)}
       </details>
     ))}
   </>;

@@ -254,7 +254,7 @@ export default {
 内置 `user:plugin-forge` 插件向 Agent 与用户提供安全的自我扩展闭环：
 - **Agent 工具集**：`plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install`。
 - **斜杠命令**：`/forge` 查看当前用户插件与工坊状态。
-- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖失败自动回滚，并默认保护全部 16 个内置插件文件（含 `lead-mode.ts`、`memory.ts` 和 `web-tools.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
+- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖失败自动回滚，并默认保护全部 17 个内置插件文件（含 `lead-mode.ts`、`memory.ts`、`web-tools.ts` 和 `command-compactor.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
 
 ---
 

@@ -34,7 +34,7 @@ function useField(id: FieldId) {
   return {
     field,
     value,
-    changed: Array.isArray(value) ? value.length > 0 : value !== Reflect.get(SETTINGS_DEFAULTS[namespace], field),
+    changed: JSON.stringify(value)!==JSON.stringify(Reflect.get(SETTINGS_DEFAULTS[namespace], field)),
     label: SETTINGS_ITEM_REGISTRY.find((item) => item.id === id)!.label,
     save: (next: unknown) => change(namespace, { [field]: next }),
     reset: () => reset({ namespace, field }),

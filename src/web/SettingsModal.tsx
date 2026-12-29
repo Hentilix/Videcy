@@ -2,6 +2,8 @@ import type { PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } 
 import { SettingsShell } from "./settings/SettingsShell";
 
 export interface SettingsModalProps {
+  initialTab?:import("../core/settings-schema").SettingsTab;
+  refreshGroups:()=>void;
   activeSessionId?: string | null;
   activeWorkspace?: string;
   resourceVersions: { memories: number; hooks: number };
@@ -19,7 +21,7 @@ export interface SettingsModalProps {
   onNamespaceChange: (ns: SettingsNamespace, patch: object) => Promise<void>;
   onResetSettings: (req: SettingsResetRequest) => Promise<void>;
   escapeHandlerRef: React.RefObject<(() => boolean) | null>;
-  onSectionChange: (section: "providers" | "prompts" | "secrets", method: "PUT" | "POST" | "DELETE",
+  onSectionChange: (section:"custom-themes" | "providers" | "prompts" | "secrets", method: "PUT" | "POST" | "DELETE",
     id?: string, body?: object) => Promise<void>;
   onInsertPrompt: (content: string) => void;
 }

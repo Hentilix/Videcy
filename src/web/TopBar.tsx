@@ -1,3 +1,4 @@
+import {t} from "./i18n";
 import { resource } from "./settings/controls";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { SessionRecord, SessionUpdatePatch } from "../core/types";
@@ -43,6 +44,7 @@ const priority: Item[] = [
 ];
 const storageKey = "videcy:toolbar-hidden";
 type Props = {
+  features:import("../core/types").VisibleFeaturesConfig;lang:import("../core/types").UiLanguage;
   session: SessionRecord | null;
   count: number;
   locked: boolean;
@@ -56,7 +58,7 @@ type Props = {
   reportError: (err: unknown) => void;
 };
 export function TopBar({
-  session: s,
+  features,lang,session: s,
   count,
   locked,
   collapsed,
@@ -97,7 +99,8 @@ export function TopBar({
     );
   }
   function itemButton(item: Item, menu = false) {
-    const label = item === "message-count" ? count + " 条消息" : labels[item];
+    if((item==="sidechat"||item==="outline")?!features[item]:priority.includes(item)&&!features.artifacts)return null;
+    const label=t(lang,item,{count});
     const active =
       item === "favorite"
         ? s?.favorite

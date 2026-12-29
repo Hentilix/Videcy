@@ -1,4 +1,6 @@
-import type {
+import { isSafeCssColor, isSafeFontFamily } from "./theme-registry";
+import { validOverrides } from "./keybinding-registry";
+import type {ToolsSettings,KeybindingsSettings,ThemesSettings,VoiceSettings,
   AgentsSettings,
   ProjectsSettings,
   GitSettings,
@@ -29,6 +31,10 @@ export function isThemeMode(value: unknown): value is ThemeMode {
 }
 
 export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
+  language: "zh-CN",
+  translateTargetLanguage: "auto",
+  autoResumeRateLimit: false,
+
   defaultBackendId: "local:harness",
   theme: "light",
   fontSize: "md",
@@ -36,6 +42,21 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   confirmSessionDelete: true,
 };
 export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
+  maxTurnMinutes: 0,
+  maxTurnCostUsd: 0,
+  singleDollarMath: false,
+  quickReplySuggestions: false,
+  selectionActions: [
+    { id: "explain", label: "解释", prompt: "解释：{{selection}}" },
+    { id: "translate", label: "翻译", prompt: "翻译为 {{targetLanguage}}：{{selection}}" },
+    { id: "summarize", label: "总结", prompt: "总结：{{selection}}" },
+  ],
+  imageOffloadAt: 8,
+  autoArchiveInactiveDays: 0,
+  soundEffectsEnabled: false,
+  soundPreset: "classic",
+  soundVolume: 0.3,
+
   newChatModel: "",
   defaultReasoningEffort: "default",
   isolatedByDefault: false,
@@ -64,7 +85,26 @@ export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
   codexEphemeralScheduled: false,
   codexEphemeralChats: false,
 };
-export const DEFAULT_UI_SETTINGS: UiSettings = { chatWidth: "narrow", toolCardDefaultExpand: "auto" };
+export const DEFAULT_UI_SETTINGS: UiSettings = {
+  visibleFeatures: { board: true, plugins: true, sidechat: true, artifacts: true, inspector: true, outline: true },
+  fontFamily: "",
+  codeFontFamily: "",
+  replyStyle: "reading",
+  strongColor: "",
+  showEditDiffPreview: true,
+  sidebarMode: "project",
+  sidebarWidth: 260,
+  projectRecentLimit: 8,
+  projectThreadSort: "recent",
+  foldLeadThreads: true,
+  showLineNumbers: true,
+  wordWrap: false,
+  terminalFontFamily: "",
+  terminalFontSize: 12,
+  confirmStopRunningTerminal: false,
+  chatWidth: "narrow",
+  toolCardDefaultExpand: "auto",
+};
 export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
   defaultToolMode: "auto",
   highRiskOnly: false,
@@ -117,6 +157,28 @@ export const DEFAULT_WEBSEARCH_SETTINGS: WebSearchSettings = {
   mcpTool: "",
 };
 export const SETTINGS_DEFAULTS = {
+  voice: {
+    inputEnabled: true,
+    asrProvider: "browser",
+    language: "auto",
+    asrBaseUrl: "",
+    asrModel: "whisper-1",
+    asrApiKeySecret: "",
+    ttsProvider: "browser",
+    ttsVoice: "",
+    ttsRate: 1.0,
+    autoReadReplies: false,
+    readNotifications: false,
+    ttsBaseUrl: "",
+    ttsModel: "tts-1",
+    ttsApiKeySecret: "",
+    ttsCloudVoice: "alloy",
+    ttsStyle: "",
+    allowLocalEndpoint: false,
+  } satisfies VoiceSettings,
+  themes: { lightPreset: "apple-light", darkPreset: "apple-dark" } satisfies ThemesSettings,
+  keybindings: { overrides: {} } satisfies KeybindingsSettings,
+  tools: { hashlineEdit: false, compressCommandOutput: false } satisfies ToolsSettings,
   agents: DEFAULT_AGENTS_SETTINGS,
   projects: DEFAULT_PROJECTS_SETTINGS,
   git: DEFAULT_GIT_SETTINGS,
@@ -156,6 +218,10 @@ function validator<T>(checks: Record<keyof T, Check>) {
 }
 
 export const validateGeneralPatch = validator<GeneralSettings>({
+  language: oneOf("auto", "zh-CN", "en-US"),
+  translateTargetLanguage: oneOf("auto", "zh-CN", "en-US", "ja", "ko", "fr", "de", "es"),
+  autoResumeRateLimit: bool,
+
   defaultBackendId: (v) => typeof v === "string" && !!v.trim(),
   theme: isThemeMode,
   fontSize: oneOf("sm", "md", "lg"),
@@ -225,7 +291,51 @@ export const validateMemoryPatch = validator<MemorySettings>({
   source: (v) => plain(v) && /^(builtin|mcp:[a-zA-Z0-9_.-]+)$/.test(v),
   maxChars: integer(200, 12000),
 });
+const range =
+  (min: number, max: number): Check =>
+  (v) =>
+    typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+const text =
+  (max: number, min = 0): Check =>
+  (v) =>
+    plain(v) && v.trim().length >= min && v.length <= max;
+const secretName: Check = (v) => plain(v) && (!v || /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(v));
+const endpoint: Check = (v) => {
+  if (!plain(v) || v.length > 2048) return false;
+  if (!v) return true;
+  const url = URL.parse(v);
+  return !!url && /^https?:$/.test(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+};
+const selectionActions: Check = (v) =>
+  Array.isArray(v) &&
+  v.length <= 12 &&
+  v.every(
+    (x) =>
+      x &&
+      plain(x.id) &&
+      /^[a-z0-9][a-z0-9_-]{0,31}$/.test(x.id) &&
+      text(32, 1)(x.label) &&
+      text(2000, 1)(x.prompt) &&
+      Object.keys(x).length === 3,
+  ) &&
+  new Set(v.map((x) => x.id)).size === v.length;
+const visibleFeatures: Check = (v) =>
+  !!v &&
+  typeof v === "object" &&
+  Object.keys(v).length === 6 &&
+  Object.keys(DEFAULT_UI_SETTINGS.visibleFeatures).every((k) => bool(Reflect.get(v, k)));
 export const validateChatPatch = validator<ChatSettings>({
+  maxTurnMinutes: integer(0, 1440),
+  maxTurnCostUsd: range(0, 1000),
+  singleDollarMath: bool,
+  quickReplySuggestions: bool,
+  selectionActions: selectionActions,
+  imageOffloadAt: integer(0, 50),
+  autoArchiveInactiveDays: integer(0, 3650),
+  soundEffectsEnabled: bool,
+  soundPreset: oneOf("classic", "ethereal", "digital", "retro", "off"),
+  soundVolume: range(0, 1),
+
   newChatModel: (v) => {
     if (typeof v !== "string") return false;
     parseNewChatModelSpec(v);
@@ -259,8 +369,47 @@ export const validateChatPatch = validator<ChatSettings>({
   sendShortcut: oneOf("enter", "mod+enter"),
 });
 export const validateUiPatch = validator<UiSettings>({
+  visibleFeatures: visibleFeatures,
+  fontFamily: isSafeFontFamily,
+  codeFontFamily: isSafeFontFamily,
+  replyStyle: oneOf("reading", "classic"),
+  strongColor: (v) => v === "" || v === "accent" || isSafeCssColor(v),
+  showEditDiffPreview: bool,
+  sidebarMode: oneOf("project", "simple"),
+  sidebarWidth: integer(220, 360),
+  projectRecentLimit: integer(0, 50),
+  projectThreadSort: oneOf("recent", "title"),
+  foldLeadThreads: bool,
+  showLineNumbers: bool,
+  wordWrap: bool,
+  terminalFontFamily: isSafeFontFamily,
+  terminalFontSize: integer(10, 22),
+  confirmStopRunningTerminal: bool,
+
   chatWidth: oneOf("narrow", "standard", "wide", "full"),
   toolCardDefaultExpand: oneOf("auto", "always", "never"),
+});
+export const validateToolsPatch = validator<ToolsSettings>({ hashlineEdit: bool, compressCommandOutput: bool });
+export const validateKeybindingsPatch = validator<KeybindingsSettings>({ overrides: validOverrides });
+export const validateThemesPatch = validator<ThemesSettings>({ lightPreset: text(160, 1), darkPreset: text(160, 1) });
+export const validateVoicePatch = validator<VoiceSettings>({
+  inputEnabled: bool,
+  asrProvider: oneOf("browser", "openai"),
+  language: (v) => plain(v) && (v === "auto" || /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,3}$/i.test(v)),
+  asrBaseUrl: endpoint,
+  asrModel: text(160, 1),
+  asrApiKeySecret: secretName,
+  ttsProvider: oneOf("browser", "openai"),
+  ttsVoice: text(160),
+  ttsRate: range(0.5, 2.0),
+  autoReadReplies: bool,
+  readNotifications: bool,
+  ttsBaseUrl: endpoint,
+  ttsModel: text(160, 1),
+  ttsApiKeySecret: secretName,
+  ttsCloudVoice: text(160, 1),
+  ttsStyle: text(400),
+  allowLocalEndpoint: bool,
 });
 export const validateSecurityPatch = validator<SecuritySettings>({
   defaultToolMode: oneOf("ask", "auto", "bypass"),
@@ -268,8 +417,8 @@ export const validateSecurityPatch = validator<SecuritySettings>({
   autoApproveTools: bool,
 });
 export const decodeGeneral = (v: unknown) => ({ ...DEFAULT_GENERAL_SETTINGS, ...validateGeneralPatch(v) });
-export const decodeChat = (v: unknown) => ({ ...DEFAULT_CHAT_SETTINGS, ...validateChatPatch(v) });
-export const decodeUi = (v: unknown) => ({ ...DEFAULT_UI_SETTINGS, ...validateUiPatch(v) });
+export const decodeChat = (v: unknown) => ({ ...structuredClone(DEFAULT_CHAT_SETTINGS), ...validateChatPatch(v) });
+export const decodeUi = (v: unknown) => ({ ...structuredClone(DEFAULT_UI_SETTINGS), ...validateUiPatch(v) });
 export const decodeSecurity = (v: unknown) => ({ ...DEFAULT_SECURITY_SETTINGS, ...validateSecurityPatch(v) });
 
 const variable = /\{\{\s*([\p{L}_][\p{L}\p{N}_.-]*)\s*\}\}/gu;
@@ -280,7 +429,7 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
   return text.replace(variable, (raw, name) => (Object.hasOwn(values, name) ? values[name] : raw));
 }
 
-export type SettingsTab =
+export type SettingsTab = "themes" | "voice" | "tokenSavings"
   | "agents"
   | "projects"
   | "skills"
@@ -306,6 +455,64 @@ export interface SettingItemMeta {
   label: string;
 }
 export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
+  { id: "voice.inputEnabled", tab: "voice", label: "启用语音输入" },
+  { id: "voice.asrProvider", tab: "voice", label: "听写提供商" },
+  { id: "voice.language", tab: "voice", label: "识别语言" },
+  { id: "voice.asrBaseUrl", tab: "voice", label: "听写服务地址" },
+  { id: "voice.asrModel", tab: "voice", label: "听写模型" },
+  { id: "voice.asrApiKeySecret", tab: "voice", label: "听写密钥名称" },
+  { id: "voice.ttsProvider", tab: "voice", label: "朗读提供商" },
+  { id: "voice.ttsVoice", tab: "voice", label: "浏览器音色" },
+  { id: "voice.ttsRate", tab: "voice", label: "朗读速度" },
+  { id: "voice.autoReadReplies", tab: "voice", label: "自动朗读回复" },
+  { id: "voice.readNotifications", tab: "voice", label: "播报通知" },
+  { id: "voice.ttsBaseUrl", tab: "voice", label: "朗读服务地址" },
+  { id: "voice.ttsModel", tab: "voice", label: "朗读模型" },
+  { id: "voice.ttsApiKeySecret", tab: "voice", label: "朗读密钥名称" },
+  { id: "voice.ttsCloudVoice", tab: "voice", label: "云端音色" },
+  { id: "voice.ttsStyle", tab: "voice", label: "朗读风格" },
+  { id: "voice.allowLocalEndpoint", tab: "voice", label: "允许本机语音服务" },
+
+  { id: "themes.lightPreset", tab: "themes", label: "浅色方案" },
+  { id: "themes.darkPreset", tab: "themes", label: "深色方案" },
+
+  { id: "keybindings.overrides", tab: "keybindings", label: "自定义快捷键" },
+
+  { id: "tools.hashlineEdit", tab: "chat", label: "Hashline编辑" },
+  { id: "tools.compressCommandOutput", tab: "tokenSavings", label: "命令输出压缩" },
+
+  { id: "ui.visibleFeatures", tab: "appearance", label: "功能显隐" },
+  { id: "ui.fontFamily", tab: "appearance", label: "界面字体" },
+  { id: "ui.codeFontFamily", tab: "appearance", label: "代码字体" },
+  { id: "ui.replyStyle", tab: "appearance", label: "回复排版" },
+  { id: "ui.strongColor", tab: "appearance", label: "加粗颜色" },
+  { id: "ui.showEditDiffPreview", tab: "appearance", label: "编辑差异预览" },
+  { id: "ui.sidebarMode", tab: "appearance", label: "侧栏模式" },
+  { id: "ui.sidebarWidth", tab: "appearance", label: "侧栏宽度" },
+  { id: "ui.projectRecentLimit", tab: "appearance", label: "项目最近会话数" },
+  { id: "ui.projectThreadSort", tab: "appearance", label: "项目会话排序" },
+  { id: "ui.foldLeadThreads", tab: "appearance", label: "折叠子会话" },
+  { id: "ui.showLineNumbers", tab: "appearance", label: "代码行号" },
+  { id: "ui.wordWrap", tab: "appearance", label: "自动换行" },
+  { id: "ui.terminalFontFamily", tab: "appearance", label: "终端字体" },
+  { id: "ui.terminalFontSize", tab: "appearance", label: "终端字号" },
+  { id: "ui.confirmStopRunningTerminal", tab: "appearance", label: "停止终端前确认" },
+
+  { id: "chat.maxTurnMinutes", tab: "chat", label: "单轮时长上限（分钟）" },
+  { id: "chat.maxTurnCostUsd", tab: "chat", label: "单轮费用上限（USD）" },
+  { id: "chat.singleDollarMath", tab: "chat", label: "单美元符号公式" },
+  { id: "chat.quickReplySuggestions", tab: "chat", label: "追问建议" },
+  { id: "chat.selectionActions", tab: "chat", label: "划词动作" },
+  { id: "chat.imageOffloadAt", tab: "chat", label: "保留最近图片数" },
+  { id: "chat.autoArchiveInactiveDays", tab: "chat", label: "闲置自动归档天数" },
+  { id: "chat.soundEffectsEnabled", tab: "chat", label: "流式音效" },
+  { id: "chat.soundPreset", tab: "chat", label: "音效预设" },
+  { id: "chat.soundVolume", tab: "chat", label: "音效音量" },
+
+  { id: "general.language", tab: "general", label: "界面语言" },
+  { id: "general.translateTargetLanguage", tab: "general", label: "翻译目标语言" },
+  { id: "general.autoResumeRateLimit", tab: "general", label: "限流后自动续跑" },
+
   { id: "agents.enabled", tab: "agents", label: "启用智能体团队" },
   { id: "agents.subAgentsEnabled", tab: "agents", label: "启用子智能体" },
   { id: "agents.maxToolRounds", tab: "agents", label: "单轮工具步数" },
