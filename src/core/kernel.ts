@@ -1,8 +1,9 @@
-import { redactText, redactToolFields } from "./redaction";
+import { redactText, redactToolFields, redactToolOutput } from "./redaction";
 import { applyToolEvent, mergeUsage } from "./context";
 import type {
   AfterRunContext,
   MessageTraceMeta,
+  MemoryService,
   AgentBackend,
   AgentPreset,
   Disposable,
@@ -581,6 +582,10 @@ export class VidecyKernel implements KernelView {
     if (ctx.signal.aborted) {
       return { output: `Tool "${name}" aborted`, isError: true };
     }
+    if ((name === "memory_search" || name === "memory_save" || name === "memory_delete") &&
+        this.getService<MemoryService>("memory")?.isIsolated(ctx.sessionId)) {
+      return { output: "隔离上下文禁止访问长期记忆", isError: true };
+    }
     const normalizedArgs = args === undefined ? {} : args;
     if (!isPlainObject(normalizedArgs)) {
       return { output: "Tool arguments must be a JSON object", isError: true };
@@ -639,7 +644,7 @@ export class VidecyKernel implements KernelView {
         abortPromise,
         timeoutPromise,
       ]);
-      return capToolOutput({...raced,output:redactText(raced.output, this.getRedactionValues())});
+      return capToolOutput({...raced,output:redactToolOutput(raced.output, this.getRedactionValues())});
     } catch (err) {
       return capToolOutput({ output: redactText(toSafeError(err).message, this.getRedactionValues()), isError: true });
     } finally {

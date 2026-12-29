@@ -1687,7 +1687,12 @@ try {
     assert.ok(press(search,"k",modifier).defaultPrevented);
     await closedPalette();
   }
-  for (const modifier of [{...ctrl,isComposing:true},{...cmd,altKey:true},{...ctrl,shiftKey:true}]) {
+  assert.ok(press(trigger,"k",{...ctrl,shiftKey:true}).defaultPrevented);
+  await wait(()=>document.querySelector(".board-modal"),"Shift+K targets Board");
+  assert.equal(document.querySelector(dialog),null);
+  press(".board-modal","Escape");
+  await wait(()=>!document.querySelector(".board-modal"),"close Board");
+  for (const modifier of [{...ctrl,isComposing:true},{...cmd,altKey:true},{...ctrl,shiftKey:true,altKey:true}]) {
     assert.equal(press(trigger,"k",modifier).defaultPrevented,false);
   }
   get(sourceRow+' [data-action="rename"]').click();
@@ -3413,6 +3418,161 @@ try {
     }
     assert.equal(history().at(-3)?.meta?.finishReason,"aborted");
     console.log("PASS · R20 Steer button and shortcut, stream handoff, interrupted text and FIFO");
+
+    // R22 — reuse the offline backend and real event stream for both dispatch modes.
+    // Domino toggles after click dispatch. Browsers expose the new value to React during click.
+    const checkBox = (selector:string) => {
+      const box = get<HTMLInputElement>(selector);
+      assert.ok(!box.disabled && !box.checked);
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"checked")!.set!.call(box,true);
+      box.dispatchEvent(new window.Event("click",{bubbles:true}));
+    };
+    const board = '.board-modal[role="dialog"][aria-modal="true"]';
+    const action = (name:string) => get('[data-action="'+name+'"]').click();
+    const opened = () => wait(()=>document.querySelector(board) && all("[data-board-column]").length===4,"open board");
+    const closed = () => wait(()=>!document.querySelector(board),"close board");
+    const active = (sessionId:string) => document.querySelector(".session-item.active")?.getAttribute("data-session-id")===sessionId;
+    get(".board-toggle").click();
+    await opened();
+    assert.deepEqual(all("[data-board-column]").map(el=>el.getAttribute("data-board-column")),["todo","in_progress","review","done"]);
+    key(board,"Escape");
+    await closed();
+    await pick("action:board");
+    await opened();
+    get(".board-backdrop").click();
+    await closed();
+    assert.ok(key(main,"K",{ctrlKey:true,shiftKey:true}).defaultPrevented);
+    await opened();
+    key(board,"x",{metaKey:true,shiftKey:true,code:"KeyK"});
+    await closed();
+    get(".board-toggle").click();
+    await opened();
+    console.log("PASS · R22 Board button, palette, shortcuts, backdrop and Escape");
+
+    const createCard = async (title:string) => {
+      action("new-card");
+      await wait(()=>document.querySelector('.board-modal [name="title"]'),"card form");
+      await editStudio('.board-modal [name="title"]',title);
+      action("save-card");
+      await wait(()=>document.querySelector("[data-board-card]")?.textContent?.includes(title),"created card");
+    };
+    await createCard("draft task");
+    action("edit-card");
+    await wait(()=>document.querySelector('.board-modal [name="description"]'),"edit card");
+    await editStudio('.board-modal [name="description"]',"edited task");
+    action("save-card");
+    await wait(()=>document.querySelector("[data-board-card]")?.textContent?.includes("edited task"),"edited card");
+    for (const status of ["in_progress","review","done","todo"]) {
+      choose('[data-action="move-status"]',status);
+      await wait(()=>document.querySelector('[data-board-column="'+status+'"] [data-board-card]') &&
+        server.store.listBoardCards()[0].status===status,"move "+status);
+    }
+    action("delete-card");
+    await wait(()=>!document.querySelector("[data-board-card]") && !server.store.countBoardCards(),"delete card");
+    console.log("PASS · R22 create, edit, move across four columns and delete");
+
+    await createCard("hold board");
+    choose('.board-modal [name="backendId"]',"test:b");
+    await Bun.sleep(15);
+    action("dispatch-card");
+    await closed();
+    const bound = () => server.store.listBoardCards()[0].sessionId!;
+    const standalone = bound();
+    await wait(()=>active(standalone) && document.querySelector(".msg-streaming")?.textContent?.includes("reply hold board"),"standalone dispatch");
+    assert.equal(server.store.getSession(standalone)?.parentSessionId,undefined);
+    assert.equal(server.store.listBoardCards()[0].status,"in_progress");
+    get(".board-toggle").click();
+    await wait(()=>document.querySelector(".board-card .session-run-dot"),"board running indicator");
+    action("open-card-session");
+    await closed();
+    server.runManager.cancel(standalone);
+    await wait(()=>!server.runManager.isRunning(standalone) && !document.querySelector(".msg-streaming"),"stop standalone");
+    get(".board-toggle").click();
+    await wait(()=>document.querySelector("[data-board-card]"),"reopen card");
+    checkBox('.board-modal [name="asWorker"]');
+    checkBox('.board-modal [name="isolated"]');
+    await Bun.sleep(15);
+    action("dispatch-card");
+    await closed();
+    const worker = bound();
+    await wait(()=>active(worker) && document.querySelector(".worker-origin")?.textContent?.includes("隔离盲审"),"worker dispatch");
+    assert.equal(server.store.getSession(worker)?.parentSessionId,standalone);
+    assert.equal(get(".session-item.active .session-sub").textContent,"test:b");
+    assert.equal(get(".session-item.active .session-worker-tag").textContent,"board");
+    assert.equal(all(".workers-bar").length,0);
+    get(".board-toggle").click();
+    await opened();
+    assert.ok(get<HTMLInputElement>('.board-modal [name="asWorker"]').disabled);
+    key(board,"Escape");
+    await closed();
+    action("open-lead-session");
+    await wait(()=>active(standalone) && document.querySelector('[data-worker-id="'+worker+'"]'),"return to Lead");
+    assert.match(get(".workers-bar").textContent!,/Workers \(1\/8\)/);
+    console.log("PASS · R22 independent and isolated Worker dispatch, live status, child guard and Lead return");
+
+    action("new-worker");
+    await wait(()=>document.querySelector('.workers-bar [name="prompt"]'),"worker form");
+    await editStudio('.workers-bar [name="prompt"]',"check task");
+    await editStudio('.workers-bar [name="role"]',"QA");
+    checkBox('.workers-bar [name="isolated"]');
+    await Bun.sleep(15);
+    action("spawn-worker");
+    await wait(()=>all("[data-worker-id]").length===2,"worker created");
+    const second = server.store.listWorkers(standalone)[1];
+    assert.equal(second.workerRole,"QA");
+    assert.equal(second.isolated,true);
+    get('[data-worker-id="'+second.id+'"] [data-action="open-worker"]').click();
+    await wait(()=>active(second.id) && document.querySelector(".worker-origin")?.textContent?.includes("QA"),"open worker");
+    action("open-lead-session");
+    await wait(()=>active(standalone) && all("[data-worker-id]").length===2,"back to worker list");
+    server.runManager.cancel(worker);
+    await wait(()=>document.querySelector('[data-worker-id="'+worker+'"][data-status="idle"]'),"worker end event");
+    console.log("PASS · R22 inline Worker creation, switch, return and SSE refresh");
+
+    const originalFetch = intercept!;
+    const writeGate = Promise.withResolvers<void>();
+    const cardPatches: object[] = [];
+    intercept = async (url, init) => {
+      if (url.startsWith("/api/board/cards/") && init?.method==="PUT") {
+        cardPatches.push(JSON.parse(String(init.body)));
+        if (cardPatches.length===1) await writeGate.promise;
+      }
+      return originalFetch(url,init)!;
+    };
+    get(".board-toggle").click();
+    await wait(()=>document.querySelector("[data-board-card]"),"board before delayed update");
+    choose('[data-action="move-status"]',"review");
+    await wait(()=>cardPatches.length===1,"delayed PUT");
+    key(board,"Escape");
+    await closed();
+    get(".board-toggle").click();
+    await wait(()=>document.querySelector('[data-board-column="in_progress"] [data-board-card]'),"reopen before commit");
+    action("edit-card");
+    await wait(()=>document.querySelector('.board-modal [name="title"]'),"open stale editor");
+    await editStudio('.board-modal [name="title"]',"edited after reopen");
+    writeGate.resolve();
+    await wait(()=>document.querySelector('[data-board-column="review"] [data-board-card]'),"late PUT refreshes reopened board");
+    action("save-card");
+    await wait(()=>document.querySelector('[data-board-column="review"] [data-board-card]')?.textContent?.includes("edited after reopen"),"preserve status");
+    assert.deepEqual(cardPatches,[{status:"review"},{title:"edited after reopen"}]);
+    assert.equal(server.store.listBoardCards()[0].status,"review");
+    intercept = originalFetch;
+    key(board,"Escape");
+    await closed();
+    console.log("PASS · R22 delayed Board write refreshes reopened dialog and stale edit sends only the diff");
+
+    for (let n=2;n<8;n++) {
+      const response = await originalFetch("/api/sessions/"+standalone+"/workers",{method:"POST",body:JSON.stringify({prompt:"task "+n})});
+      assert.equal(response!.status,201);
+    }
+    const atCapacity = () => get<HTMLButtonElement>('[data-action="new-worker"]').disabled;
+    await wait(()=>all("[data-worker-id]").length===8 && atCapacity() && !server.runManager.listRuns().length,"8/8 worker limit");
+    const removeWorker = '.session-item[data-session-id="'+second.id+'"] [data-action="delete"]';
+    await wait(()=>!get<HTMLButtonElement>(removeWorker).disabled,"idle Worker deletable");
+    get(removeWorker).click();
+    await wait(()=>!server.store.getSession(second.id) && all("[data-worker-id]").length===7 && !atCapacity(),"delete restores worker capacity");
+    assert.match(get(".workers-bar").textContent!,/Workers \(7\/8\)/);
+    console.log("PASS · R22 deleting idle Worker refreshes active Lead capacity");
   } finally {
     resume.resolve();
     root.unmount();

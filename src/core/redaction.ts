@@ -122,6 +122,23 @@ export function snapshotToolInput(value: unknown, secrets: readonly string[], an
   return result;
 }
 
+// Mask decoded text, never the serialized delimiters, keys, counters or opaque identifiers.
+export function redactToolOutput(output: string, secrets: RedactionValues): string {
+  if (("size" in secrets ? secrets.size : secrets.length) === 0) return output;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output);
+  } catch (error) {
+    if (error instanceof SyntaxError) return redactText(output,secrets);
+    throw error;
+  }
+  return JSON.stringify(parsed, (key, value) => {
+    if (typeof value !== "string") return value;
+    if (/^(?:id|uuid|(?:session|parentSession|leadSession|worker|run|cancelledRun|message|card)Id)$/.test(key)) return value;
+    return redactText(value,secrets);
+  });
+}
+
 export function redactToolFields<T extends { id: string; name: string; input?: unknown; output?: string }>(
   tool: T, secrets: readonly string[],
 ): T {
@@ -130,6 +147,6 @@ export function redactToolFields<T extends { id: string; name: string; input?: u
     id: redactText(tool.id, secrets),
     name: redactText(tool.name, secrets),
     ...("input" in tool && {input:snapshotToolInput(tool.input, secrets) ?? null}),
-    ...(typeof tool.output === "string" && {output:redactText(tool.output, secrets)}),
+    ...(typeof tool.output === "string" && {output:redactToolOutput(tool.output, secrets)}),
   };
 }

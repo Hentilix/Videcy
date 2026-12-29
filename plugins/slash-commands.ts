@@ -77,6 +77,7 @@ const slashCommandsPlugin: VidecyPlugin = {
 
       const cmd = ctx.kernel.listCommands().find((c) => c.name === cmdName);
       if (!cmd) {
+        if (cmdName === "lead") runCtx.shortCircuitResponse = "Lead Mode 插件未启用";
         if (cmdName === "remember") runCtx.shortCircuitResponse = "记忆插件未启用";
         return;
       }

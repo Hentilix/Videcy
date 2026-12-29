@@ -2,7 +2,7 @@ import {
   MAX_MEMORIES, MemoryValidationError, deriveMemoryTitle, normalizeMemoryInput, normalizeMemoryPatch, filterAndRankMemories,
   redactMemory, resolveSessionSystemPrompt,
   buildExportDisposition,
-  buildSessionContext, buildSideChatSystemPrompt, initialSessionTitle, contextHistory, parseCompactArgs, validateCompactOptions,
+  buildSessionContext, buildSideChatSystemPrompt, redactSessionTitle, redactSession, redactMessage, contextHistory, parseCompactArgs, validateCompactOptions,
   formatSessionExportJson,
   formatSessionMarkdown,
   validateSessionImportPayload,
@@ -10,6 +10,7 @@ import {
 import { HookRunner, HookError, hookEvent } from "../core/hooks";
 import type { MemoryInput, MemoryService, MemoryListFilter, LifecycleHookRecord } from "../core/types";
 import type { CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { SettingsError, SettingsManager } from "../core/settings";
@@ -19,7 +20,9 @@ import { PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
 import { createDeltaRedactor, redactText } from "../core/redaction";
-import { RunManager } from "../core/run-manager";
+import { createOrchestrationServices, OrchestrationError } from "../core/orchestration";
+import type { BoardCardInput, BoardCardListFilter, LeadService, SpawnWorkerInput, SessionRecord } from "../core/types";
+import { RunManager, redactQueue } from "../core/run-manager";
 
 export interface VidecyAppOptions {
   cwd: string;
@@ -151,11 +154,25 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
   const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS);
   const getRedactionValues = () => settings.collectRedactionValues();
+  // Concurrent side chats share a session ID but may have different context permissions.
+  const isolatedSideChat = new AsyncLocalStorage<boolean>();
   const kernel = new VidecyKernel({getRedactionValues});
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
   const hookRunner = new HookRunner({store,defaultCwd:options.cwd,getRedactionValues,
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
   const runManager = new RunManager(kernel,store,{hookRunner,getRedactionValues});
+  function publicSession(session: SessionRecord, values = getRedactionValues()) {
+    const first = values.length && session.title.endsWith("...") ? store.firstUserPrompt(session.id) : undefined;
+    return redactSession(session, values, first);
+  }
+  function sessionDirectory(raw: unknown) {
+    const values = getRedactionValues();
+    const denied = {ok:false as const,error:"工作目录含有密钥"};
+    if (typeof raw === "string" && redactText(raw,values)!==raw) return denied;
+    const checked = validateCwdDirectory(raw);
+    if (!checked.ok) return {ok:false as const,error:redactText(checked.error,values)};
+    return redactText(checked.cwd,values) === checked.cwd ? checked : denied;
+  }
   function publicHook(h: LifecycleHookRecord) {
     const values = getRedactionValues();
     return {...h,name:redactText(h.name,values),command:h.command && redactText(h.command,values),
@@ -163,6 +180,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       promptText:h.promptText && redactText(h.promptText,values)};
   }
   const memory:MemoryService = {
+    isIsolated: id => !!isolatedSideChat.getStore() || !!store.getSession(id.replace(/^sidechat:/,""))?.isolated,
     list(filter = {}) {
       const values = getRedactionValues();
       return filterAndRankMemories(store.listMemories(),filter,values);
@@ -260,6 +278,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         },
       });
     },
+  });
+  const {lead, board} = createOrchestrationServices({
+    store, kernel, runManager, hookRunner, settings, defaultCwd:options.cwd,
+    getRedactionValues, isClosing:()=>closing, validateCwdDirectory,
+  });
+  await kernel.mountPlugin({
+    name:"core:lead",
+    setup(ctx) { ctx.provideService<LeadService>("lead",lead); },
   });
   await pluginHost.init(options.watchPlugins ?? true);
 
@@ -418,10 +444,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (!(error instanceof URIError)) throw error;
         return json({error:"Invalid session ID encoding"}, 400);
       }
-      const session = store.getSession(sessionId);
-      if (!session) return json({error:"Session not found"}, 404);
+      const record = store.getSession(sessionId);
+      if (!record) return json({error:"Session not found"}, 404);
+      const secrets = getRedactionValues();
+      const session = publicSession(record,secrets);
+      const messages = store.listMessages(sessionId).map(m=>redactMessage(m,secrets));
       if (format === "json") {
-        const payload = formatSessionExportJson(session, store.listMessages(sessionId), {
+        const payload = formatSessionExportJson(session, messages, {
           includeTrace: values[0] !== "0",
         });
         return new Response(JSON.stringify(payload, null, 2), {
@@ -432,8 +461,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           },
         });
       }
-      const parentTitle = session.branch ? store.getSession(session.branch.parentId)?.title : undefined;
-      const markdown = formatSessionMarkdown(session, store.listMessages(sessionId), {
+      const parent = session.branch && store.getSession(session.branch.parentId);
+      const parentTitle = parent ? publicSession(parent,secrets).title : undefined;
+      const markdown = formatSessionMarkdown(session, messages, {
         includeTrace: values[0] !== "0", parentTitle,
       });
       return new Response(markdown, {headers:{
@@ -462,6 +492,47 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({compacted:kind === "compacted", ...details});
     }
 
+    const workers = pathname.match(/^\/api\/sessions\/([^/]+)\/workers(?:\/([^/]+)\/send)?$/);
+    const cards = pathname.match(/^\/api\/board\/cards(?:\/([^/]+)(\/dispatch)?)?$/);
+    if (workers || cards) {
+      try {
+        const decode = (raw: string) => {
+          const id = decodeSessionId(raw);
+          if (!id) throw new OrchestrationError("Invalid ID");
+          return id;
+        };
+        const body = method === "POST" || method === "PUT" || method === "DELETE"
+          ? await readObjectBody<object>(req) : {};
+        if (closing) return unavailable();
+        if (!body) throw new OrchestrationError("Invalid JSON");
+        if (workers) {
+          const id = decode(workers[1]);
+          if (workers[2] && method === "POST") {
+            const workerId = decode(workers[2]);
+            return json({workerId,run:lead.sendToWorker(id,workerId,body as SpawnWorkerInput)},202);
+          }
+          if (!workers[2] && method === "GET") return json(lead.listWorkers(id));
+          if (!workers[2] && method === "POST") return json(lead.spawnWorker(id,body as SpawnWorkerInput),201);
+        } else if (cards?.[1]) {
+          const id = decode(cards[1]);
+          if (cards[2] && method === "POST") return json(board.dispatchCard(id,body),201);
+          if (!cards[2] && method === "PUT") return json({card:board.updateCard(id,body)});
+          if (!cards[2] && method === "DELETE") {
+            if (Object.keys(body).length) throw new OrchestrationError("删除卡片不接受额外字段");
+            board.deleteCard(id);
+            return json({ok:true});
+          }
+        } else {
+          if (method === "GET") return json({cards:board.listCards(Object.fromEntries(url.searchParams) as BoardCardListFilter)});
+          if (method === "POST") return json({card:board.createCard(body as BoardCardInput)},201);
+        }
+        return json({error:"Method not allowed"},405);
+      } catch (error) {
+        const status = error instanceof OrchestrationError ? error.status : 500;
+        return json({error:redactText(toSafeError(error).message,getRedactionValues())},status);
+      }
+    }
+
     const contextMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/context$/);
     if (method === "GET" && contextMatch) {
       const sessionId = decodeURIComponent(contextMatch[1]!);
@@ -469,11 +540,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (!session) return json({ error: "Session not found" }, 404);
       const presetId = url.searchParams.get("presetId");
       const preset = kernel.listPresets().find(p => p.id === presetId && (!p.backendId || p.backendId === session.backendId));
+      const values = getRedactionValues();
       return json(buildSessionContext({
-        sessionId, backendId: session.backendId, messages: store.listMessages(sessionId),
+        sessionId, backendId: session.backendId, messages: store.listMessages(sessionId).map(m=>redactMessage(m,values)),
         inheritedCount: session.branch?.inheritedCount, systemPrompt: preset?.instructions ?? "",
-        memories:store.listMemories(),workspacePath:session.cwd,query:url.searchParams.get("q") ?? undefined,
-        redactionValues:getRedactionValues(),hasBeforeRunHooks: kernel.hasBeforeRunHooks || hookRunner.hasActiveBeforeRun(session.cwd),
+        isolated:Boolean(session.isolated), memories:session.isolated ? [] : store.listMemories(),workspacePath:session.cwd,query:url.searchParams.get("q") ?? undefined,
+        redactionValues:values,hasBeforeRunHooks: kernel.hasBeforeRunHooks || hookRunner.hasActiveBeforeRun(session.cwd),
       }));
     }
 
@@ -486,7 +558,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const group = url.searchParams.get("group") ?? undefined;
       const rawFavorite = url.searchParams.get("favorite");
       const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
-      return json({sessions: store.listSessions({q, archived, group, favorite}), groups: store.listGroups(archived)});
+      const values = getRedactionValues();
+      return json({sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(s,values)),
+        groups: store.listGroups(archived).map(group=>redactText(group,values))});
     }
 
     if (method === "GET" && pathname === "/api/sessions/search") {
@@ -511,25 +585,32 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
       const rawCwd = url.searchParams.get("cwd")?.trim();
       const cwd = rawCwd ? resolve(rawCwd) : undefined;
-      return json({ query: q, hits: store.searchSessions({ q, cwd, archived, limit }) });
+      const values = getRedactionValues();
+      return json({ query: redactText(q,values), hits: store.searchSessions({ q, cwd, archived, limit },values) });
     }
 
     if (method === "POST" && pathname === "/api/sessions") {
       const body = await readObjectBody<SessionUpdatePatch>(req);
       if (closing) return unavailable();
       if (!body) return json({error:"Invalid session"}, 400);
-      const directory = body.cwd === undefined ? {ok:true as const, cwd:options.cwd} : validateCwdDirectory(body.cwd);
+      const directory = sessionDirectory(body.cwd === undefined ? options.cwd : body.cwd);
       if (!directory.ok) return json({error: directory.error}, 400);
       if (body.groupName != null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
+      if ((body.title !== undefined && typeof body.title !== "string") ||
+          (body.model !== undefined && typeof body.model !== "string")) return json({error:"Invalid title or model"},400);
+      const values = getRedactionValues();
+      const backendId = body.backendId || settings.resolveDefaultBackendId(hasBackend);
+      if (typeof backendId !== "string" || redactText(backendId,values) !== backendId)
+        return json({error:"无效的 backendId 或包含密钥"},400);
       const session = store.createSession({
-        title: body.title,
-        backendId: body.backendId || settings.resolveDefaultBackendId(hasBackend),
-        model: body.model,
+        title: body.title && redactText(body.title,values),
+        backendId,
+        model: body.model && redactText(body.model,values),
         cwd: directory.cwd,
-        groupName: body.groupName ?? undefined,
+        groupName: body.groupName ? redactText(body.groupName,values) : undefined,
       });
       await hookRunner.trigger("session_created",{sessionId:session.id,workspacePath:session.cwd});
-      return json({ session }, 201);
+      return json({ session:publicSession(session) }, 201);
     }
 
     const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
@@ -564,7 +645,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       });
       return json(
         {
-          session: result.session,
+          session: publicSession(result.session),
           importedMessages: result.importedMessages,
           cwdFallback,
         },
@@ -585,7 +666,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const session = store.branchSession(parentId, body.messageId, body.backendId);
       if (session === "missing") return json({error: "未找到原会话或指定消息"}, 404);
       if (session === "invalid") return json({error: "只能从已完成的回复创建分支"}, 400);
-      return json({session}, 201);
+      return json({session:publicSession(session)}, 201);
     }
 
     const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
@@ -600,10 +681,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (runManager.isRunning(sessionId)) return conflict();
         if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
         if (!body) return json({error:"Invalid session patch"}, 400);
+        const values = getRedactionValues();
         const patch: SessionUpdatePatch = {};
         if (body.title !== undefined) {
           if (typeof body.title !== "string" || !body.title.trim()) return json({error:"标题不能为空"}, 400);
-          patch.title = body.title.trim();
+          patch.title = redactText(body.title.trim(),values);
         }
         if (body.archived !== undefined) {
           if (typeof body.archived !== "boolean") return json({error:"Invalid archived"}, 400);
@@ -619,17 +701,24 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         }
         if (body.groupName !== undefined) {
           if (body.groupName !== null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
-          patch.groupName = body.groupName;
+          patch.groupName = body.groupName && redactText(body.groupName,values);
         }
         if (body.cwd !== undefined) {
-          const directory = validateCwdDirectory(body.cwd);
+          const directory = sessionDirectory(body.cwd);
           if (!directory.ok) return json({error: directory.error}, 400);
           patch.cwd = directory.cwd;
         }
-        if (body.backendId !== undefined) patch.backendId = body.backendId;
-        if (body.model !== undefined) patch.model = body.model;
+        if (body.backendId !== undefined) {
+          if (typeof body.backendId !== "string" || redactText(body.backendId,values) !== body.backendId)
+            return json({error:"无效的 backendId 或包含密钥"},400);
+          patch.backendId = body.backendId;
+        }
+        if (body.model !== undefined) {
+          if (typeof body.model !== "string") return json({error:"Invalid model"},400);
+          patch.model = redactText(body.model,values);
+        }
         const updated = store.updateSession(sessionId, patch);
-        return json({ session: updated });
+        return json({ session: updated && publicSession(updated,values) });
       }
       if (method === "DELETE") {
         if (runManager.isRunning(sessionId)) return conflict();
@@ -644,7 +733,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const sessionId = decodeURIComponent(messagesMatch[1]!);
       const session = store.getSession(sessionId);
       if (!session) return json({ error: "Session not found" }, 404);
-      return json({ session, messages: store.listMessages(sessionId) });
+      const values = getRedactionValues();
+      return json({ session:publicSession(session,values), messages:store.listMessages(sessionId).map(m=>redactMessage(m,values)) });
     }
 
     if (method === "GET" && pathname === "/api/runs") {
@@ -685,12 +775,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const redact = (text: string) => sensitive.reduce((s, value) => s.replaceAll(value, "[REDACTED]"), text);
       const messages = withContext ? store.listMessages(session.id) : [];
       const snapshot = withContext
-        ? contextHistory(backendId,messages).slice(-contextLimit).map(m=>({...m,content:redact(m.content)})) : [];
+        ? contextHistory(backendId,messages).slice(-contextLimit).map(m=>redactMessage(m,sensitive)) : [];
       // An auto-generated title may end in the middle of a key registered after the first turn.
       const first = messages.find(m=>m.role==="user")?.content;
-      const title = first && session.title === initialSessionTitle(first)
-        ? initialSessionTitle(redact(first)) : redact(session.title);
-      const block = withContext ? resolveSessionSystemPrompt({systemPrompt:"",memories:store.listMemories(),
+      const title = redactSessionTitle(session.title,sensitive,first);
+      const block = withContext && !session.isolated ? resolveSessionSystemPrompt({systemPrompt:"",memories:store.listMemories(),
         workspacePath:session.cwd,query:prompt,redactionValues:sensitive}).block : "";
       const systemPrompt = buildSideChatSystemPrompt(withContext ? title : "Side Chat",snapshot,12000,block);
       const ephemeral = history.map(({role,content}, i): MessageRecord =>
@@ -737,11 +826,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           // Track the actual backend lifetime independently of the client's cancellation deadline.
           task = Promise.resolve().then(async () => {
             if (abort.signal.aborted) return;
-            await backend.run({
+            await isolatedSideChat.run(!withContext || !!session.isolated, () => backend.run({
               sessionId, prompt, history:ephemeral, systemPrompt,
               cwd:session.cwd, backendId, model:model ?? (backendId === session.backendId ? session.model : undefined),
               signal:abort.signal,
-            }, emit);
+            }, emit));
           }).catch(error => {
             if (abort.signal.aborted) return;
             refreshSecrets();
@@ -804,8 +893,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           case "not_found": return missing();
           case "idle": return new Response(null, { status: 204 });
           case "error": return json({ error: result.error }, result.status);
-          case "steered": return json({ steered:true, queued:true, item:result.item, queue:result.queue, cancelledRunId:result.cancelledRunId }, 202);
-          case "queued": return json({ queued: true, item: result.item, queue: result.queue }, 202);
+          case "steered": return json({ steered:true, queued:true, item:result.item, queue:redactQueue(result.queue,getRedactionValues()), cancelledRunId:result.cancelledRunId }, 202);
+          case "queued": return json({ queued: true, item: result.item, queue: redactQueue(result.queue,getRedactionValues()) }, 202);
           case "stream":
             return new Response(result.stream, { headers: {
               "Content-Type": "text/event-stream; charset=utf-8",
@@ -821,7 +910,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (method === "DELETE" && queueMatch) {
       const result = runManager.removeQueued(decodeURIComponent(queueMatch[1]!), decodeURIComponent(queueMatch[2]!));
       if (result.kind === "not_found") return json({ error: result.error }, 404);
-      return json({ ok: true, removedId: result.removedId, queue: result.queue });
+      return json({ ok: true, removedId: result.removedId, queue: redactQueue(result.queue,getRedactionValues()) });
     }
 
     if (method === "GET" && pathname === "/api/plugins") {
@@ -949,7 +1038,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (body.sessionId !== undefined && !session) return json({ error: "Session not found" }, 404);
       let cwd = session?.cwd ?? options.cwd;
       if (body.cwd !== undefined) {
-        const directory = validateCwdDirectory(body.cwd);
+        const directory = sessionDirectory(body.cwd);
         if (!directory.ok) return json({ error: directory.error }, 400);
         cwd = directory.cwd;
       }
@@ -958,7 +1047,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         return json({ command: name, output });
       } catch (error) {
         const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
-        return json({ error: error instanceof Error ? error.message : String(error) },
+        return json({ error: redactText(toSafeError(error).message,getRedactionValues()) },
           typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500);
       }
     }
@@ -1005,7 +1094,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             kernel.on("plugin:error", (p) => push("plugin:error", p)),
             runManager.on("run:start", (p) => push("run:start", p)),
             runManager.on("run:end", (p) => push("run:end", p)),
-            runManager.on("queue:updated", (p) => push("queue:updated", p)),
+            runManager.on("queue:updated", (p) => push("queue:updated", {...p,queue:redactQueue(p.queue,getRedactionValues())})),
           ];
           const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 15000);
           const close = () => {

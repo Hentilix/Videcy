@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
+import { BoardModal } from "./BoardModal";
 import { SettingsModal } from "./SettingsModal";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
@@ -10,6 +11,7 @@ import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, 
 import {
   isCompletedReply,
   type AgentPreset,
+  type LeadService,
   type CompactSessionOptions,
   type PublicSettingsSnapshot,
   type GeneralSettings,
@@ -276,6 +278,89 @@ const compareSessions = (a: SessionRecord, b: SessionRecord) =>
 
 type SettingsResource = "memories" | "hooks";
 type SettingsSection = Exclude<keyof PublicSettingsSnapshot, "general">;
+
+function WorkersBar({session, runs, revision, onSelect, onCreated}: {
+  revision: number;
+  session: SessionRecord;
+  runs: Record<string,SessionRunState>;
+  onSelect(id:string): void;
+  onCreated(): void;
+}) {
+  const [summary,setSummary] = useState<ReturnType<LeadService["listWorkers"]>>();
+  const [expanded,setExpanded] = useState(false);
+  const [prompt,setPrompt] = useState("");
+  const [role,setRole] = useState("");
+  const [isolated,setIsolated] = useState(false);
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState("");
+  const path = "/api/sessions/"+encodeURIComponent(session.id)+"/workers";
+  useEffect(()=>{
+    if (session.parentSessionId) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    async function load() {
+      const res = await fetch(path,{signal});
+      if (res.status === 404) return;
+      if (!res.ok) throw new Error(await readApiError(res,"读取 Worker 失败"));
+      const data = await res.json();
+      if (!signal.aborted) setSummary(data);
+    }
+    load().catch(error=>{if (!signal.aborted) console.warn("Workers",error);});
+    return ()=>controller.abort();
+  },[session.parentSessionId,path,runs,revision]);
+
+  async function spawn() {
+    setBusy(true);
+    setError("");
+    try {
+      await api(path,{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({prompt,role:role.trim() || undefined,isolated})});
+      setExpanded(false);
+      setPrompt("");
+      setRole("");
+      setIsolated(false);
+      onCreated();
+    } catch (error) {
+      setError(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (session.parentSessionId) return <div className="worker-origin">
+    <strong>Worker · {session.workerRole || session.title}</strong>
+    {session.isolated && <span className="session-worker-tag">隔离盲审</span>}
+    <button className="btn" data-action="open-lead-session" onClick={()=>onSelect(session.parentSessionId!)}>返回 Lead</button>
+  </div>;
+
+  return <div className="workers-bar">
+    <strong>Workers ({summary?.workers.length ?? 0}/{summary?.maxWorkers ?? 8})</strong>
+    {summary?.workers.map(w=>{
+      const live = runs[w.session.id];
+      const status = live?.running ? "running" : w.status;
+      const queued = live?.queue.length ?? w.queueLength;
+      return <div key={w.session.id} data-worker-id={w.session.id} data-status={status}>
+        <button className="btn" data-action="open-worker" title={w.lastError || w.lastAssistantPreview || w.session.title}
+          onClick={()=>onSelect(w.session.id)}>
+          {status==="running" && <span className="session-run-dot"/>}
+          {w.session.workerRole || w.session.title} · {status}{queued>0 && " +"+queued}{w.session.isolated && " · 盲审"}
+        </button>
+      </div>;
+    })}
+    <button className="btn" data-action="new-worker" aria-expanded={expanded} disabled={!expanded && !summary?.canSpawn}
+      onClick={()=>setExpanded(!expanded)}>{expanded ? "收起表单" : "+ 新建 Worker"}</button>
+    {expanded && <div className="worker-form">
+      <input autoFocus name="prompt" aria-label="Worker 任务" maxLength={32000} placeholder="派发任务" value={prompt}
+        onChange={e=>setPrompt(e.target.value)} />
+      <input name="role" aria-label="Worker 角色" maxLength={64} placeholder="角色（可选）" value={role}
+        onChange={e=>setRole(e.target.value)} />
+      <label><input type="checkbox" name="isolated" checked={isolated} onChange={e=>setIsolated(e.target.checked)} /> 隔离盲审</label>
+      <button className="btn btn-primary" data-action="spawn-worker" disabled={busy || !prompt.trim() || !summary?.canSpawn}
+        onClick={()=>void spawn()}>创建 Worker</button>
+      {error && <span role="alert">{error}</span>}
+    </div>}
+  </div>;
+}
 
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
@@ -962,12 +1047,14 @@ export function App() {
     );
   }
 
+  const [workerRevision,setWorkerRevision] = useState(0);
   const handleDeleteSession = async (id: string) => {
     if (rowBusy(id)) return;
     setChangingSession(true);
     setChatError(null);
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (sessions.find(s=>s.id===id)?.parentSessionId) setWorkerRevision(n=>n+1);
       updateDraft(id, "");
       updatePreset(id, "");
       setSideChats(previous => {
@@ -1626,6 +1713,28 @@ export function App() {
   }, [inspectId, inspectorRevision, resourceVersions, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [boardOpen, setBoardOpen] = useState(false);
+  const [boardRevision, setBoardRevision] = useState(0);
+  const boardWrites = useRef<Promise<unknown>>(Promise.resolve());
+  function writeBoard(method: string, path: string, body?: object) {
+    const write = async () => {
+      const response = await api("/api/board/cards" + path, {
+        method, headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
+      });
+      const data: {session?: SessionRecord} = await response.json();
+      setBoardRevision(n => n+1);
+      return data;
+    };
+    // Each dialog handles its own failure. A rejected request must not block the next write.
+    const pending = boardWrites.current.then(write, write);
+    boardWrites.current = pending;
+    return pending;
+  }
+  function openBoard() {
+    setPaletteOpen(false);
+    setSettingsOpen(false);
+    setBoardOpen(true);
+  }
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -1660,6 +1769,12 @@ export function App() {
         setSettingsOpen(false);
         return;
       }
+      if (boardOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setBoardOpen(false);
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
       if (!e.altKey && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
         e.preventDefault();
@@ -1679,7 +1794,12 @@ export function App() {
         return;
       }
       if (e.altKey) return;
-      if (!e.shiftKey && key === "k") {
+      if (e.shiftKey && (key === "k" || e.code === "KeyK")) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen(false);
+        setBoardOpen(open => !open);
+      } else if (!e.shiftKey && key === "k") {
         e.preventDefault();
         setPaletteOpen(open => !open);
       } else if (!e.shiftKey && key === "b") {
@@ -1704,7 +1824,7 @@ export function App() {
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, settingsOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  }, [paletteOpen, settingsOpen, boardOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -1781,7 +1901,7 @@ export function App() {
     return Array.isArray(data.hits) ? data.hits : [];
   }, []);
 
-  const selectSearchHit = useCallback(async (hit: SessionSearchHit) => {
+  const selectSearchHit = useCallback(async (hit: Pick<SessionSearchHit,"sessionId"|"archivedAt">) => {
     if (sessionBusy) return;
     if (sessions.some(s => s.id === hit.sessionId)) {
       selectSession(hit.sessionId);
@@ -1802,6 +1922,18 @@ export function App() {
     await refreshSessions();
   }, [sessionBusy, sessions, selectSession, refreshSessions]);
 
+  async function openLinkedSession(id: string) {
+    if (sessions.some(s=>s.id===id)) return selectSession(id);
+    try {
+      const {sessions:all}: {sessions:SessionRecord[]} = await (await api("/api/sessions?archived=all")).json();
+      const linked = all.find(s=>s.id===id);
+      if (!linked) throw new Error("关联会话已删除");
+      await selectSearchHit({sessionId:id, archivedAt:linked.archivedAt});
+    } catch (error) {
+      reportError(error);
+    }
+  }
+
   const paletteItems: CommandPaletteItem[] = paletteOpen ? [
     {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
       onSelect:() => createSession()},
@@ -1817,6 +1949,7 @@ export function App() {
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
       onSelect:toggleSidebar},
+    {id:"action:board",group:"action",label:"任务看板 (Board)",keywords:"kanban board cards tasks dispatch 看板",badge:"⌘⇧K",onSelect:openBoard},
     {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:"⌘,",
       onSelect:() => setSettingsOpen(true)},
     {id:"action:theme",group:"action",label:theme === "dark" ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
@@ -1934,6 +2067,7 @@ export function App() {
                     {s.title}
                   </div>
                   <div className="session-sub">{s.backendId}</div>
+                  {s.parentSessionId && <span className="session-worker-tag">{s.workerRole || "Worker"}</span>}
                   {s.groupName && <span className="session-group-tag">{s.groupName}</span>}
                 </div>
                 {!!runsBySession[s.id]?.queue.length && (
@@ -2017,6 +2151,8 @@ export function App() {
             </select>
           </div>
           <div className="topbar-actions">
+            <button className="btn board-toggle" type="button" aria-haspopup="dialog" aria-expanded={boardOpen}
+              onClick={openBoard}>Board</button>
             <button className="btn sidebar-toggle" type="button" aria-pressed={!sidebarCollapsed}
               title="切换侧边栏 (⌘B)" onClick={toggleSidebar}>{sidebarCollapsed ? "☰" : "◧"}</button>
             <button className="btn settings-toggle" type="button" title="设置中心 (⌘,)" aria-haspopup="dialog"
@@ -2073,6 +2209,8 @@ export function App() {
                 )}
               </div>
             )}
+            {activeSession && <WorkersBar key={activeSession.id} session={activeSession} runs={runsBySession} revision={workerRevision}
+              onSelect={openLinkedSession} onCreated={()=>{void refreshRuns(); void refreshSessions();}} />}
             {branch && (
               <div className="branch-origin">
                 <span>{parentSession ? `分支自「${parentSession.title}」` : parentSession === null ? "原会话已删除" : "原会话待确认"} · 继承 {branch.inheritedCount} 条消息</span>
@@ -2550,6 +2688,9 @@ export function App() {
           if (file) void importSessionJson(file);
         }}
       />
+      <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
+        backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
+        onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
       <SettingsModal activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setSettingsOpen(false)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}

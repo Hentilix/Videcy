@@ -195,6 +195,9 @@ export interface SessionUpdatePatch {
 }
 
 export interface SessionRecord {
+  parentSessionId?: string;
+  workerRole?: string;
+  isolated?: boolean;
   archivedAt?: number;
   pinnedAt?: number;
   favorite?: boolean;
@@ -207,6 +210,104 @@ export interface SessionRecord {
   cwd: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export type WorkerRunState = "running" | "queued" | "idle" | "error";
+
+export interface WorkerSummary {
+  session: SessionRecord;
+  status: WorkerRunState;
+  activeRun: ActiveRunSummary | null;
+  queueLength: number;
+  messageCount: number;
+  lastAssistantPreview?: string;
+  lastError?: string;
+}
+
+export interface SpawnWorkerInput {
+  prompt: string;
+  title?: string;
+  role?: string;
+  backendId?: string;
+  model?: string;
+  presetId?: string;
+  cwd?: string;
+  isolated?: boolean;
+}
+
+export type WorkerRunDispatch =
+  | { kind: "started"; runId: string }
+  | { kind: "queued"; item: QueuedTurn; queueLength: number }
+  | { kind: "steered"; item: QueuedTurn; queueLength: number; cancelledRunId: string | null };
+
+export interface SpawnWorkerResult {
+  worker: SessionRecord;
+  run: Extract<WorkerRunDispatch, { kind: "started" | "queued" }>;
+}
+
+export interface WorkerReadResult {
+  worker: SessionRecord;
+  status: WorkerRunState;
+  activeRun: ActiveRunSummary | null;
+  queueLength: number;
+  messages: MessageRecord[];
+  latestReply?: string;
+}
+
+export interface LeadService {
+  readonly maxWorkersPerLead: number;
+  listWorkers(leadSessionId: string): { leadSessionId: string; maxWorkers: number; canSpawn: boolean; workers: WorkerSummary[] };
+  spawnWorker(leadSessionId: string, input: SpawnWorkerInput): SpawnWorkerResult;
+  sendToWorker(leadSessionId: string, workerId: string,
+    input: { prompt: string; backendId?: string; model?: string; presetId?: string; steer?: boolean }): WorkerRunDispatch;
+  readWorker(leadSessionId: string, workerId: string, options?: { limit?: number }): WorkerReadResult;
+}
+
+export type BoardCardStatus = "todo" | "in_progress" | "review" | "done";
+export type BoardCardPriority = "low" | "medium" | "high";
+
+export interface BoardCardRecord {
+  id: string;
+  title: string;
+  description: string;
+  status: BoardCardStatus;
+  priority: BoardCardPriority;
+  workspacePath: string;
+  sessionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BoardCardInput {
+  title: string;
+  description?: string;
+  status?: BoardCardStatus;
+  priority?: BoardCardPriority;
+  workspacePath?: string;
+  sessionId?: string | null;
+}
+
+export type BoardCardPatch = Partial<BoardCardInput>;
+
+export interface BoardCardListFilter {
+  status?: BoardCardStatus;
+  workspacePath?: string;
+}
+
+export interface BoardCardDispatchInput {
+  leadSessionId?: string;
+  role?: string;
+  isolated?: boolean;
+  backendId?: string;
+  model?: string;
+  presetId?: string;
+  prompt?: string;
+}
+
+export interface BoardCardDispatchResult {
+  card: BoardCardRecord;
+  session: SessionRecord;
+  run: SpawnWorkerResult["run"];
 }
 
 export interface AgentPreset {
@@ -624,6 +725,7 @@ export interface MemoryListFilter {
   limit?: number;
 }
 export interface MemoryService {
+  isIsolated(sessionId: string): boolean;
   list(filter?: MemoryListFilter): MemoryRecord[];
   create(input: Omit<MemoryInput, "title"> & { title?: string }): MemoryRecord;
   update(id: string, patch: MemoryPatch): MemoryRecord | null;

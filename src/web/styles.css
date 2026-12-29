@@ -1827,3 +1827,135 @@ textarea:disabled {
 .settings-card .settings-check input { width: auto; accent-color: var(--accent); }
 .settings-card [data-status] { color: var(--accent); }
 .settings-card :is([data-status="error"], [data-status="timed_out"]) { color: var(--err); }
+
+.workers-bar, .worker-origin, .worker-form, .board-modal > header, .board-editor,
+.board-card footer, .board-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.workers-bar, .worker-origin {
+  border-bottom: 1px solid var(--border);
+  padding: 6px 20px;
+  font-size: 12px;
+  color: var(--muted);
+  max-height: 25vh;
+  overflow: auto;
+  flex-shrink: 0;
+}
+.worker-origin { background: var(--accent-dim); }
+.worker-form { flex-basis: 100%; }
+.worker-form input[name="prompt"] { flex: 1 1 180px; }
+.worker-form input[name="role"] { width: 120px; }
+.workers-bar [data-worker-id] { min-width: 0; }
+.workers-bar .btn, .worker-origin .btn, .board-card .btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: 100%;
+}
+.workers-bar [data-action="open-worker"] {
+  max-width: min(240px, 100%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workers-bar .session-run-dot, .board-card .session-run-dot { display: inline-block; }
+.session-worker-tag, .board-meta [data-priority] {
+  display: inline-block;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.board-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 2vw;
+  background: #0009;
+}
+.board-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1400px,100%);
+  min-width: 0;
+  height: 90dvh;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: 0 22px 80px #0005;
+  overflow: auto;
+  outline: none;
+  font-size: 13px;
+}
+.board-modal > header, .board-editor {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.board-modal > header strong { font-size: 17px; margin-right: auto; }
+.board-modal label, .worker-form label { display: flex; gap: 4px; align-items: center; }
+.board-modal input[type="checkbox"], .worker-form input[type="checkbox"] { accent-color: var(--accent); }
+.board-modal :is(select,input:not([type="checkbox"]),textarea), .worker-form input:not([type="checkbox"]) {
+  min-width: 0;
+  max-width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  padding: 6px 8px;
+}
+.board-editor input { flex: 1 1 240px; }
+.board-editor textarea { flex: 1 1 75%; resize: vertical; }
+.board-columns {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 12px;
+  padding: 16px;
+  flex: 1;
+  min-height: 0;
+}
+.board-columns section {
+  padding: 0 10px 10px;
+  background: var(--bg);
+  border-radius: 10px;
+  overflow-y: auto;
+}
+.board-columns h3 {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  margin: 0;
+  padding: 14px 4px;
+  font-size: 14px;
+}
+.board-columns h3 span { margin-left: 5px; color: var(--muted); font-weight: 400; }
+.board-card {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  overflow-wrap: anywhere;
+}
+.board-card + .board-card { margin-top: 10px; }
+.board-card strong { display: block; margin: 10px 0; font-size: 14px; }
+.board-card p { white-space: pre-wrap; max-height: 12em; overflow: auto; line-height: 1.5; color: var(--muted); }
+.board-card footer { margin-top: 12px; gap: 5px; }
+.board-card footer select { flex: 1; font-size: 12px; }
+.board-meta { justify-content: space-between; color: var(--muted); font-size: 12px; }
+.board-meta [data-priority="low"] { color: var(--muted); background: var(--bg); }
+.board-meta [data-priority="high"], .workers-bar [data-status="error"] .btn,
+.worker-form [role="alert"], .board-modal [role="alert"] { color: var(--err); }
+.board-modal [role="alert"] { padding: 10px 18px; }
+@media (max-width: 1050px) {
+  .board-columns { grid-template-columns: repeat(2,minmax(0,1fr)); min-height: auto; }
+  .board-columns section { overflow: visible; }
+}
+@media (max-width: 600px) {
+  .board-columns { grid-template-columns: minmax(0,1fr); padding: 8px; }
+  .board-modal > header, .board-editor, .workers-bar, .worker-origin { padding: 8px; }
+}

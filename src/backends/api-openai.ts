@@ -1,6 +1,6 @@
 import { contextHistory } from "../core/context";
 import { normalizeProviderBaseUrl } from "../core/settings";
-import { createDeltaRedactor, redactText, snapshotToolInput } from "../core/redaction";
+import { createDeltaRedactor, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
 import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
 export interface OpenAiCompatConfig extends ProviderDescriptor {
@@ -126,7 +126,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         // Revisit earlier rounds when a tool has added credentials during this turn.
         refresh();
         for (const message of messages) {
-          if (message.content) message.content = redact(message.content);
+          if (message.content) message.content = message.role === "tool" ? redactToolOutput(message.content,secrets) : redact(message.content);
           if (message.role === "tool") message.tool_call_id = redact(message.tool_call_id);
           if (message.role !== "assistant") continue;
           if (message.reasoning_content) message.reasoning_content = redact(message.reasoning_content);
@@ -363,7 +363,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             : { output: `Unknown tool: ${tc.name}`, isError: true };
 
           refresh();
-          const output = redact(result.output);
+          const output = redactToolOutput(result.output,secrets);
           emit({
             type: "tool_result",
             id: tc.id,

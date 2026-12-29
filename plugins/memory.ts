@@ -67,7 +67,9 @@ const plugin: VidecyPlugin = {
     const remember: SlashCommand = {
       name: "remember",
       description: usage,
-      run(args, { cwd }) {
+      run(args, { cwd, sessionId }) {
+        if (service().isIsolated(sessionId))
+          throw Object.assign(new Error("隔离上下文禁止访问长期记忆"), { status: 400 });
         const words = args.trim().split(/\s+/);
         let pinned = false,
           global = false;

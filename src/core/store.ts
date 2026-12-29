@@ -1,12 +1,16 @@
-import type { HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
+import type { BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
+import { redactText } from "./redaction";
+import { redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
 
+type CardData = Omit<BoardCardRecord,"id"|"createdAt"|"updatedAt">;
+const CARD_SELECT = `SELECT id,title,description,status,priority,workspace_path AS workspacePath,
+  session_id AS sessionId,created_at AS createdAt,updated_at AS updatedAt FROM board_cards`;
 type MemoryData = Omit<MemoryRecord,"id"|"createdAt"|"updatedAt">;
 type HookData = Omit<LifecycleHookRecord,"id"|"createdAt"|"updatedAt">;
 type MemoryRow = Omit<MemoryRecord,"tags"|"pinned"> & {tags:string; pinned:number};
@@ -100,6 +104,9 @@ interface SearchHitRow {
 }
 
 interface SessionRow {
+  parent_session_id: string | null;
+  worker_role: string | null;
+  isolated: number;
   archived_at: number | null;
   pinned_at: number | null;
   favorite: number | null;
@@ -174,6 +181,9 @@ export class SessionStore {
         archived_at INTEGER,
         group_name TEXT,
         pinned_at INTEGER,
+        parent_session_id TEXT,
+        worker_role TEXT,
+        isolated INTEGER NOT NULL DEFAULT 0,
         favorite INTEGER NOT NULL DEFAULT 0
       );
     `);
@@ -181,9 +191,26 @@ export class SessionStore {
     if (!columns.includes("archived_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN archived_at INTEGER");
     if (!columns.includes("group_name")) this.db.exec("ALTER TABLE sessions ADD COLUMN group_name TEXT");
     if (!columns.includes("pinned_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER");
+    if (!columns.includes("parent_session_id")) this.db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT");
+    if (!columns.includes("worker_role")) this.db.exec("ALTER TABLE sessions ADD COLUMN worker_role TEXT");
+    if (!columns.includes("isolated")) this.db.exec("ALTER TABLE sessions ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0");
     if (!columns.includes("favorite")) this.db.exec("ALTER TABLE sessions ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0");
 
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+      CREATE TABLE IF NOT EXISTS board_cards (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'todo',
+        priority TEXT NOT NULL DEFAULT 'medium',
+        workspace_path TEXT NOT NULL,
+        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_board_cards_status ON board_cards(status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_board_cards_workspace ON board_cards(workspace_path, status);
       CREATE TABLE IF NOT EXISTS branches (
         session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         parent_id TEXT NOT NULL,
@@ -321,7 +348,55 @@ export class SessionStore {
       .map(row => ({...row,hookId:row.hookId ?? undefined,sessionId:row.sessionId ?? undefined,workspacePath:row.workspacePath ?? undefined}));
   }
 
+  listBoardCards({status}: {status?: BoardCardStatus} = {}): BoardCardRecord[] {
+    return this.db.query<BoardCardRecord, string[]>(
+      `${CARD_SELECT} ${status ? "WHERE status = ?" : ""} ORDER BY updated_at DESC, rowid DESC`
+    ).all(...(status ? [status] : []));
+  }
+
+  getBoardCard(id: string) {
+    return this.db.query<BoardCardRecord, [string]>(`${CARD_SELECT} WHERE id = ?`).get(id);
+  }
+
+  countBoardCards() {
+    return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM board_cards").get()!.n;
+  }
+
+  createBoardCard(data: CardData) {
+    const id = crypto.randomUUID(), now = Date.now();
+    this.db.query(`INSERT INTO board_cards
+      (id,title,description,status,priority,workspace_path,session_id,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(id,data.title,data.description,data.status,data.priority,
+        data.workspacePath,data.sessionId,now,now);
+    return this.getBoardCard(id)!;
+  }
+
+  updateBoardCard(id: string, data: CardData) {
+    this.db.query(`UPDATE board_cards SET title=?,description=?,status=?,priority=?,workspace_path=?,
+      session_id=?,updated_at=? WHERE id=?`).run(data.title,data.description,data.status,data.priority,
+        data.workspacePath,data.sessionId,Date.now(),id);
+    return this.getBoardCard(id);
+  }
+
+  deleteBoardCard(id: string) {
+    return this.db.query("DELETE FROM board_cards WHERE id=?").run(id).changes > 0;
+  }
+
+  listWorkers(parentSessionId: string) {
+    return this.db.query<SessionRow,[string]>(
+      `${SESSION_QUERY} WHERE s.parent_session_id = ? ORDER BY s.created_at ASC, s.rowid ASC`
+    ).all(parentSessionId).map(this.mapSession);
+  }
+
+  countWorkers(parentSessionId: string) {
+    return this.db.query<{n:number}, [string]>("SELECT COUNT(*) AS n FROM sessions WHERE parent_session_id=?")
+      .get(parentSessionId)!.n;
+  }
+
   createSession(input: {
+    parentSessionId?: string;
+    workerRole?: string;
+    isolated?: boolean;
     title?: string;
     groupName?: string;
     backendId: string;
@@ -331,6 +406,9 @@ export class SessionStore {
     const now = Date.now();
     const record: SessionRecord = {
       id: crypto.randomUUID(),
+      parentSessionId: input.parentSessionId,
+      workerRole: input.workerRole,
+      isolated: input.isolated || undefined,
       title: input.title?.trim() || "New Session",
       backendId: input.backendId,
       model: input.model,
@@ -341,8 +419,8 @@ export class SessionStore {
     };
     this.db
       .query(
-        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -353,6 +431,9 @@ export class SessionStore {
         record.createdAt,
         record.updatedAt,
         record.groupName ?? null,
+        record.parentSessionId ?? null,
+        record.workerRole ?? null,
+        record.isolated ? 1 : 0,
       );
     return record;
   }
@@ -372,7 +453,13 @@ export class SessionStore {
     return matches.map(this.mapSession);
   }
 
-  searchSessions(options: SessionSearchOptions): SessionSearchHit[] {
+  firstUserPrompt(id: string) {
+    return this.db.query<{content:string},[string]>(
+      "SELECT content FROM messages WHERE session_id=? AND role='user' ORDER BY created_at,rowid LIMIT 1"
+    ).get(id)?.content;
+  }
+
+  searchSessions(options: SessionSearchOptions, values: readonly string[] = []): SessionSearchHit[] {
     const q = options.q.trim();
     if (!q) return [];
     const archived = options.archived ?? "all";
@@ -444,19 +531,22 @@ export class SessionStore {
       LIMIT ?
     `).all(...params);
 
-    return rows.map((row): SessionSearchHit => ({
-      sessionId: row.session_id,
-      sessionTitle: row.session_title,
-      backendId: row.backend_id,
-      cwd: row.cwd,
-      groupName: row.group_name ?? undefined,
-      archivedAt: row.archived_at ?? undefined,
-      matchKind: row.match_kind,
-      messageId: row.message_id ?? undefined,
-      role: row.role ?? undefined,
-      snippet: buildSearchSnippet(row.match_text, q),
-      matchedAt: row.matched_at,
-    }));
+    return rows.map((row): SessionSearchHit => {
+      const title = redactSessionTitle(row.session_title,values,values.length ? this.firstUserPrompt(row.session_id) : undefined);
+      return {
+        sessionId: row.session_id,
+        sessionTitle: title,
+        backendId: redactText(row.backend_id,values),
+        cwd: redactText(row.cwd,values),
+        groupName: row.group_name ? redactText(row.group_name,values) : undefined,
+        archivedAt: row.archived_at ?? undefined,
+        matchKind: row.match_kind,
+        messageId: row.message_id ?? undefined,
+        role: row.role ?? undefined,
+        snippet: buildSearchSnippet(row.match_kind === "title" ? title : redactHistoryText(row.match_text,values), q),
+        matchedAt: row.matched_at,
+      };
+    });
   }
 
   listGroups(archived: SessionArchiveFilter = "active"): string[] {
@@ -671,12 +761,26 @@ export class SessionStore {
     return record;
   }
 
-  listMessages(sessionId: string): MessageRecord[] {
-    const rows = this.db
-      .query<MessageRow, [string]>(
-        `SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(sessionId);
+  workerActivity(sessionId: string) {
+    const {count} = this.db.query<{count:number},[string]>(
+      "SELECT count(*) AS count FROM messages WHERE session_id=?"
+    ).get(sessionId)!;
+    const latest = this.db.query<Pick<MessageRow,"content"|"meta_json">,[string]>(
+      `SELECT content,meta_json FROM messages WHERE session_id=? AND role='assistant'
+       ORDER BY created_at DESC,rowid DESC LIMIT 1`
+    ).get(sessionId);
+    const error = latest && parseMessageMeta(latest.meta_json)?.error;
+    return {messageCount:count,latestReply:latest?.content,lastError:typeof error==="string" ? error : undefined};
+  }
+
+  listMessages(sessionId: string, limit?: number): MessageRecord[] {
+    const rows = limit === undefined
+      ? this.db.query<MessageRow,[string]>(
+          "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC"
+        ).all(sessionId)
+      : this.db.query<MessageRow,[string,number]>(
+          "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        ).all(sessionId,limit).reverse();
     return rows.map((row) => ({
       id: row.id,
       sessionId: row.session_id,
@@ -754,6 +858,9 @@ export class SessionStore {
   private mapSession(row: SessionRow): SessionRecord {
     return {
       id: row.id,
+      parentSessionId: row.parent_session_id ?? undefined,
+      workerRole: row.worker_role ?? undefined,
+      isolated: row.isolated ? true : undefined,
       branch: row.parent_id ? {
         parentId: row.parent_id, messageId: row.message_id, inheritedCount: row.inherited_count,
       } : undefined,

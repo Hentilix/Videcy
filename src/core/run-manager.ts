@@ -1,7 +1,7 @@
-import { redactText, redactToolFields, snapshotToolInput } from "./redaction";
+import { createDeltaRedactor, redactText, redactToolFields, snapshotToolInput } from "./redaction";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { HookRunner } from "./hooks";
-import { initialSessionTitle, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
+import { boundedRedactedText, initialSessionTitle, redactMessage, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
 import type { VidecyKernel } from "./kernel";
 import type { SessionStore } from "./store";
 import type {
@@ -30,7 +30,9 @@ interface ActiveRun {
   summary: ActiveRunSummary;
   abortController: AbortController;
   events: RunStreamEvent[];
-  subscribers: Set<{ send: (data: Uint8Array) => void; close: () => void }>;
+  subscribers: Set<{ send: (event: RunStreamEvent) => void; close: () => void }>;
+  secrets: Set<string>;
+  getRedactionValues?: () => readonly string[];
   finished: boolean;
   done: Promise<void>;
 }
@@ -38,9 +40,16 @@ interface ActiveRun {
 const encoder = new TextEncoder();
 const encode = (event: RunStreamEvent) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
 
+function refreshSecrets(run: ActiveRun) {
+  for (const value of run.getRedactionValues?.() ?? []) run.secrets.add(value);
+}
+
 function broadcast(run: ActiveRun, event: RunStreamEvent) {
+  refreshSecrets(run);
   if (event.type === "status") run.summary.statusLine = event.message;
   if (event.type === "source") {
+    event = {...event,backendId:redactText(event.backendId,run.secrets),
+      model:event.model && redactText(event.model,run.secrets)};
     run.summary.backendId = event.backendId;
     run.summary.model = event.model;
   }
@@ -50,18 +59,64 @@ function broadcast(run: ActiveRun, event: RunStreamEvent) {
   } else {
     run.events.push({ ...event });
   }
-  const data = encode(event);
-  for (const subscriber of run.subscribers) subscriber.send(data);
+  for (const subscriber of run.subscribers) subscriber.send(event);
+}
+
+export function redactQueue(queue: QueuedTurn[], values: readonly string[]) {
+  if (!values.length) return queue;
+  return queue.map(item=>({...item,backendId:redactText(item.backendId,values),prompt:redactText(item.prompt,values),
+    model:item.model && redactText(item.model,values)}));
+}
+
+// Replay and live deltas share a buffer per subscriber. A secret may span their boundary.
+function subscriberOutput(secrets: Set<string>, send: (data: Uint8Array) => void) {
+  const deltas = createDeltaRedactor(secrets,(type,text)=>send(encode({type,text})));
+  function write(event: RunStreamEvent) {
+    if (!secrets.size) return send(encode(event));
+    const values = [...secrets];
+    switch (event.type) {
+      case "user_message":
+      case "assistant_message":
+        send(encode({...event,message:redactMessage(event.message,values)}));
+        break;
+      case "text_delta":
+      case "thinking_delta":
+        deltas.write(event.type,event.text);
+        break;
+      case "status":
+      case "error":
+        send(encode({...event,message:redactText(event.message,values)}));
+        break;
+      case "tool_call":
+      case "tool_result":
+        send(encode(redactToolFields(event,values)));
+        break;
+      case "source":
+        send(encode({...event,backendId:redactText(event.backendId,values),
+          model:event.model && redactText(event.model,values)}));
+        break;
+      case "done":
+        deltas.flush();
+        send(encode({...event,finishReason:event.finishReason && redactText(event.finishReason,values)}));
+        break;
+      case "usage":
+        send(encode(snapshotToolInput(event,values) as RunStreamEvent));
+    }
+  }
+  return {write,flush:deltas.flush};
 }
 
 function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
+  refreshSecrets(run);
   let detach: () => void;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      const output = subscriberOutput(run.secrets,data=>controller.enqueue(data));
       const subscriber = {
-        send: (data: Uint8Array) => controller.enqueue(data),
+        send: output.write,
         close: () => {
           detach();
+          if (run.finished) output.flush();
           controller.close();
         },
       };
@@ -69,7 +124,7 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
         run.subscribers.delete(subscriber);
         signal?.removeEventListener("abort", subscriber.close);
       };
-      for (const event of run.events) subscriber.send(encode(event));
+      for (const event of run.events) subscriber.send(event);
       if (run.finished || signal?.aborted) return subscriber.close();
       run.subscribers.add(subscriber);
       signal?.addEventListener("abort", subscriber.close, { once: true });
@@ -131,10 +186,15 @@ export class RunManager {
   getSessionRun(sessionId: string): SessionRunSnapshot | null {
     const run = this.activeRuns.get(sessionId);
     if (!run && !this.store.getSession(sessionId)) return null;
-    return {
-      sessionId, running: !!run, activeRun: run ? { ...run.summary } : null,
-      queue: this.queues.get(sessionId)?.map(item => ({ ...item })) ?? [],
-    };
+    const values = this.options.getRedactionValues?.() ?? [];
+    const activeRun = run ? { ...run.summary } : null;
+    if (activeRun && values.length) {
+      activeRun.backendId = redactText(activeRun.backendId,values);
+      activeRun.statusLine = redactText(activeRun.statusLine,values);
+      if (activeRun.model) activeRun.model = redactText(activeRun.model,values);
+    }
+    const queue = this.queues.get(sessionId) ?? [];
+    return {sessionId, running:!!run, activeRun, queue:values.length ? redactQueue(queue,values) : queue.map(item=>({...item}))};
   }
 
   private validate(input: RunSubmitInput) {
@@ -142,22 +202,41 @@ export class RunManager {
     if (!session) return { status: 404, error: "Session not found" } as const;
     let prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     // Protect the queue, SSE replay, session title and user message before any of them see the command.
-    const remember = /^\/remember(?=\s|$)/i.exec(prompt);
-    if (remember && this.options.getRedactionValues) {
-      prompt = remember[0] + redactText(prompt.slice(remember[0].length), this.options.getRedactionValues());
+    const command = /^\/(?:remember|lead)(?=\s|$)/i.exec(prompt);
+    const values = this.options.getRedactionValues?.() ?? [];
+    if (command?.[0].toLowerCase() === "/lead") {
+      // Process only the option prefix. The task itself can contain literal "--role" text.
+      const option = /\s+--(?:isolated(?=\s|$)|(role|backend)\s+(?!--)(\S+))/y;
+      option.lastIndex = command[0].length;
+      let match;
+      while ((match = option.exec(prompt))) {
+        if (match[1] !== "role") continue;
+        const role = match[2];
+        if (role.length > 64) return {status:400,error:"无效的 role"} as const;
+        const safe = boundedRedactedText(redactText(role,values),64);
+        const end = option.lastIndex;
+        prompt = prompt.slice(0,end-role.length)+safe+prompt.slice(end);
+        option.lastIndex = end-role.length+safe.length;
+      }
+    }
+    if (values.length) {
+      const prefix = command?.[0] ?? "";
+      prompt = prefix + redactText(prompt.slice(prefix.length),values);
     }
     if (!prompt) return { status: 400, error: "Prompt is required" } as const;
     if (input.model !== undefined && typeof input.model !== "string") {
       return { status: 400, error: "Invalid model" } as const;
     }
     const backendId = input.backendId === undefined ? session.backendId : input.backendId;
+    if (typeof backendId !== "string" || redactText(backendId,values) !== backendId)
+      return {status:400,error:"无效的 backendId 或包含密钥"} as const;
     if (!this.kernel.getBackend(backendId)) return { status: 400, error: "后端已卸载" } as const;
     const preset = this.kernel.listPresets().find(p => p.id === input.presetId);
     if (input.presetId !== undefined && (!preset || (preset.backendId && preset.backendId !== backendId))) {
       return { status: 400, error: "预设已卸载或与此订阅不兼容，请重新选择" } as const;
     }
     const model = "model" in input ? input.model : backendId === session.backendId ? session.model : undefined;
-    return { session, prompt, backendId, model, preset };
+    return { session, prompt, backendId, model:model && redactText(model,values), preset };
   }
 
   submit(input: RunSubmitInput, reqSignal?: AbortSignal): SubmitRunResult {
@@ -241,6 +320,7 @@ export class RunManager {
     const run: ActiveRun = {
       summary: { ...start, cancelling: false, statusLine: "" },
       abortController: new AbortController(), events: [], subscribers: new Set(),
+      secrets:new Set(), getRedactionValues:this.options.getRedactionValues,
       finished: false, done: done.promise,
     };
     this.activeRuns.set(sessionId, run);
@@ -262,8 +342,11 @@ export class RunManager {
         this.store.updateSession(sessionId, { backendId, model });
       }
       const history = resolveCompactedHistory(this.store.listMessages(sessionId));
+      refreshSecrets(run);
+      const effectiveModel = preset?.model ?? model;
       const message = this.store.appendMessage({
-        sessionId, role: "user", content: prompt, backendId, model: preset?.model ?? model,
+        sessionId, role: "user", content: prompt, backendId,
+        model: effectiveModel && redactText(effectiveModel,run.secrets),
         meta: preset ? { presetId: preset.id } : undefined,
       });
       if (session.title === "New Session") {
@@ -278,20 +361,17 @@ export class RunManager {
         broadcast(run, {type:"done",finishReason});
         return;
       }
-      const memories = this.store.listMemories();
+      const memories = session.isolated ? [] : this.store.listMemories();
       const values = getRedactionValues?.() ?? [];
-      const safeHistory = values.length ? history.map(m => ({
-        ...m, content:redactText(m.content,values),
-        ...(m.meta && {meta:snapshotToolInput(m.meta,values) as typeof m.meta}),
-      })) : history;
+      const safeHistory = values.length ? history.map(m=>redactMessage(m,values)) : history;
       const {systemPrompt} = resolveSessionSystemPrompt({systemPrompt:preset?.instructions ?? "",query:prompt,
-        workspacePath:session.cwd,memories,redactionValues:values});
+        workspacePath:session.cwd,isolated:session.isolated,memories,redactionValues:values});
       const injected = extra && redactText(extra.injectedPrompt,values);
       const result = await this.kernel.runTurn({
         sessionId, prompt, history:safeHistory, branch: session.branch, presetId: preset?.id,
         systemPrompt: [systemPrompt,injected].filter(Boolean).join("\n\n"), cwd: session.cwd,
-        backendId, model: preset?.model ?? model, signal,
-      }, event => broadcast(run, event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
+        backendId, model: effectiveModel && redactText(effectiveModel,values), signal,
+      }, event => broadcast(run,event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
         const turn = {sessionId, userMessageId: message.id, active: true};
         try {
           await this.turnContext.run(turn, invoke);
@@ -300,16 +380,19 @@ export class RunManager {
           turn.active = false;
         }
       } : undefined);
-      error = result.error;
+      // A hook or a tool may have registered a secret since the source event.
+      refreshSecrets(run);
+      const latest = [...run.secrets];
+      error = result.error && redactText(result.error,latest);
       finishReason = signal.aborted ? "aborted" : result.finishReason;
-      const { assistantText, thinking, usage, durationMs } = result;
-      // A tool or plugin may register a new secret after the original event was emitted.
-      const latest = result.toolCalls?.length ? getRedactionValues?.() ?? [] : [];
+      const { usage, durationMs } = result;
+      const assistantText = redactText(result.assistantText,latest);
+      const thinking = result.thinking && redactText(result.thinking,latest);
       const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
-      if (assistantText.trim() || thinking?.trim() || toolCalls?.length) {
+      if (assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
         const reply = this.store.appendMessage({
-          sessionId, role: "assistant", content: assistantText, backendId: result.backendId,
-          model: result.model, meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
+          sessionId, role: "assistant", content: assistantText, backendId: redactText(result.backendId,latest),
+          model: result.model && redactText(result.model,latest), meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
         });
         broadcast(run, { type: "assistant_message", message: reply });
       }
@@ -318,7 +401,7 @@ export class RunManager {
         await hookRunner.trigger("after_run",ctx);
       }
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : String(cause);
+      error = redactText(cause instanceof Error ? cause.message : String(cause),run.secrets);
       finishReason = "error";
       broadcast(run, { type: "error", message: error });
       broadcast(run, { type: "done", finishReason });
