@@ -8,6 +8,7 @@
     "dev": "bun run src/server/index.ts",
     "dev:web": "vite --port 5173",
     "build": "vite build",
+    "build:exe": "bun run build && cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags=\"-s -w -H=windowsgui\" -o ../dist/Videcy.exe .",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

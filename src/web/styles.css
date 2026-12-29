@@ -11,6 +11,19 @@
   --err: #ff6b7a;
 }
 
+:root[data-theme="light"] {
+  --bg: #f6f8fb;
+  --panel: #ffffff;
+  --panel-2: #eef2f8;
+  --border: #d5dce8;
+  --text: #161b26;
+  --muted: #5a657d;
+  --accent: #3b5bfd;
+  --accent-dim: rgba(59, 91, 253, 0.12);
+  --ok: #129c6e;
+  --err: #d93848;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -32,6 +45,24 @@ body,
   display: grid;
   grid-template-columns: 270px 1fr;
   height: 100vh;
+}
+
+.layout.sidebar-collapsed {
+  grid-template-columns: 1fr;
+}
+
+.layout.sidebar-collapsed .sidebar {
+  display: none;
+}
+
+.session-pin-badge,
+.session-fav-badge {
+  margin-right: 4px;
+  font-size: 11px;
+}
+
+.session-fav-badge {
+  color: #f5b942;
 }
 
 .sidebar {

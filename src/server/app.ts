@@ -263,7 +263,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
       const q = url.searchParams.get("q") ?? undefined;
       const group = url.searchParams.get("group") ?? undefined;
-      return json({sessions: store.listSessions({q, archived, group}), groups: store.listGroups(archived)});
+      const rawFavorite = url.searchParams.get("favorite");
+      const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
+      return json({sessions: store.listSessions({q, archived, group, favorite}), groups: store.listGroups(archived)});
     }
 
     if (method === "GET" && pathname === "/api/sessions/search") {
@@ -384,6 +386,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (body.archived !== undefined) {
           if (typeof body.archived !== "boolean") return json({error:"Invalid archived"}, 400);
           patch.archived = body.archived;
+        }
+        if (body.pinned !== undefined) {
+          if (typeof body.pinned !== "boolean") return json({error:"Invalid pinned"}, 400);
+          patch.pinned = body.pinned;
+        }
+        if (body.favorite !== undefined) {
+          if (typeof body.favorite !== "boolean") return json({error:"Invalid favorite"}, 400);
+          patch.favorite = body.favorite;
         }
         if (body.groupName !== undefined) {
           if (body.groupName !== null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);

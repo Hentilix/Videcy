@@ -31,6 +31,16 @@ import {
 
 const DRAFTS_STORAGE_KEY = "videcy:drafts";
 const PENDING_QUEUE_KEY = "videcy:pending-queue";
+const stashKey = (id: string) => `videcy:stash:${id}`;
+const THEME_STORAGE_KEY = "videcy:theme";
+
+function loadTheme(): "dark" | "light" {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
 
 function loadDrafts(key = DRAFTS_STORAGE_KEY): Record<string, string> {
   try {
@@ -46,12 +56,15 @@ function loadDrafts(key = DRAFTS_STORAGE_KEY): Record<string, string> {
   return {};
 }
 
-function saveDrafts(drafts: Record<string, string>, key = DRAFTS_STORAGE_KEY): void {
+function saveDrafts(drafts: Record<string, string>, key = DRAFTS_STORAGE_KEY, onError?: (error: unknown) => void): boolean {
   try {
     if (Object.keys(drafts).length) sessionStorage.setItem(key, JSON.stringify(drafts));
     else sessionStorage.removeItem(key);
+    return true;
   } catch (error) {
-    console.warn("Cannot persist session drafts", error);
+    if (onError) onError(error);
+    else console.warn("Cannot persist session drafts", error);
+    return false;
   }
 }
 
@@ -249,14 +262,18 @@ const MAX_MENTION_FILES = 5;
 const MAX_SINGLE_MENTION_BYTES = 32_768;
 const MAX_TOTAL_MENTION_BYTES = 65_536;
 
-const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:""};
+const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:"", favoriteOnly:false};
+const compareSessions = (a: SessionRecord, b: SessionRecord) =>
+  (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
+  const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [backends, setBackends] = useState<BackendInfo[] | null>(null);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [filters, setFilters] = useState(defaultFilters);
-  const {searchQuery, archivedFilter, groupFilter} = filters;
+  const {searchQuery, archivedFilter, groupFilter, favoriteOnly} = filters;
   const [sessionGroups, setSessionGroups] = useState<string[]>([]);
   const sessionPath = useRef("/api/sessions");
   const [edit, setEdit] = useState<{id: string; field: "title" | "groupName" | "cwd"; value: string} | null>(null);
@@ -286,8 +303,23 @@ export function App() {
 
   // Chat state
   const [drafts, setDrafts] = useState(loadDrafts);
+  const [stashedPrompt, setStashedPrompt] = useState("");
   const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
-  useLayoutEffect(() => saveDrafts(drafts), [drafts]);
+  useLayoutEffect(() => { saveDrafts(drafts); }, [drafts]);
+  useLayoutEffect(() => {
+    try {
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch { /* ignore in restricted environments */ }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme(prev => (prev === "dark" ? "light" : "dark"));
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed(prev => !prev);
+  }, []);
 
   function updateDraft(id: string, text: string) {
     setDrafts(previous => {
@@ -380,6 +412,7 @@ export function App() {
   const isActiveRunning = !!activeRun || !!reading;
   const locked = sessionBusy || isActiveRunning || (!!activeSessionId && sending.has(activeSessionId));
   const composerDisabled = sessionBusy || isLoadingMessages || messagesFailed || !activeSession;
+  const stashDisabled = composerDisabled || (!!activeSessionId && sending.has(activeSessionId));
   const backendMissing = !!activeSession && !!backends && !backends.some(b => b.id === activeSession.backendId);
   const sendDisabled = composerDisabled || !backends || backendMissing || (!!activeSessionId && sending.has(activeSessionId));
 
@@ -390,6 +423,47 @@ export function App() {
   }, [activeSessionId, selectedPresetId, preset, updatePreset]);
 
   const reportError = useCallback((error: unknown) => setChatError(errorText(error)), []);
+
+  useLayoutEffect(() => {
+    if (!activeSessionId) {
+      setStashedPrompt("");
+      return;
+    }
+    const key = stashKey(activeSessionId);
+    function syncStash(event?: StorageEvent) {
+      if (event && event.key !== key && event.key !== null) return;
+      try {
+        setStashedPrompt(localStorage.getItem(key) ?? "");
+      } catch (error) {
+        setStashedPrompt("");
+        reportError(error);
+      }
+    }
+    syncStash();
+    window.addEventListener("storage", syncStash);
+    return () => window.removeEventListener("storage", syncStash);
+  }, [activeSessionId, reportError]);
+
+  const toggleStash = useCallback((id: string) => {
+    if (stashDisabled) return;
+    const currentDraft = drafts[id] ?? "";
+    const key = stashKey(id);
+    let currentStash = "";
+    try {
+      currentStash = localStorage.getItem(key) ?? "";
+      if (currentStash && !saveDrafts({ ...drafts, [id]: currentStash }, DRAFTS_STORAGE_KEY, reportError)) return;
+      if (currentDraft) localStorage.setItem(key, currentDraft);
+      else if (currentStash) localStorage.removeItem(key);
+      else return;
+    } catch (error) {
+      // Restore the previous persisted input if the second storage operation failed.
+      if (currentStash) saveDrafts(drafts, DRAFTS_STORAGE_KEY, reportError);
+      reportError(error);
+      return;
+    }
+    updateDraft(id, currentStash);
+    setStashedPrompt(currentDraft);
+  }, [drafts, reportError, stashDisabled]);
 
   useEffect(() => {
     setParentLookup(undefined);
@@ -563,6 +637,7 @@ export function App() {
     if (next.searchQuery.trim()) params.set("q", next.searchQuery.trim());
     if (next.archivedFilter !== "active") params.set("archived", next.archivedFilter);
     if (next.groupFilter) params.set("group", next.groupFilter);
+    if (next.favoriteOnly) params.set("favorite", "1");
     sessionPath.current = "/api/sessions" + (params.size ? "?" + params : "");
     setFilters(next);
     setEdit(null);
@@ -579,7 +654,7 @@ export function App() {
       setSessions([session]);
       setSessionGroups([]);
     } else {
-      setSessions(previous => [session, ...previous.filter(s => s.id !== session.id)]);
+      setSessions(previous => [session, ...previous.filter(s => s.id !== session.id)].sort(compareSessions));
     }
     selectSession(session.id);
     await refreshSessions();
@@ -691,8 +766,10 @@ export function App() {
 
   const rowBusy = (id: string) => sessionBusy || runsBySession[id]?.running || sending.has(id) || reading === id;
 
+  const patchPendingRef = useRef(false);
   const patchSession = async (id: string, patch: SessionUpdatePatch) => {
-    if (rowBusy(id)) return;
+    if (patchPendingRef.current || rowBusy(id)) return;
+    patchPendingRef.current = true;
     setChangingSession(true);
     setChatError(null);
     try {
@@ -705,20 +782,23 @@ export function App() {
       setEdit(null);
       ++sessionsReqIdRef.current;
       const view = session.archivedAt === undefined ? "active" : "archived";
-      if (patch.archived !== undefined && view !== archivedFilter) {
+      if ((patch.archived !== undefined && view !== archivedFilter) || (patch.favorite === false && favoriteOnly)) {
         const remaining = sessions.filter(s => s.id !== id);
         setSessions(remaining);
         if (activeSessionIdRef.current === id) selectSession(remaining[0]?.id ?? null);
       } else {
-        setSessions(previous => previous.map(s => s.id === session.id ? session : s));
+        setSessions(previous => previous.map(s => s.id === session.id ? session : s).sort(compareSessions));
       }
       await refreshSessions();
     } catch (error) {
       reportError(error);
     } finally {
+      patchPendingRef.current = false;
       setChangingSession(false);
     }
   };
+  const patchSessionRef = useRef(patchSession);
+  useLayoutEffect(() => { patchSessionRef.current = patchSession; }, [patchSession]);
 
   function editForm(disabled: boolean) {
     if (!edit) return null;
@@ -760,6 +840,11 @@ export function App() {
       ++sessionsReqIdRef.current;
       setSessions(remaining);
       if (activeSessionId === id) selectSession(remaining[0]?.id ?? null);
+      try {
+        localStorage.removeItem(stashKey(id));
+      } catch (error) {
+        reportError(error);
+      }
       await refreshSessions();
     } catch (error) {
       reportError(error);
@@ -1343,24 +1428,40 @@ export function App() {
         setPaletteOpen(false);
         return;
       }
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-      if (!e.shiftKey && e.key.toLowerCase() === "k") {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (e.altKey && e.shiftKey && (key === "a" || key === "å" || e.code === "KeyA")) {
+        e.preventDefault();
+        toggleTheme();
+        return;
+      }
+      if (e.altKey) return;
+      if (!e.shiftKey && key === "k") {
         e.preventDefault();
         setPaletteOpen(open => !open);
-      } else if (e.shiftKey && e.key.toLowerCase() === "f") {
+      } else if (!e.shiftKey && key === "b") {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (!e.shiftKey && key === "s" && tab === "chat" && activeSessionId) {
+        e.preventDefault();
+        toggleStash(activeSessionId);
+      } else if (e.shiftKey && key === "f") {
         e.preventDefault();
         setPaletteOpen(true);
-      } else if (e.shiftKey && e.key.toLowerCase() === "i") {
+      } else if (e.shiftKey && key === "i") {
         e.preventDefault();
         toggleInspector();
-      } else if (e.shiftKey && e.key.toLowerCase() === "e") {
+      } else if (e.shiftKey && key === "e") {
         e.preventDefault();
         toggleArtifacts();
+      } else if (e.shiftKey && key === "p" && activeSession) {
+        e.preventDefault();
+        void patchSessionRef.current(activeSession.id, { favorite: !activeSession.favorite });
       }
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, toggleInspector, toggleArtifacts]);
+  }, [paletteOpen, toggleInspector, toggleArtifacts, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -1447,6 +1548,7 @@ export function App() {
       searchQuery: "",
       archivedFilter: (hit.archivedAt ? "archived" : "active") as "active" | "archived",
       groupFilter: "",
+      favoriteOnly: false,
     };
     const params = new URLSearchParams();
     if (nextFilters.archivedFilter !== "active") params.set("archived", nextFilters.archivedFilter);
@@ -1468,6 +1570,16 @@ export function App() {
       disabled:!activeSession,onSelect:toggleInspector},
     {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:"⌘⇧E",
       disabled:!activeSession,onSelect:toggleArtifacts},
+    {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
+      onSelect:toggleSidebar},
+    {id:"action:theme",group:"action",label:theme === "dark" ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
+      onSelect:toggleTheme},
+    {id:"action:pin",group:"action",label:activeSession?.pinnedAt ? "取消置顶当前会话" : "置顶当前会话",keywords:"pin sidebar",
+      disabled:!activeSession || rowBusy(activeSession.id),onSelect:() => { if (activeSession) return patchSession(activeSession.id, { pinned: !activeSession.pinnedAt }); }},
+    {id:"action:favorite",group:"action",label:activeSession?.favorite ? "取消收藏当前会话" : "收藏当前会话",keywords:"favorite star",badge:"⌘⇧P",
+      disabled:!activeSession || rowBusy(activeSession.id),onSelect:() => { if (activeSession) return patchSession(activeSession.id, { favorite: !activeSession.favorite }); }},
+    {id:"action:stash",group:"action",label:stashedPrompt && !prompt ? "恢复暂存草稿" : "暂存当前输入 (Stash)",keywords:"stash draft",badge:"⌘S",
+      disabled:stashDisabled || (!prompt && !stashedPrompt),onSelect:() => { if (activeSessionId) toggleStash(activeSessionId); }},
     {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
       disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSession(activeSession!.id, "md")},
     {id:"action:export-json",group:"action",label:"导出当前会话 JSON",keywords:"export json backup",
@@ -1524,7 +1636,7 @@ export function App() {
   };
 
   return (
-    <div className="layout">
+    <div className={`layout${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-title">
@@ -1548,6 +1660,11 @@ export function App() {
               {value === "active" ? "活跃" : "已归档"}
             </button>
           ))}
+          <button className="btn session-filter-tab" data-filter="favorite"
+            aria-pressed={favoriteOnly} disabled={sessionBusy}
+            onClick={() => changeFilters({...filters, favoriteOnly:!favoriteOnly})}>
+            ★ 收藏
+          </button>
           <select className="session-group-filter" aria-label="按分组筛选" value={groupFilter} disabled={sessionBusy}
             onChange={e => changeFilters({...filters, groupFilter:e.target.value})}>
             <option value="">全部分组</option>
@@ -1564,7 +1681,11 @@ export function App() {
                 aria-disabled={sessionBusy} onClick={() => !sessionBusy && selectSession(s.id)}>
                 {(runsBySession[s.id]?.running || reading === s.id) && <span className="session-run-dot" title="运行中" />}
                 <div className="session-meta">
-                  <div className="session-title">{s.title}</div>
+                  <div className="session-title">
+                    {s.pinnedAt !== undefined && <span className="session-pin-badge" title="已置顶">📌</span>}
+                    {s.favorite && <span className="session-fav-badge" title="已收藏">★</span>}
+                    {s.title}
+                  </div>
                   <div className="session-sub">{s.backendId}</div>
                   {s.groupName && <span className="session-group-tag">{s.groupName}</span>}
                 </div>
@@ -1574,6 +1695,14 @@ export function App() {
                 <div className="session-actions" onClick={e => e.stopPropagation()}>
                   <button className="icon-btn" title="Delete session" data-action="delete" disabled={busy}
                     onClick={() => void handleDeleteSession(s.id)}>×</button>
+                  <button data-action="pin" disabled={busy}
+                    onClick={() => void patchSession(s.id, {pinned:s.pinnedAt === undefined})}>
+                    {s.pinnedAt === undefined ? "置顶" : "取消置顶"}
+                  </button>
+                  <button data-action="favorite" disabled={busy}
+                    onClick={() => void patchSession(s.id, {favorite:!s.favorite})}>
+                    {s.favorite ? "取消收藏" : "收藏"}
+                  </button>
                   <button data-action="rename" disabled={busy}
                     onClick={() => setEdit({id:s.id, field:"title", value:s.title})}>重命名</button>
                   <button data-action="group" disabled={busy}
@@ -1641,6 +1770,10 @@ export function App() {
             </select>
           </div>
           <div className="topbar-actions">
+            <button className="btn sidebar-toggle" type="button" aria-pressed={!sidebarCollapsed}
+              title="切换侧边栏 (⌘B)" onClick={toggleSidebar}>{sidebarCollapsed ? "☰" : "◧"}</button>
+            <button className="btn theme-toggle" type="button" data-theme={theme}
+              title="切换亮色/暗色主题 (⌘⌥⇧A)" onClick={toggleTheme}>{theme === "dark" ? "☀" : "☾"}</button>
             {tab === "chat" && <button className="btn artifacts-toggle" aria-expanded={artifactsOpen}
               disabled={!activeSession} onClick={toggleArtifacts}>Artifacts</button>}
             {tab === "chat" && <button className="btn inspector-toggle" aria-expanded={inspectorOpen}
@@ -1886,6 +2019,12 @@ export function App() {
                   rows={2}
                 />
                 <div className="composer-actions">
+                  {activeSessionId && (prompt.trim() || stashedPrompt) && (
+                    <button className="btn stash-btn" type="button" title="暂存或恢复草稿 (⌘S)" disabled={stashDisabled}
+                      onClick={() => toggleStash(activeSessionId)}>
+                      {stashedPrompt && !prompt.trim() ? "恢复暂存" : "暂存"}
+                    </button>
+                  )}
                   {isActiveRunning && activeSessionId && (
                     <button className="btn btn-danger" disabled={activeRun?.cancelling}
                       onClick={() => void changeRun(activeSessionId)}>Stop</button>

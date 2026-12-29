@@ -82,6 +82,8 @@ interface SearchHitRow {
 
 interface SessionRow {
   archived_at: number | null;
+  pinned_at: number | null;
+  favorite: number | null;
   group_name: string | null;
   parent_id: string | null;
   message_id: string;
@@ -141,12 +143,16 @@ export class SessionStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         archived_at INTEGER,
-        group_name TEXT
+        group_name TEXT,
+        pinned_at INTEGER,
+        favorite INTEGER NOT NULL DEFAULT 0
       );
     `);
     const columns = this.db.query<{name:string}, []>("PRAGMA table_info(sessions)").all().map(c => c.name);
     if (!columns.includes("archived_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN archived_at INTEGER");
     if (!columns.includes("group_name")) this.db.exec("ALTER TABLE sessions ADD COLUMN group_name TEXT");
+    if (!columns.includes("pinned_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER");
+    if (!columns.includes("favorite")) this.db.exec("ALTER TABLE sessions ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0");
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS branches (
@@ -217,9 +223,10 @@ export class SessionStore {
 
   listSessions(filter: SessionListFilter = {}): SessionRecord[] {
     const group = filter.group;
+    const favSql = filter.favorite ? " AND s.favorite = 1" : "";
     const rows = this.db.query<SessionRow, string[]>(`
-      ${SESSION_QUERY} WHERE ${archiveCondition(filter.archived)}${group ? " AND s.group_name = ?" : ""}
-      ORDER BY s.updated_at DESC, s.rowid DESC
+      ${SESSION_QUERY} WHERE ${archiveCondition(filter.archived)}${group ? " AND s.group_name = ?" : ""}${favSql}
+      ORDER BY (s.pinned_at IS NULL) ASC, s.pinned_at DESC, s.updated_at DESC, s.rowid DESC
     `).all(...(group ? [group] : []));
     // SQLite lower() is ASCII-only. Match literal substrings, including % and _.
     const q = foldCase(filter.q?.trim() ?? "");
@@ -436,6 +443,9 @@ export class SessionStore {
       groupName: "groupName" in patch ? patch.groupName?.trim() || undefined : current.groupName,
       archivedAt: patch.archived === undefined ? current.archivedAt
         : patch.archived ? current.archivedAt ?? Date.now() : undefined,
+      pinnedAt: patch.pinned === undefined ? current.pinnedAt
+        : patch.pinned ? current.pinnedAt ?? Date.now() : undefined,
+      favorite: patch.favorite === undefined ? current.favorite : patch.favorite,
       model: patch.backendId && patch.backendId !== current.backendId
         ? patch.model : ("model" in patch ? patch.model : current.model),
       updatedAt: Date.now(),
@@ -443,7 +453,7 @@ export class SessionStore {
     this.db
       .query(
         `UPDATE sessions
-         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?
+         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?, pinned_at = ?, favorite = ?
          WHERE id = ?`,
       )
       .run(
@@ -454,6 +464,8 @@ export class SessionStore {
         updated.updatedAt,
         updated.archivedAt ?? null,
         updated.groupName ?? null,
+        updated.pinnedAt ?? null,
+        updated.favorite ? 1 : 0,
         id,
       );
     return updated;
@@ -591,6 +603,8 @@ export class SessionStore {
       model: row.model ?? undefined,
       cwd: row.cwd,
       archivedAt: row.archived_at ?? undefined,
+      pinnedAt: row.pinned_at ?? undefined,
+      favorite: row.favorite ? true : undefined,
       groupName: row.group_name ?? undefined,
       createdAt: row.created_at,
       updatedAt: row.updated_at,

@@ -12,16 +12,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 const (
 	defaultHealthTimeout = 15 * time.Second
 	serverEntryRelPath   = "src/server/index.ts"
+	webIndexRelPath      = "dist/web/index.html"
 )
 
 type DaemonConfig struct {
@@ -84,6 +87,19 @@ func PickFreePort() (int, error) {
 		return 0, errors.New("pick free port: unexpected listener address type")
 	}
 	return addr.Port, nil
+}
+
+func pickDefaultPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:3840")
+	if err != nil {
+		// Winsock reports WSAEADDRINUSE, or WSAEACCES for an exclusive bind.
+		if errors.Is(err, syscall.EADDRINUSE) || (runtime.GOOS == "windows" &&
+			(errors.Is(err, syscall.Errno(10048)) || errors.Is(err, syscall.Errno(10013)))) {
+			return PickFreePort()
+		}
+		return 0, fmt.Errorf("probe default port: %w", err)
+	}
+	return 3840, ln.Close()
 }
 
 func hasServerEntry(dir string) bool {
@@ -204,6 +220,36 @@ func waitForHealth(baseURL, expectedToken string, timeout time.Duration, done <-
 	}
 }
 
+func hasWebBundle(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(webIndexRelPath)))
+	return err == nil && !info.IsDir()
+}
+
+func ensureWebBuilt(workDir, bunBin string) error {
+	if hasWebBundle(workDir) {
+		return nil
+	}
+	cmd := exec.Command(bunBin, "run", "build")
+	cmd.Dir = workDir
+	configureCmd(cmd)
+	stderr := &tailBuffer{max: 4096}
+	cmd.Stderr = stderr
+	cmd.Stdout = io.Discard
+	if err := cmd.Run(); err != nil {
+		if diag := stderr.String(); diag != "" {
+			return fmt.Errorf("auto-build Web UI (%s run build) failed: %w\nstderr:\n%s", bunBin, err, diag)
+		}
+		return fmt.Errorf("auto-build Web UI (%s run build) failed: %w", bunBin, err)
+	}
+	if !hasWebBundle(workDir) {
+		return fmt.Errorf("Web UI build completed but %s was not generated", webIndexRelPath)
+	}
+	return nil
+}
+
 func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 	if strings.TrimSpace(cfg.WorkDir) == "" {
 		return nil, errors.New("daemon WorkDir is required")
@@ -219,7 +265,7 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 
 	port := cfg.Port
 	if port == 0 {
-		port, err = PickFreePort()
+		port, err = pickDefaultPort()
 		if err != nil {
 			return nil, err
 		}
@@ -234,6 +280,9 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 
 	args := cfg.EntryArgs
 	if len(args) == 0 {
+		if err := ensureWebBuilt(cfg.WorkDir, resolvedBun); err != nil {
+			return nil, err
+		}
 		args = []string{"run", serverEntryRelPath}
 	}
 

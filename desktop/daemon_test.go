@@ -29,6 +29,41 @@ func TestPickFreePort(t *testing.T) {
 	_ = ln.Close()
 }
 
+func TestDefaultDaemonPortPrefers3840(t *testing.T) {
+	port, err := pickDefaultPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 3840 {
+		t.Fatalf("default port = %d, want 3840", port)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:3840")
+	if err != nil {
+		t.Fatalf("preferred port was not released: %v", err)
+	}
+	_ = ln.Close()
+}
+
+func TestDefaultDaemonPortFallsBackWhenOccupied(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:3840")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port, err := pickDefaultPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port == 3840 || port == 0 {
+		t.Fatalf("invalid fallback port: %d", port)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("fallback port was not available: %v", err)
+	}
+	_ = ln.Close()
+}
+
 func TestResolveWorkDir(t *testing.T) {
 	root := t.TempDir()
 	entry := filepath.Join(root, "src", "server", "index.ts")
@@ -310,5 +345,20 @@ func TestStartDaemonSurfacesStderrOnCrash(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "BOOM_DIAGNOSTIC") {
 		t.Fatalf("expected stderr diagnostic in error, got: %v", err)
+	}
+}
+
+func TestEnsureWebBuiltSkipsWhenPresent(t *testing.T) {
+	root := t.TempDir()
+	indexPath := filepath.Join(root, "dist", "web", "index.html")
+	if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(indexPath, []byte("<!doctype html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Should succeed without invoking bun when dist/web/index.html already exists.
+	if err := ensureWebBuilt(root, "/nonexistent-bun-binary"); err != nil {
+		t.Fatalf("expected ensureWebBuilt to skip when bundle exists, got: %v", err)
 	}
 }

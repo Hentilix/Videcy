@@ -477,3 +477,31 @@ test("validateSessionImportPayload rejects prototype pollution, deep/invalid met
     messages: [{ role: "user", content: "a".repeat(2 * 1024 * 1024 + 1) }],
   }).ok).toBe(false);
 });
+
+test("pinned sessions sort above unpinned sessions and favorite filter works", () => {
+  const store = new SessionStore(":memory:");
+  try {
+    const first = store.createSession({ title: "First", backendId: "test:a", cwd: "/tmp" });
+    const second = store.createSession({ title: "Second", backendId: "test:a", cwd: "/tmp" });
+    const third = store.createSession({ title: "Third", backendId: "test:a", cwd: "/tmp" });
+
+    // Pin the oldest session and favorite the middle one
+    const pinnedFirst = store.updateSession(first.id, { pinned: true });
+    expect(pinnedFirst?.pinnedAt).toBeTypeOf("number");
+    const favSecond = store.updateSession(second.id, { favorite: true });
+    expect(favSecond?.favorite).toBe(true);
+
+    const listed = store.listSessions();
+    expect(listed.map(s => s.id)[0]).toBe(first.id);
+    expect(listed.map(s => s.id)).toContain(third.id);
+
+    const favOnly = store.listSessions({ favorite: true });
+    expect(favOnly.map(s => s.id)).toEqual([second.id]);
+
+    // Unpin restores normal updatedAt ordering
+    const unpinned = store.updateSession(first.id, { pinned: false });
+    expect(unpinned?.pinnedAt).toBeUndefined();
+  } finally {
+    store.close();
+  }
+});

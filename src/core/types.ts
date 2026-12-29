@@ -107,6 +107,7 @@ export interface SessionListFilter {
   q?: string;
   archived?: SessionArchiveFilter;
   group?: string;
+  favorite?: boolean;
 }
 
 export interface SessionSearchOptions {
@@ -137,10 +138,14 @@ export interface SessionUpdatePatch {
   cwd?: string;
   archived?: boolean;
   groupName?: string | null;
+  pinned?: boolean;
+  favorite?: boolean;
 }
 
 export interface SessionRecord {
   archivedAt?: number;
+  pinnedAt?: number;
+  favorite?: boolean;
   groupName?: string;
   branch?: BranchOrigin;
   id: string;

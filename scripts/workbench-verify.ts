@@ -24,6 +24,7 @@ Object.defineProperty(window.HTMLSelectElement.prototype, "value", {
   get(this: HTMLSelectElement) { return this.querySelector("option[selected]")?.getAttribute("value") ?? ""; },
 });
 const storage = new Map<string, string>();
+const persistent = new Map<string, string>();
 const app = await createVidecyApp({
   cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
 });
@@ -62,6 +63,11 @@ Object.assign(globalThis, {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
     removeItem: (key: string) => storage.delete(key),
+  },
+  localStorage: {
+    getItem: (key: string) => persistent.get(key) ?? null,
+    setItem: (key: string, value: string) => persistent.set(key, value),
+    removeItem: (key: string) => persistent.delete(key),
   },
 });
 
@@ -245,9 +251,205 @@ for (let i = 1; i <= 12; i++) {
   });
 }
 const readyB = () => all(".msg").length === 12 && !area().disabled;
+const scratch = app.store.createSession({ title: "R18", backendId: "local:harness", cwd: process.cwd() });
 let root = mount();
 try {
-  await wait(readyB, "B bootstrap");
+  const scratchReady = () => document.querySelector(`.session-item.active[data-session-id="${scratch.id}"]`) && !area().disabled;
+  await wait(scratchReady, "R18 bootstrap");
+  const theme = () => get(".theme-toggle").getAttribute("data-theme");
+  assert.equal(theme(), "dark");
+  assert.ok(press(".composer textarea", "Å", { metaKey: true, altKey: true, shiftKey: true, code: "" }).defaultPrevented);
+  await wait(() => theme() === "light", "macOS theme shortcut without code");
+  assert.ok(press(".composer textarea", "Unidentified", { metaKey: true, altKey: true, shiftKey: true, code: "KeyA" }).defaultPrevented);
+  await wait(() => theme() === "dark", "theme shortcut by physical KeyA");
+  assert.ok(press(".composer textarea", "Å", { metaKey: true, altKey: true, shiftKey: true, code: "KeyA" }).defaultPrevented);
+  await wait(() => theme() === "light", "macOS theme shortcut");
+  press(".composer textarea", "A", { ctrlKey: true, altKey: true, shiftKey: true });
+  await wait(() => theme() === "dark", "theme shortcut by key");
+  console.log("PASS · theme shortcut accepts macOS Å/KeyA and plain A");
+
+  const patchGate = Promise.withResolvers<void>();
+  const initialPatches = patches;
+  intercept = (url, init) => init?.method === "PATCH" ? patchGate.promise.then(() => request(url, init)) : undefined;
+  try {
+    get('.session-item.active [data-action="favorite"]').click();
+    press(".composer textarea", "P", { ctrlKey: true, shiftKey: true });
+    await wait(() => area().disabled, "favorite PATCH pending");
+    press(".composer textarea", "P", { metaKey: true, shiftKey: true });
+    assert.equal(patches, initialPatches + 1, "favorite shortcuts must not duplicate a pending PATCH");
+  } finally {
+    intercept = undefined;
+    patchGate.resolve();
+  }
+  await wait(() => scratchReady() && app.store.getSession(scratch.id)?.favorite, "favorite saved");
+  press(".composer textarea", "P", { metaKey: true, shiftKey: true });
+  await wait(() => scratchReady() && !app.store.getSession(scratch.id)?.favorite, "unfavorite after unlock");
+  assert.equal(patches, initialPatches + 2);
+  console.log("PASS · favorite shortcuts respect in-flight PATCH and unlock after completion");
+
+  const scratchKey = "videcy:stash:" + scratch.id;
+  const bKey = "videcy:stash:" + b.id;
+  await type("persistent draft");
+  const setItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new DOMException("stash quota exceeded", "QuotaExceededError"); };
+  try {
+    get(".stash-btn").click();
+    await wait(() => document.querySelector(".chat-error") || area().value === "", "failed stash write");
+    assert.equal(area().value, "persistent draft");
+    assert.equal(JSON.parse(sessionStorage.getItem("videcy:drafts")!)[scratch.id], "persistent draft");
+    assert.equal(localStorage.getItem(scratchKey), null);
+    await expectError("stash quota exceeded");
+  } finally {
+    localStorage.setItem = setItem;
+  }
+  // A second window writes before its storage event reaches this window.
+  localStorage.setItem(bKey, "other window");
+  get(".stash-btn").click();
+  await wait(() => area().value === "", "stash draft");
+  assert.equal(localStorage.getItem(scratchKey), "persistent draft");
+  assert.equal(localStorage.getItem(bKey), "other window");
+  localStorage.removeItem(bKey);
+  const removeItem = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error("stash removal denied"); };
+  try {
+    get(".stash-btn").click();
+    await expectError("stash removal denied");
+    assert.equal(area().value, "");
+    assert.equal(sessionStorage.getItem("videcy:drafts"), null);
+    assert.equal(buttons("恢复暂存").length, 1);
+    assert.equal(localStorage.getItem(scratchKey), "persistent draft");
+  } finally {
+    localStorage.removeItem = removeItem;
+  }
+  console.log("PASS · failed stash writes and removals surface errors without changing draft or stash");
+  for (const draft of ["", "draft to swap"]) {
+    await type(draft);
+    const savedDrafts = sessionStorage.getItem("videcy:drafts");
+    const save = sessionStorage.setItem;
+    sessionStorage.setItem = () => { throw new DOMException("draft quota exceeded", "QuotaExceededError"); };
+    try {
+      get(".stash-btn").click();
+      await wait(() => document.querySelector(".chat-error") || area().value !== draft, "draft write failed");
+      assert.equal(localStorage.getItem(scratchKey), "persistent draft");
+      assert.equal(area().value, draft);
+      assert.equal(sessionStorage.getItem("videcy:drafts"), savedDrafts);
+      await expectError("draft quota exceeded");
+    } finally {
+      sessionStorage.setItem = save;
+    }
+  }
+  console.log("PASS · restore and swap preserve both texts when sessionStorage rejects the incoming draft");
+  await type("window-only draft");
+  root.unmount();
+  storage.clear(); // Simulate closing the window while retaining same-origin localStorage.
+  root = mount();
+  await wait(scratchReady, "R18 new window");
+  assert.equal(area().value, "");
+  assert.equal(buttons("恢复暂存").length, 1);
+  get(".stash-btn").click();
+  await wait(() => area().value === "persistent draft", "restore after closing window");
+  assert.equal(localStorage.getItem(scratchKey), null);
+  console.log("PASS · stash survives a fresh window while ordinary drafts expire");
+
+  function otherWindowStash(value: string | null) {
+    if (value === null) localStorage.removeItem(scratchKey);
+    else localStorage.setItem(scratchKey, value);
+    const event = new window.Event("storage");
+    Object.assign(event, { key: scratchKey, newValue: value, storageArea: localStorage });
+    window.dispatchEvent(event);
+  }
+  await type("");
+  otherWindowStash("remote draft");
+  await wait(() => buttons("恢复暂存").length, "remote stash appears");
+  otherWindowStash(null);
+  await wait(() => !document.querySelector(".stash-btn"), "remote removal hides restore");
+  otherWindowStash("remote draft");
+  await wait(() => buttons("恢复暂存").length, "remote stash returns");
+  otherWindowStash("persistent draft");
+  get(".stash-btn").click();
+  await wait(() => area().value === "persistent draft", "restore latest remote edit");
+  assert.equal(localStorage.getItem(bKey), null);
+  console.log("PASS · per-session writes preserve other windows' edits and storage events sync add, update and delete");
+
+  get(".stash-btn").click();
+  await wait(() => area().value === "", "stash before delete");
+  assert.equal(localStorage.getItem(scratchKey), "persistent draft");
+
+  intercept = (url, init) => url === "/api/sessions" && !init?.method ? request("/api/list-failed") : undefined;
+  try {
+    for (const id of [a.id, b.id, a.id, b.id]) {
+      const wasPinned = app.store.getSession(id)!.pinnedAt !== undefined;
+      get(`[data-session-id="${id}"] [data-action="pin"]`).click();
+      await expectError("list-failed");
+      assert.equal(app.store.getSession(id)!.pinnedAt !== undefined, !wasPinned);
+      assert.deepEqual(all(".session-item").map(el => el.getAttribute("data-session-id")),
+        app.store.listSessions().map(session => session.id));
+      assert.ok(scratchReady());
+    }
+  } finally {
+    intercept = undefined;
+  }
+  console.log("PASS · pin and unpin preserve server order despite failed list refresh");
+
+  get('.session-item.active [data-action="pin"]').click();
+  await wait(() => scratchReady() && app.store.getSession(scratch.id)?.pinnedAt, "pin before New");
+  intercept = (url, init) => url === "/api/sessions" && !init?.method ? request("/api/list-failed") : undefined;
+  try {
+    get(".brand button").click();
+    await expectError("list-failed");
+    assert.deepEqual(all(".session-item").map(el => el.getAttribute("data-session-id")),
+      app.store.listSessions().map(session => session.id));
+    assert.equal(get(".session-item").getAttribute("data-session-id"), scratch.id);
+    assert.equal(get(".session-item.active").getAttribute("data-session-id"), app.store.listSessions()[1]!.id);
+  } finally {
+    intercept = undefined;
+  }
+  get('.session-item.active [data-action="delete"]').click();
+  await wait(scratchReady, "return to pinned session");
+  get('.session-item.active [data-action="pin"]').click();
+  await wait(() => scratchReady() && !app.store.getSession(scratch.id)!.pinnedAt, "unpin after New");
+  console.log("PASS · New selects the created session without displacing pinned rows on refresh failure");
+
+  app.store.updateSession(b.id, { favorite: true });
+  get('.session-item.active [data-action="favorite"]').click();
+  await wait(() => scratchReady() && app.store.getSession(scratch.id)?.favorite, "two favorites");
+  const favorites = () => get('[data-filter="favorite"]');
+  favorites().click();
+  await wait(() => all(".session-item").length === 2 && scratchReady(), "favorites only");
+  intercept = (url, init) => url === "/api/sessions?favorite=1" && !init?.method ? request("/api/list-failed") : undefined;
+  try {
+    get('.session-item.active [data-action="favorite"]').click();
+    await expectError("list-failed");
+    assert.ok(!app.store.getSession(scratch.id)!.favorite);
+    assert.equal(favorites().getAttribute("aria-pressed"), "true");
+    assert.deepEqual(all(".session-item").map(el => el.getAttribute("data-session-id")), [b.id]);
+    assert.equal(get(".session-item.active").getAttribute("data-session-id"), b.id);
+    await wait(readyB, "remaining favorite selected");
+  } finally {
+    intercept = undefined;
+  }
+  favorites().click();
+  await wait(() => all(".session-item").length === 3 && readyB(), "leave favorites");
+  get('.session-item.active [data-action="favorite"]').click();
+  await wait(() => !app.store.getSession(b.id)!.favorite && readyB(), "reset favorite B");
+  console.log("PASS · successful unfavorite updates filtered membership and selection despite failed refresh");
+
+  localStorage.removeItem(scratchKey); // Another window removed it before this window received the event.
+  await type("keep B");
+  get(".stash-btn").click();
+  await wait(() => area().value === "", "stash B");
+  assert.equal(localStorage.getItem(scratchKey), null, "stashing B must not resurrect a remote deletion");
+  otherWindowStash("remote draft to delete");
+  deleteButton(scratch.id).click();
+  await wait(() => !document.querySelector(`[data-session-id="${scratch.id}"]`) && readyB(), "delete R18 session");
+  assert.equal(app.store.getSession(scratch.id), null);
+  assert.equal(localStorage.getItem(scratchKey), null);
+  assert.equal(localStorage.getItem(bKey), "keep B");
+  get(".stash-btn").click();
+  await wait(() => area().value === "keep B", "restore surviving stash");
+  assert.equal(localStorage.getItem(bKey), null);
+  assert.equal(localStorage.getItem("videcy:stash"), null);
+  console.log("PASS · deleting a session removes only its own persisted stash");
   await type("draft B");
   row(a.id).click();
   await wait(() => all(".msg").length === 1 && !area().disabled, "switch to A");
@@ -443,6 +645,39 @@ try {
   // Send malformed or missing requests through the real API. Only transport loss throws locally.
   const path = "/api/sessions/" + child.id;
   const retry = "keep this draft";
+  await type("separate stash");
+  get(".stash-btn").click();
+  await wait(() => area().value === "", "stash before delayed POST");
+  const pendingSend = Promise.withResolvers<void>();
+  intercept = (url, init) => url === path + "/run"
+    ? pendingSend.promise.then(() => request("/api/sessions/missing/run", init)) : undefined;
+  try {
+    await type(retry);
+    get(".composer .btn-primary").click();
+    await wait(() => area().value === "" && document.querySelector(".msg-streaming"), "POST pending");
+    assert.ok(get<HTMLButtonElement>(".stash-btn").disabled);
+    press(".composer textarea", "s", { ctrlKey: true });
+    assert.equal(localStorage.getItem("videcy:stash:" + child.id), "separate stash");
+    press(".composer textarea", "s", { metaKey: true });
+    press(".composer textarea", "k", { ctrlKey: true });
+    await wait(() => document.querySelector(".command-palette-input"), "open during pending POST");
+    assert.ok(get<HTMLButtonElement>('[data-item-id="action:stash"]').disabled);
+    press(".command-palette-input", "Escape");
+    assert.equal(area().value, "");
+    assert.equal(localStorage.getItem("videcy:stash:" + child.id), "separate stash");
+  } finally {
+    intercept = undefined;
+    pendingSend.resolve();
+  }
+  await expectError("404");
+  assert.equal(area().value, retry);
+  assert.equal(get<HTMLButtonElement>(".stash-btn").disabled, false);
+  assert.equal(localStorage.getItem("videcy:stash:" + child.id), "separate stash");
+  await type("");
+  press(".composer textarea", "s", { metaKey: true });
+  await wait(() => area().value === "separate stash", "stash unlocked after failed POST");
+  console.log("PASS · pending POST locks stash button, shortcuts and palette, then restores failed send");
+
   for (const detail of ["400", "404", "offline"]) {
     intercept = (url, init) => {
       if (url !== path + "/run") return;
@@ -496,6 +731,9 @@ try {
   assert.equal(area().value, "draft A");
   assert.equal(all(".msg").length, 0);
   assert.ok(area().disabled && get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  assert.ok(get<HTMLButtonElement>(".stash-btn").disabled);
+  press(".composer textarea", "s", { ctrlKey: true });
+  assert.equal(localStorage.getItem("videcy:stash:" + a.id), null);
   assert.ok(!get(".context-range").textContent!.includes("0 / 0"));
   assert.equal(all(".empty-state").length, 0);
   get(".chat-error button").click();

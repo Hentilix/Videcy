@@ -1719,3 +1719,52 @@ test("JSON session export and import preserve full data, enforce limits/schema, 
   expect((await exportReq("x", "?format=json")).status).toBe(503);
   expect((await importReq("{}")).status).toBe(503);
 });
+
+test("PATCH /api/sessions/:id supports pinned and favorite flags and GET /api/sessions?favorite=1 filters favorites", async () => {
+  const { app } = await fixture();
+  try {
+    const s1 = app.store.createSession({ title: "One", backendId: "test:a", cwd: process.cwd() });
+    const s2 = app.store.createSession({ title: "Two", backendId: "test:a", cwd: process.cwd() });
+
+    // Reject non-boolean pinned / favorite
+    const badPin = await app.fetch(new Request(`http://local/api/sessions/${s1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: "yes" }),
+    }));
+    expect(badPin.status).toBe(400);
+
+    const badFav = await app.fetch(new Request(`http://local/api/sessions/${s1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ favorite: 1 }),
+    }));
+    expect(badFav.status).toBe(400);
+
+    // Pin & favorite s1
+    const ok = await app.fetch(new Request(`http://local/api/sessions/${s1.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: true, favorite: true }),
+    }));
+    expect(ok.status).toBe(200);
+    const { session } = await ok.json();
+    expect(session.pinnedAt).toBeTypeOf("number");
+    expect(session.favorite).toBe(true);
+
+    // GET /api/sessions orders pinned first
+    const allRes = await app.fetch(new Request("http://local/api/sessions"));
+    expect(allRes.status).toBe(200);
+    const allData = await allRes.json();
+    expect(allData.sessions[0].id).toBe(s1.id);
+    expect(allData.sessions.map((s: { id: string }) => s.id)).toContain(s2.id);
+
+    // GET /api/sessions?favorite=1 returns only favorites
+    const favRes = await app.fetch(new Request("http://local/api/sessions?favorite=1"));
+    expect(favRes.status).toBe(200);
+    const favData = await favRes.json();
+    expect(favData.sessions.map((s: { id: string }) => s.id)).toEqual([s1.id]);
+  } finally {
+    await app.close();
+  }
+});
