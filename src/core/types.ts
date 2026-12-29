@@ -202,6 +202,30 @@ export interface SlashCommand {
   run(args: string, ctx: { sessionId: string; cwd: string; kernel: KernelView }): Promise<string> | string;
 }
 
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+export interface PluginRouteContext {
+  req: Request;
+  url: URL;
+  cwd: string;
+  resolveSessionCwd(sessionId: string): string | undefined;
+  kernel: KernelView;
+}
+
+export interface PluginRoute {
+  method: HttpMethod;
+  path: string;
+  handler(ctx: PluginRouteContext): Promise<Response> | Response;
+}
+
+export interface RegisteredPluginRoute {
+  pluginName: string;
+  method: HttpMethod;
+  path: string;
+  fullPath: string;
+  handler: PluginRoute["handler"];
+}
+
 export type Disposable = () => void | Promise<void>;
 
 export interface PluginStatus {
@@ -220,6 +244,7 @@ export interface PluginVerifyCapabilities {
   presets: string[];
   widgets: string[];
   backends: string[];
+  routes: string[];
 }
 
 export interface PluginVerifyResult {
@@ -249,6 +274,7 @@ export interface KernelView {
   listPresets(): AgentPreset[];
   listCommands(): SlashCommand[];
   listWidgets(): PluginWidget[];
+  listRoutes(): Array<Omit<RegisteredPluginRoute, "handler">>;
   listPlugins(): PluginStatus[];
   getService<T = unknown>(key: string): T | undefined;
 }
@@ -262,6 +288,7 @@ export interface PluginContext {
   registerPreset(preset: AgentPreset): void;
   registerCommand(command: SlashCommand): void;
   registerWidget(widget: PluginWidget): void;
+  registerRoute(route: PluginRoute): void;
   onBeforeRun(hook: (ctx: RunHookContext) => void | Promise<void>, priority?: number): void;
   onAfterRun(hook: (ctx: AfterRunContext) => void | Promise<void>, priority?: number): void;
   provideService<T>(key: string, service: T): void;

@@ -374,7 +374,7 @@ test("isolated verification registers only the three commands, disposes both sco
       expect(result.ok).toBe(true);
       expect(result.pluginName).toBe(name);
       expect(result.capabilities).toEqual({
-        commands:["compare","council","workflows"], presets:[], widgets:[], backends:[],
+        commands:["compare","council","workflows"], presets:[], widgets:[], backends:[], routes:[],
       });
       expect(result.missingDependencies).toBeUndefined();
       expect(result.error).toBeUndefined();

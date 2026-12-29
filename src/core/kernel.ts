@@ -5,17 +5,65 @@ import type {
   AgentBackend,
   AgentPreset,
   Disposable,
+  HttpMethod,
   KernelEventMap,
   KernelView,
   PluginContext,
+  PluginRoute,
   PluginStatus,
   PluginWidget,
+  RegisteredPluginRoute,
   RunHookContext,
   RunRequest,
   SlashCommand,
   UnifiedEvent,
   VidecyPlugin,
 } from "./types";
+
+const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+const VALID_PLUGIN_ROUTE_NAMESPACE = /^[a-zA-Z0-9._:@-]+$/;
+const VALID_ROUTE_PATH = /^\/[a-zA-Z0-9._~/-]+$/;
+
+function normalizePluginRoute(pluginName: string, route: PluginRoute): RegisteredPluginRoute {
+  if (!VALID_PLUGIN_ROUTE_NAMESPACE.test(pluginName) || pluginName === "." || pluginName === "..") {
+    throw new Error(`Invalid plugin namespace for route: "${pluginName}"`);
+  }
+  if (!route || typeof route !== "object") {
+    throw new Error("Invalid plugin route definition");
+  }
+  const rawMethod = typeof route.method === "string" ? route.method.trim().toUpperCase() : "";
+  if (!ALLOWED_HTTP_METHODS.has(rawMethod as HttpMethod)) {
+    throw new Error(`Invalid route HTTP method: "${String(route.method)}"`);
+  }
+  const method = rawMethod as HttpMethod;
+  if (typeof route.path !== "string" || !route.path.length) {
+    throw new Error("Route path must be a non-empty string");
+  }
+  if (/[?#\\\s]/.test(route.path) || route.path.includes("//")) {
+    throw new Error(`Invalid route path: "${route.path}"`);
+  }
+  let normalizedPath = route.path.startsWith("/") ? route.path : "/" + route.path;
+  if (normalizedPath.length > 1 && normalizedPath.endsWith("/")) {
+    normalizedPath = normalizedPath.slice(0, -1);
+  }
+  if (!VALID_ROUTE_PATH.test(normalizedPath) || normalizedPath.includes("//")) {
+    throw new Error(`Invalid route path: "${route.path}"`);
+  }
+  const segments = normalizedPath.slice(1).split("/");
+  if (segments.length === 0 || segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new Error(`Invalid route path segments: "${route.path}"`);
+  }
+  if (typeof route.handler !== "function") {
+    throw new Error(`Route "${method} ${normalizedPath}" handler must be a function`);
+  }
+  return {
+    pluginName,
+    method,
+    path: normalizedPath,
+    fullPath: `/api/ext/${pluginName}${normalizedPath}`,
+    handler: route.handler,
+  };
+}
 
 function snapshotToolInput(value: unknown, ancestors = new Set<object>()): unknown {
   if (typeof value === "bigint") return value.toString();
@@ -121,6 +169,7 @@ export class VidecyKernel implements KernelView {
   private readonly presets = new Map<string, AgentPreset>();
   private readonly commands = new Map<string, SlashCommand>();
   private readonly widgets = new Map<string, PluginWidget>();
+  private readonly routes = new Map<string, RegisteredPluginRoute>();
   private readonly services = new Map<string, unknown>();
   private readonly scopes = new Map<string, PluginScope>();
   private readonly pluginStatuses = new Map<string, PluginStatus>();
@@ -181,8 +230,8 @@ export class VidecyKernel implements KernelView {
         };
         check();
         if (stage && !stage.committed) stage.checks.push(check);
-      } else if (kind === "preset") {
-        throw new Error("Duplicate preset: " + key);
+      } else if (kind === "preset" || kind === "route") {
+        throw new Error(`Duplicate ${kind}: ${key}`);
       }
       publish(() => registry.set(key, value));
       if (!first) return;
@@ -215,6 +264,10 @@ export class VidecyKernel implements KernelView {
         register("command", this.commands, key, { ...command, name: key });
       },
       registerWidget: widget => register("widget", this.widgets, widget.id, widget),
+      registerRoute: (route) => {
+        const record = normalizePluginRoute(scope.name, route);
+        register("route", this.routes, `${record.method} ${record.fullPath}`, record);
+      },
       onBeforeRun: (fn, priority = 100) => {
         const entry: HookEntry<RunHookContext> = { pluginName: scope.name, priority, fn };
         publish(() => {
@@ -406,6 +459,33 @@ export class VidecyKernel implements KernelView {
 
   listWidgets(): PluginWidget[] {
     return Array.from(this.widgets.values());
+  }
+
+  listRoutes(): Array<Omit<RegisteredPluginRoute, "handler">> {
+    return Array.from(this.routes.values(), ({ handler: _handler, ...meta }) => ({ ...meta }));
+  }
+
+  matchRoute(
+    method: string,
+    pathname: string,
+  ):
+    | { kind: "ok"; route: RegisteredPluginRoute }
+    | { kind: "method_not_allowed"; allowedMethods: HttpMethod[] }
+    | { kind: "not_found" } {
+    const normalizedPath = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+    const upper = method.toUpperCase() as HttpMethod;
+    const exact = this.routes.get(`${upper} ${normalizedPath}`);
+    if (exact) return { kind: "ok", route: exact };
+    const allowedMethods: HttpMethod[] = [];
+    for (const route of this.routes.values()) {
+      if (route.fullPath === normalizedPath) {
+        allowedMethods.push(route.method);
+      }
+    }
+    if (allowedMethods.length > 0) {
+      return { kind: "method_not_allowed", allowedMethods };
+    }
+    return { kind: "not_found" };
   }
 
   listPlugins(): PluginStatus[] {

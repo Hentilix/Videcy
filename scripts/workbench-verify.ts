@@ -1706,6 +1706,110 @@ try {
     await app.kernel.unmountPlugin("verify:table");
   }
   console.log("PASS · /compare summary and aligned Markdown table · literal pipes · safe links · normalized rows");
+
+  // R12: Artifact sidebar (Files / Changes / mutual exclusion / shortcuts) & @file mention + injection
+  let artifactFetches = 0;
+  intercept = (url, init) => {
+    if (url.startsWith("/api/ext/workspace-artifacts/")) artifactFetches++;
+    return request(url, init);
+  };
+  try {
+    // Plain message without @file causes zero workspace-artifacts requests
+    const beforePlain = artifactFetches;
+    await send("plain message without mentions");
+    assert.equal(artifactFetches, beforePlain);
+
+    // Toggle Artifacts panel via topbar button and verify mutual exclusion with Inspector
+    get(".artifacts-toggle").click();
+    await wait(() => document.querySelector(".artifact-panel") &&
+      document.querySelector('[data-file-path="package.json"]'), "open Artifacts & load tree");
+    assert.equal(document.querySelector(".inspector-panel"), null);
+    assert.equal(get(".artifacts-toggle").getAttribute("aria-expanded"), "true");
+
+    // Preview package.json via CodeBlock
+    get<HTMLButtonElement>('.artifact-file-btn[data-file-path="package.json"]').click();
+    await wait(() => document.querySelector(".artifact-preview .code-block")?.textContent?.includes('"videcy"'),
+      "preview package.json");
+
+    // Click mention button inserts @package.json into composer
+    get<HTMLButtonElement>('.artifact-mention-btn[data-file-path="package.json"]').click();
+    await wait(() => area().value.includes("@package.json "), "mention button inserts @package.json");
+
+    // Switch to Changes subtab (real git repo)
+    get<HTMLButtonElement>('[data-artifact-tab="changes"]').click();
+    await wait(() => document.querySelector(".artifact-panel .artifact-meta")?.textContent?.includes("分支："),
+      "load git changes");
+
+    // Mutual exclusion with Inspector (Ctrl+Shift+I opens Inspector & closes Artifacts; Ctrl+Shift+E flips back)
+    const fireKey = (key: string, opts: Record<string, unknown> = {}) =>
+      document.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts }));
+    fireKey("I", { ctrlKey: true, shiftKey: true });
+    await wait(() => document.querySelector(".inspector-panel") && !document.querySelector(".artifact-panel"),
+      "Ctrl+Shift+I switches to Inspector");
+    fireKey("E", { ctrlKey: true, shiftKey: true });
+    await wait(() => document.querySelector(".artifact-panel") && !document.querySelector(".inspector-panel"),
+      "Ctrl+Shift+E switches back to Artifacts");
+    fireKey("E", { ctrlKey: true, shiftKey: true });
+    await wait(() => !document.querySelector(".artifact-panel"), "Ctrl+Shift+E closes Artifacts");
+
+    // Command palette opens Artifacts
+    fireKey("k", { ctrlKey: true });
+    await wait(() => document.querySelector(".command-palette"), "open command palette for artifacts");
+    const artCmd = all(".command-palette-item").find(el => el.textContent?.includes("开关工作区文件侧边栏"));
+    assert.ok(artCmd, "command palette lists action:artifacts");
+    artCmd.click();
+    await wait(() => document.querySelector(".artifact-panel"), "command palette opens Artifacts");
+    get<HTMLButtonElement>('.artifact-panel [aria-label="关闭 Artifacts"]').click();
+    await wait(() => !document.querySelector(".artifact-panel"), "close Artifacts via button");
+
+    // @file autocomplete popover + Enter selection + prompt injection
+    await type("请阅读 @pack");
+    await wait(() => document.querySelector('.mention-popover [data-mention-path="package.json"]'),
+      "@pack popover");
+    area().dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await wait(() => !document.querySelector(".mention-popover") && area().value === "请阅读 @package.json ",
+      "Enter selects @package.json without sending");
+
+    const runsBeforeMention = runs.length;
+    get(".composer .btn-primary").click();
+    await wait(() => runs.length === runsBeforeMention + 1 && !area().disabled &&
+      !document.querySelector(".msg-streaming"), "send with @package.json injection");
+    const injectedPrompt = runs.at(-1)!.prompt;
+    assert.ok(injectedPrompt.includes("<referenced_files>"), injectedPrompt);
+    assert.ok(injectedPrompt.includes('<file path="package.json">'), injectedPrompt);
+    assert.ok(injectedPrompt.includes('"name": "videcy"'), injectedPrompt);
+    assert.ok(injectedPrompt.endsWith("请阅读 @package.json"), injectedPrompt);
+
+    // P0 regression: disabling workspace-artifacts must NOT block sending messages containing @todo or @package.json
+    await app.pluginHost.setPluginEnabled("workspace-artifacts", false);
+    await wait(() => !app.kernel.listRoutes().some((r) => r.pluginName === "workspace-artifacts"),
+      "workspace-artifacts disabled");
+    const runsWhileDisabled = runs.length;
+    await send("check @todo and @package.json while disabled");
+    assert.equal(runs.length, runsWhileDisabled + 1);
+    assert.equal(runs.at(-1)!.prompt, "check @todo and @package.json while disabled");
+    assert.equal(all(".chat-error").length, 0);
+
+    // Re-enable workspace-artifacts and verify ArtifactPanel resets stale state on session switch
+    await app.pluginHost.setPluginEnabled("workspace-artifacts", true);
+    await wait(() => app.kernel.listRoutes().some((r) => r.pluginName === "workspace-artifacts"),
+      "workspace-artifacts re-enabled");
+    get(".artifacts-toggle").click();
+    await wait(() => document.querySelector('[data-file-path="package.json"]'), "reopen Artifacts");
+    get<HTMLButtonElement>('.artifact-file-btn[data-file-path="package.json"]').click();
+    await wait(() => document.querySelector(".artifact-preview .code-block"), "preview before switch");
+    // Switch to child session -> ArtifactPanel remounts cleanly with no stale preview
+    row(child.id).click();
+    await wait(() => !document.querySelector(".artifact-preview") && !area().disabled,
+      "session switch clears ArtifactPanel preview");
+    get<HTMLButtonElement>('.artifact-panel [aria-label="关闭 Artifacts"]').click();
+    await wait(() => !document.querySelector(".artifact-panel"), "close Artifacts after switch");
+    row(a.id).click();
+    await wait(() => !area().disabled, "restore session A");
+  } finally {
+    intercept = undefined;
+  }
+  console.log("PASS · Artifact sidebar (Files/Changes/mutual exclusion/shortcuts) · @file autocomplete & prompt injection · disabled plugin fallback");
 } finally {
   root.unmount();
   for (const gate of [release, finishAbort, nextTurn, beforeStart, background, queuedTurn, traceResult, traceEnd, firstStatsTurn, secondStatsTurn]) gate.resolve();

@@ -419,3 +419,82 @@ test("disposed contexts cannot publish late registrations and invalid reloads re
   expect(status.status).toBe("error");
   expect(kernel.getService("active")).toBeUndefined();
 });
+
+test("registerRoute enforces namespace isolation, validates paths, rolls back duplicates, and cleans up on unload/disable", async () => {
+  const kernel = new VidecyKernel();
+
+  // Valid registration & normalization
+  const loaded = await kernel.mountPlugin({
+    name: "user:demo",
+    setup(ctx) {
+      ctx.registerRoute({
+        method: "get" as "GET",
+        path: "items/list/",
+        handler: () => new Response("ok"),
+      });
+      ctx.registerRoute({
+        method: "POST",
+        path: "/items/list",
+        handler: () => new Response("created", { status: 201 }),
+      });
+    },
+  });
+  expect(loaded.status).toBe("loaded");
+  expect(kernel.listRoutes()).toEqual([
+    { pluginName: "user:demo", method: "GET", path: "/items/list", fullPath: "/api/ext/user:demo/items/list" },
+    { pluginName: "user:demo", method: "POST", path: "/items/list", fullPath: "/api/ext/user:demo/items/list" },
+  ]);
+  expect(kernel.matchRoute("GET", "/api/ext/user:demo/items/list").kind).toBe("ok");
+  expect(kernel.matchRoute("DELETE", "/api/ext/user:demo/items/list")).toEqual({
+    kind: "method_not_allowed",
+    allowedMethods: ["GET", "POST"],
+  });
+  expect(kernel.matchRoute("GET", "/api/ext/other/items/list")).toEqual({ kind: "not_found" });
+
+  // Invalid plugin namespace
+  const badNs = await kernel.mountPlugin({
+    name: "bad/ns",
+    setup(ctx) {
+      ctx.registerRoute({ method: "GET", path: "/ping", handler: () => new Response("ok") });
+    },
+  });
+  expect(badNs.status).toBe("error");
+  expect(badNs.error).toMatch(/Invalid plugin namespace/i);
+
+  // Invalid paths & methods
+  for (const badPath of ["", "/", "/../secret", "/a//b", "/a?x=1", "/a#hash", "/a\\b", "/a/./b"]) {
+    const s = await kernel.mountPlugin({
+      name: "bad-path",
+      setup(ctx) {
+        ctx.registerRoute({ method: "GET", path: badPath, handler: () => new Response("ok") });
+      },
+    });
+    expect(s.status).toBe("error");
+  }
+  const badMethod = await kernel.mountPlugin({
+    name: "bad-method",
+    setup(ctx) {
+      ctx.registerRoute({ method: "TRACE" as "GET", path: "/ping", handler: () => new Response("ok") });
+    },
+  });
+  expect(badMethod.status).toBe("error");
+
+  // Duplicate route inside same plugin triggers atomic rollback
+  const dup = await kernel.mountPlugin({
+    name: "dup-route",
+    setup(ctx) {
+      ctx.registerCommand({ name: "should-rollback", description: "", run: () => "" });
+      ctx.registerRoute({ method: "GET", path: "/ping", handler: () => new Response("1") });
+      ctx.registerRoute({ method: "GET", path: "/ping/", handler: () => new Response("2") });
+    },
+  });
+  expect(dup.status).toBe("error");
+  expect(dup.error).toMatch(/Duplicate route/i);
+  expect(kernel.listCommands()).toEqual([]);
+  expect(kernel.matchRoute("GET", "/api/ext/dup-route/ping")).toEqual({ kind: "not_found" });
+
+  // Disable & unmount clean up routes
+  await kernel.markPluginDisabled("user:demo");
+  expect(kernel.listRoutes()).toEqual([]);
+  expect(kernel.matchRoute("GET", "/api/ext/user:demo/items/list")).toEqual({ kind: "not_found" });
+});

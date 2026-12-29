@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
 import { Markdown } from "./Markdown";
@@ -158,6 +159,27 @@ function upsertMessage(messages: MessageRecord[], message: MessageRecord) {
   return messages.some(m => m.id === message.id) ? messages : [...messages, message];
 }
 
+function flattenTreeFiles(entries: ArtifactTreeEntry[], acc: string[] = []): string[] {
+  for (const entry of entries) {
+    if (entry.kind === "file") acc.push(entry.path);
+    else if (entry.children) flattenTreeFiles(entry.children, acc);
+  }
+  return acc;
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+const WORKSPACE_FILES_CACHE_TTL_MS = 30_000;
+const MAX_MENTION_FILES = 5;
+const MAX_SINGLE_MENTION_BYTES = 32_768;
+const MAX_TOTAL_MENTION_BYTES = 65_536;
+
 const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:""};
 
 export function App() {
@@ -246,6 +268,12 @@ export function App() {
   const streamRef = useRef<AbortController | null>(null);
   const [failedReplay, setFailedReplay] = useState<{ runId: string; message: string } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const workspaceFilesCacheRef = useRef<Map<string, { files: string[]; fetchedAt: number }>>(new Map());
+  const mentionLoadReqRef = useRef(0);
+  const [mentionState, setMentionState] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
 
   // Plugin editor state
   const [selectedFile, setSelectedFile] = useState<string>("");
@@ -805,10 +833,109 @@ export function App() {
     void attachStream(activeSessionId, activeRun.runId);
   }, [activeSessionId, activeRun, reading, sending, isLoadingMessages, messagesFailed, failedReplay, attachStream]);
 
+  const loadWorkspaceFiles = useCallback(async (sessionId: string, cwd: string): Promise<string[]> => {
+    const cached = workspaceFilesCacheRef.current.get(cwd);
+    if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) return cached.files;
+    const params = new URLSearchParams({ sessionId, cwd, maxDepth: "6", maxEntries: "500" });
+    const res = await api(`/api/ext/workspace-artifacts/tree?${params.toString()}`);
+    const data = (await res.json()) as { entries?: ArtifactTreeEntry[] };
+    const flat = flattenTreeFiles(Array.isArray(data.entries) ? data.entries : []);
+    workspaceFilesCacheRef.current.set(cwd, { files: flat, fetchedAt: Date.now() });
+    return flat;
+  }, []);
+
+  const syncMentionState = useCallback((value: string, caret: number | null) => {
+    if (!activeSession || caret === null) {
+      setMentionState(null);
+      return;
+    }
+    const before = value.slice(0, caret);
+    const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+    if (!match) {
+      setMentionState(null);
+      return;
+    }
+    const query = match[1]!;
+    const start = caret - query.length - 1;
+    setMentionState({ start, end: caret, query });
+    setMentionIndex(0);
+    const cached = workspaceFilesCacheRef.current.get(activeSession.cwd);
+    if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) {
+      setMentionFiles(cached.files);
+      return;
+    }
+    const reqId = ++mentionLoadReqRef.current;
+    void loadWorkspaceFiles(activeSession.id, activeSession.cwd)
+      .then((files) => {
+        if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles(files);
+      })
+      .catch(() => {
+        // Keep composer usable if workspace-artifacts plugin is disabled while typing '@'
+        if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles([]);
+      });
+  }, [activeSession, loadWorkspaceFiles]);
+
+  useEffect(() => {
+    setMentionState(null);
+    setMentionIndex(0);
+  }, [activeSessionId, activeSession?.cwd]);
+
+  const mentionMatches = mentionState
+    ? (() => {
+        const q = mentionState.query.toLowerCase();
+        const filtered = q
+          ? mentionFiles.filter((f) => f.toLowerCase().includes(q))
+          : mentionFiles;
+        return filtered
+          .slice()
+          .sort((a, b) => {
+            const aStarts = q && a.toLowerCase().startsWith(q) ? 0 : 1;
+            const bStarts = q && b.toLowerCase().startsWith(q) ? 0 : 1;
+            return aStarts - bStarts || a.localeCompare(b);
+          })
+          .slice(0, 8);
+      })()
+    : [];
+
+  const applyMentionSelection = useCallback((relPath: string) => {
+    if (!activeSession || !mentionState) return;
+    const currentText = drafts[activeSession.id] ?? "";
+    const replacement = `@${relPath} `;
+    const nextText = currentText.slice(0, mentionState.start) + replacement + currentText.slice(mentionState.end);
+    updateDraft(activeSession.id, nextText);
+    setMentionState(null);
+    setMentionIndex(0);
+    const nextCaret = mentionState.start + replacement.length;
+    setTimeout(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        if (typeof el.setSelectionRange === "function") el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 0);
+  }, [activeSession, mentionState, drafts]);
+
+  const handleInsertFileMention = useCallback((relPath: string) => {
+    if (!activeSession) return;
+    const currentText = drafts[activeSession.id] ?? "";
+    const sep = currentText.length > 0 && !/\s$/.test(currentText) ? " " : "";
+    const nextText = `${currentText}${sep}@${relPath} `;
+    updateDraft(activeSession.id, nextText);
+    setMentionState(null);
+    setTimeout(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        if (typeof el.setSelectionRange === "function") el.setSelectionRange(nextText.length, nextText.length);
+      }
+    }, 0);
+  }, [activeSession, drafts]);
+
   const handleSend = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? prompt).trim();
     if (!text || sendDisabled || !activeSession) return;
-    const { id, backendId, model } = activeSession;
+    const { id, backendId, model, cwd } = activeSession;
+    setMentionState(null);
     setSending(previous => new Set(previous).add(id));
     const submittingDraft = overridePrompt === undefined && !isActiveRunning;
     // Persist the cleared composer even if this view unmounts before the POST headers arrive.
@@ -817,10 +944,74 @@ export function App() {
     if (queueingDraft) saveDrafts({ ...loadDrafts(PENDING_QUEUE_KEY), [id]: prompt }, PENDING_QUEUE_KEY);
     setChatError(null);
     try {
+      let finalPrompt = text;
+      const mentionCandidates = Array.from(
+        new Set(Array.from(text.matchAll(/(?:^|\s)@([^\s@]+)/g), (m) => m[1]!)),
+      );
+      if (mentionCandidates.length > 0) {
+        let files: string[] = [];
+        try {
+          files = await loadWorkspaceFiles(id, cwd);
+        } catch {
+          // Plugin disabled or unavailable: degrade gracefully and send original text.
+          files = [];
+        }
+        const fileSet = new Set(files);
+        const matchedPaths: string[] = [];
+        for (const candidate of mentionCandidates) {
+          if (fileSet.has(candidate)) {
+            matchedPaths.push(candidate);
+          } else {
+            const stripped = candidate.replace(/[,.;:!?)\]]+$/, "");
+            if (stripped && fileSet.has(stripped) && !matchedPaths.includes(stripped)) {
+              matchedPaths.push(stripped);
+            }
+          }
+          if (matchedPaths.length >= MAX_MENTION_FILES) break;
+        }
+        if (matchedPaths.length > 0) {
+          const blocks: string[] = [];
+          let remainingBytes = MAX_TOTAL_MENTION_BYTES;
+          for (const relPath of matchedPaths) {
+            if (remainingBytes < 1024) break;
+            const maxBytes = Math.min(MAX_SINGLE_MENTION_BYTES, remainingBytes);
+            try {
+              const params = new URLSearchParams({
+                sessionId: id,
+                cwd,
+                path: relPath,
+                maxBytes: String(maxBytes),
+              });
+              const res = await api(`/api/ext/workspace-artifacts/file?${params.toString()}`);
+              const data = (await res.json()) as {
+                path: string;
+                size: number;
+                isBinary: boolean;
+                truncated: boolean;
+                content: string;
+              };
+              const safePath = escapeXmlAttr(data.path);
+              if (data.isBinary) {
+                blocks.push(`<file path="${safePath}" binary="true" size="${data.size}">[binary file omitted]</file>`);
+              } else {
+                remainingBytes -= new TextEncoder().encode(data.content).byteLength;
+                const truncAttr = data.truncated ? ' truncated="true"' : "";
+                blocks.push(`<file path="${safePath}"${truncAttr}>\n${data.content}\n</file>`);
+              }
+            } catch {
+              // File removed or plugin disabled mid-flight: skip this mention without blocking send.
+            }
+          }
+          if (blocks.length > 0) {
+            finalPrompt = `<referenced_files>\n${blocks.join("\n")}\n</referenced_files>\n\n${text}`;
+          }
+        }
+      }
+
       const response = await api(`/api/sessions/${encodeURIComponent(id)}/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: text, backendId, model, presetId: preset?.id, enqueue: isActiveRunning || undefined }),
+        body: JSON.stringify({ prompt: finalPrompt, backendId, model, presetId: preset?.id, enqueue: isActiveRunning || undefined }),
       });
       if (queueingDraft) settleQueuedDraft(id, prompt, true);
       if (response.status === 202) {
@@ -990,7 +1181,13 @@ export function App() {
     }
   };
 
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [rightPanel, setRightPanel] = useState<"none" | "inspector" | "artifacts">("none");
+  const inspectorOpen = rightPanel === "inspector";
+  const artifactsOpen = rightPanel === "artifacts";
+  const pluginVersion = plugins.map(p => `${p.name}:${p.status}:${p.loadedAt}`).join("|");
+  useEffect(() => {
+    workspaceFilesCacheRef.current.clear();
+  }, [pluginVersion]);
   const [inspection, setInspection] = useState<{context: SessionContextSnapshot; stats: UsageStatsSummary} | null>(null);
   const [inspectorError, setInspectorError] = useState<string | null>(null);
   const inspectorReqId = useRef(0);
@@ -1032,7 +1229,12 @@ export function App() {
   const toggleInspector = useCallback(() => {
     if (!activeSession) return;
     setTab("chat");
-    setInspectorOpen(open => tab === "plugins" || !open);
+    setRightPanel(panel => (tab === "plugins" || panel !== "inspector" ? "inspector" : "none"));
+  }, [activeSession, tab]);
+  const toggleArtifacts = useCallback(() => {
+    if (!activeSession) return;
+    setTab("chat");
+    setRightPanel(panel => (tab === "plugins" || panel !== "artifacts" ? "artifacts" : "none"));
   }, [activeSession, tab]);
 
   useLayoutEffect(() => {
@@ -1051,11 +1253,14 @@ export function App() {
       } else if (e.shiftKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         toggleInspector();
+      } else if (e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        toggleArtifacts();
       }
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, toggleInspector]);
+  }, [paletteOpen, toggleInspector, toggleArtifacts]);
 
   async function exportSessionMarkdown(sessionId: string) {
     setExporting(true);
@@ -1093,6 +1298,8 @@ export function App() {
       onSelect:() => setTab("plugins")},
     {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:"⌘⇧I",
       disabled:!activeSession,onSelect:toggleInspector},
+    {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff",badge:"⌘⇧E",
+      disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
       disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSessionMarkdown(activeSession!.id)},
     ...sessions.map((s): CommandPaletteItem => ({
@@ -1262,6 +1469,8 @@ export function App() {
             </select>
           </div>
           <div className="topbar-actions">
+            {tab === "chat" && <button className="btn artifacts-toggle" aria-expanded={artifactsOpen}
+              disabled={!activeSession} onClick={toggleArtifacts}>Artifacts</button>}
             {tab === "chat" && <button className="btn inspector-toggle" aria-expanded={inspectorOpen}
               disabled={!activeSession} onClick={toggleInspector}>Inspector</button>}
             <button className="btn command-palette-trigger" type="button" aria-haspopup="dialog" aria-expanded={paletteOpen}
@@ -1435,18 +1644,69 @@ export function App() {
                 </div>
               )}
               {renderWidgets("composer")}
+              {mentionState && mentionMatches.length > 0 && (
+                <div className="mention-popover" role="listbox" aria-label="工作区文件补全">
+                  {mentionMatches.map((filePath, idx) => (
+                    <button
+                      key={filePath}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === mentionIndex}
+                      className={`mention-item${idx === mentionIndex ? " active" : ""}`}
+                      data-mention-path={filePath}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionSelection(filePath);
+                      }}
+                      onClick={() => applyMentionSelection(filePath)}
+                    >
+                      @{filePath}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="composer">
                 <textarea
+                  ref={composerRef}
                   value={prompt}
                   disabled={composerDisabled}
-                  onChange={(e) => activeSession && updateDraft(activeSession.id, e.target.value)}
+                  onChange={(e) => {
+                    if (!activeSession) return;
+                    const nextVal = e.target.value;
+                    updateDraft(activeSession.id, nextVal);
+                    const caret = typeof e.target.selectionStart === "number" ? e.target.selectionStart : nextVal.length;
+                    syncMentionState(nextVal, caret);
+                  }}
                   onKeyDown={(e) => {
+                    if (mentionState && mentionMatches.length > 0) {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setMentionIndex((i) => (i + 1) % mentionMatches.length);
+                        return;
+                      }
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setMentionIndex((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+                        return;
+                      }
+                      if (e.key === "Enter" || e.key === "Tab") {
+                        e.preventDefault();
+                        applyMentionSelection(mentionMatches[mentionIndex] ?? mentionMatches[0]!);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setMentionState(null);
+                        return;
+                      }
+                    }
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void handleSend();
                     }
                   }}
-                  placeholder="Ask anything, or run /help, /plugins, /backends... (Enter to send)"
+                  placeholder="Ask anything, @file to attach workspace context, or /help..."
                   rows={2}
                 />
                 <div className="composer-actions">
@@ -1464,6 +1724,17 @@ export function App() {
           {inspectId && <InspectorPanel data={inspection?.context.sessionId === inspectId ? inspection : null}
             onRunAction={runAction} runningAction={runningAction}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
+          {artifactsOpen && tab === "chat" && activeSession && (
+            <ArtifactPanel
+              key={`${activeSession.id}:${activeSession.cwd}`}
+              sessionId={activeSession.id}
+              cwd={activeSession.cwd}
+              pluginVersion={pluginVersion}
+              onMentionFile={handleInsertFileMention}
+              onRefresh={() => workspaceFilesCacheRef.current.delete(activeSession.cwd)}
+              onClose={() => setRightPanel("none")}
+            />
+          )}
           </div>
         ) : (
           <div className="plugins-pane">

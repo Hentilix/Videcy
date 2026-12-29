@@ -171,7 +171,7 @@ function diffClass(line: string) {
   if (line.startsWith("-")) return "diff-del";
 }
 
-function CodeBlock({language, text}: {language: string; text: string}) {
+export function CodeBlock({language, text}: {language: string; text: string}) {
   const [copyLabel, setCopyLabel] = useState("复制");
   async function copy() {
     try {

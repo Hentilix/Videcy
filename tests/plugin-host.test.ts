@@ -799,3 +799,25 @@ test("verify reports both the setup failure and rollback disposal timeout", asyn
   expect(result.error).toContain("setup exploded");
   expect(result.error).toMatch(/Dispose failed: .*timed out after 1000ms/);
 });
+
+test("verify reports capabilities.routes without polluting live kernel", async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "videcy-verify-routes-"));
+  const kernel = new VidecyKernel();
+  const host = new PluginHost(kernel, tempDir);
+  const result = await host.verifyPluginSource("ext-route.ts", `
+    export default {
+      name: "ext-route",
+      setup(ctx) {
+        ctx.registerRoute({ method: "GET", path: "/ping", handler: () => new Response("pong") });
+        ctx.registerRoute({ method: "POST", path: "/echo", handler: () => new Response("echo") });
+      },
+    };
+  `);
+  expect(result.ok).toBe(true);
+  expect(result.capabilities.routes).toEqual([
+    "GET /api/ext/ext-route/ping",
+    "POST /api/ext/ext-route/echo",
+  ]);
+  expect(kernel.listRoutes()).toEqual([]);
+  await kernel.disposeAll();
+});

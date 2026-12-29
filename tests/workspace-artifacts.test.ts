@@ -1,0 +1,405 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createVidecyApp, type VidecyApp } from "../src/server/app";
+
+const tempDirs: string[] = [];
+const apps: VidecyApp[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createTestApp(workspaceDir: string, pluginsDir?: string): Promise<VidecyApp> {
+  const stateDir = await makeTempDir("videcy-art-state-");
+  const pDir = pluginsDir ?? join(stateDir, "plugins");
+  await mkdir(pDir, { recursive: true });
+  const source = await readFile(join(process.cwd(), "plugins/workspace-artifacts.ts"), "utf8");
+  // Point relative imports to the real project src/ so the isolated pluginsDir loads cleanly.
+  const rewritten = source
+    .replace("../src/core/process", join(process.cwd(), "src/core/process"))
+    .replace("../src/core/types", join(process.cwd(), "src/core/types"));
+  await writeFile(join(pDir, "workspace-artifacts.ts"), rewritten, "utf8");
+
+  const app = await createVidecyApp({
+    cwd: workspaceDir,
+    pluginsDir: pDir,
+    dbPath: join(stateDir, "videcy.sqlite"),
+    watchPlugins: false,
+  });
+  apps.push(app);
+  return app;
+}
+
+async function git(cwd: string, ...args: string[]): Promise<void> {
+  const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  if (exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${exitCode}): ${stderr}`);
+  }
+}
+
+afterEach(async () => {
+  while (apps.length) {
+    await apps.pop()!.close();
+  }
+  while (tempDirs.length) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("workspace-artifacts plugin", () => {
+  test("lists tree respecting ignored dirs, maxDepth, maxEntries, and symlink boundaries", async () => {
+    const root = await makeTempDir("videcy-ws-tree-");
+    const outside = await makeTempDir("videcy-ws-outside-");
+    await writeFile(join(outside, "secret.txt"), "top-secret");
+
+    await mkdir(join(root, "src/nested/deep"), { recursive: true });
+    await mkdir(join(root, "node_modules/pkg"), { recursive: true });
+    await mkdir(join(root, "dist"), { recursive: true });
+    await writeFile(join(root, "README.md"), "# Hello");
+    await writeFile(join(root, "src/index.ts"), "export const x = 1;\n");
+    await writeFile(join(root, "src/nested/deep/leaf.ts"), "export const y = 2;\n");
+    await writeFile(join(root, "node_modules/pkg/index.js"), "module.exports = {};");
+    await writeFile(join(root, "dist/bundle.js"), "console.log(1);");
+    await symlink(join(outside, "secret.txt"), join(root, "escape-link.txt"));
+
+    const app = await createTestApp(root);
+    const res = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree?maxDepth=2"));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      cwd: string;
+      entries: Array<{ name: string; path: string; kind: string; children?: Array<{ name: string; path: string; children?: unknown[] }> }>;
+      totalFiles: number;
+      truncated: boolean;
+    };
+    expect(data.cwd).toBe(await realpath(root));
+    const names = data.entries.map((e) => e.name);
+    expect(names).toEqual(["src", "README.md"]);
+    expect(names).not.toContain("node_modules");
+    expect(names).not.toContain("dist");
+    expect(names).not.toContain("escape-link.txt");
+
+    // maxDepth=2 stops before expanding src/nested/deep
+    const srcDir = data.entries[0]!;
+    const nestedDir = srcDir.children?.find((c) => c.name === "nested");
+    expect(nestedDir?.children).toEqual([]);
+
+    // maxEntries truncation
+    const truncRes = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree?maxEntries=1"));
+    const truncData = (await truncRes.json()) as { truncated: boolean; entries: unknown[] };
+    expect(truncData.truncated).toBe(true);
+    expect(truncData.entries).toHaveLength(1);
+  });
+
+  test("rejects path traversal, sibling-prefix escape, symlink escape, and sessionId/cwd mismatch with 403", async () => {
+    const parent = await makeTempDir("videcy-ws-sec-");
+    const root = join(parent, "app");
+    const sibling = join(parent, "app-secret");
+    await mkdir(root, { recursive: true });
+    await mkdir(sibling, { recursive: true });
+    await writeFile(join(root, "ok.txt"), "hello world");
+    await writeFile(join(sibling, "leak.txt"), "sibling secret");
+    await symlink(join(sibling, "leak.txt"), join(root, "symlink-leak.txt"));
+
+    const app = await createTestApp(root);
+    const session = app.store.createSession({ title: "s1", backendId: "local:harness", cwd: root });
+
+    // Path traversal (../)
+    const r1 = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/file?path=../app-secret/leak.txt"),
+    );
+    expect(r1.status).toBe(403);
+
+    // Absolute sibling-prefix path
+    const r2 = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/file?path=${encodeURIComponent(join(sibling, "leak.txt"))}`),
+    );
+    expect(r2.status).toBe(403);
+
+    // Symlink escape
+    const r3 = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/file?path=symlink-leak.txt"),
+    );
+    expect(r3.status).toBe(403);
+
+    // sessionId + mismatched cwd
+    const r4 = await app.fetch(
+      new Request(
+        `http://localhost/api/ext/workspace-artifacts/file?sessionId=${encodeURIComponent(session.id)}&cwd=${encodeURIComponent(sibling)}&path=ok.txt`,
+      ),
+    );
+    expect(r4.status).toBe(403);
+
+    // Unknown sessionId -> 404
+    const r5 = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/file?sessionId=missing-session&path=ok.txt"),
+    );
+    expect(r5.status).toBe(404);
+
+    // Valid read with matching sessionId
+    const ok = await app.fetch(
+      new Request(
+        `http://localhost/api/ext/workspace-artifacts/file?sessionId=${encodeURIComponent(session.id)}&path=ok.txt`,
+      ),
+    );
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ path: "ok.txt", isBinary: false, truncated: false, content: "hello world" });
+  });
+
+  test("detects binary files and truncates oversized text files", async () => {
+    const root = await makeTempDir("videcy-ws-bin-");
+    await writeFile(join(root, "img.bin"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+    await writeFile(join(root, "big.txt"), "A".repeat(4096));
+
+    const app = await createTestApp(root);
+
+    const binRes = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/file?path=img.bin"));
+    expect(binRes.status).toBe(200);
+    expect(await binRes.json()).toMatchObject({ path: "img.bin", isBinary: true, content: "" });
+
+    const bigRes = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/file?path=big.txt&maxBytes=1024"),
+    );
+    expect(bigRes.status).toBe(200);
+    const big = (await bigRes.json()) as { truncated: boolean; content: string; size: number };
+    expect(big.size).toBe(4096);
+    expect(big.truncated).toBe(true);
+    expect(big.content.length).toBe(1024);
+  });
+
+  test("returns isGitRepo: false for non-git directory and returns branch/files/diff for real git repo", async () => {
+    const nonGit = await makeTempDir("videcy-ws-nongit-");
+    const gitRepo = await makeTempDir("videcy-ws-git-");
+    await writeFile(join(nonGit, "plain.txt"), "no git here");
+
+    await git(gitRepo, "init");
+    await git(gitRepo, "config", "user.email", "test@example.com");
+    await git(gitRepo, "config", "user.name", "Test User");
+    await writeFile(join(gitRepo, "a.txt"), "line1\nline2\n");
+    await writeFile(join(gitRepo, "b.txt"), "keep\n");
+    await git(gitRepo, "add", ".");
+    await git(gitRepo, "commit", "-m", "init");
+
+    // Modify a.txt and add untracked c.txt
+    await writeFile(join(gitRepo, "a.txt"), "line1\nline2-changed\n");
+    await writeFile(join(gitRepo, "c.txt"), "new untracked file\n");
+
+    const app = await createTestApp(nonGit);
+
+    // Non-git directory
+    const rNonGit = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(nonGit)}`),
+    );
+    expect(rNonGit.status).toBe(200);
+    expect(await rNonGit.json()).toMatchObject({
+      isGitRepo: false,
+      branch: null,
+      files: [],
+      diff: "",
+      truncated: false,
+    });
+
+    // Real git repo
+    const rGit = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(gitRepo)}`),
+    );
+    expect(rGit.status).toBe(200);
+    const gitData = (await rGit.json()) as {
+      isGitRepo: boolean;
+      branch: string | null;
+      files: Array<{ path: string; status: string; unstaged: boolean; untracked: boolean }>;
+      diff: string;
+    };
+    expect(gitData.isGitRepo).toBe(true);
+    expect(typeof gitData.branch).toBe("string");
+    expect(gitData.files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "a.txt", unstaged: true, untracked: false }),
+        expect.objectContaining({ path: "c.txt", untracked: true }),
+      ]),
+    );
+    expect(gitData.diff).toContain("-line2");
+    expect(gitData.diff).toContain("+line2-changed");
+
+    // Single-file diff & traversal guard
+    const rSingle = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(gitRepo)}&path=b.txt`),
+    );
+    expect(rSingle.status).toBe(200);
+    expect(((await rSingle.json()) as { diff: string }).diff).toBe("");
+
+    const rEscape = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(gitRepo)}&path=../escape`),
+    );
+    expect(rEscape.status).toBe(403);
+  });
+
+  test("unregisters /api/ext routes immediately on disable, reload, and unload, and enforces 405/400/500", async () => {
+    const root = await makeTempDir("videcy-ws-life-");
+    await writeFile(join(root, "a.txt"), "hello");
+    const app = await createTestApp(root);
+
+    // GET /api/plugins lists registered routes
+    const pluginsRes = await app.fetch(new Request("http://localhost/api/plugins"));
+    const pluginsData = (await pluginsRes.json()) as { routes: Array<{ fullPath: string; method: string }> };
+    expect(pluginsData.routes.map((r) => `${r.method} ${r.fullPath}`)).toEqual(
+      expect.arrayContaining([
+        "GET /api/ext/workspace-artifacts/tree",
+        "GET /api/ext/workspace-artifacts/file",
+        "GET /api/ext/workspace-artifacts/changes",
+      ]),
+    );
+
+    // 405 Method Not Allowed with Allow header
+    const r405 = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/tree", { method: "POST" }),
+    );
+    expect(r405.status).toBe(405);
+    expect(r405.headers.get("Allow")).toBe("GET");
+
+    // 400 Invalid route encoding
+    const r400 = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/%E0%A4%A"),
+    );
+    expect(r400.status).toBe(400);
+
+    // Disable plugin -> 404 immediately
+    await app.pluginHost.setPluginEnabled("workspace-artifacts", false);
+    const rDisabled = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree"));
+    expect(rDisabled.status).toBe(404);
+
+    // Re-enable plugin -> 200 again
+    await app.pluginHost.setPluginEnabled("workspace-artifacts", true);
+    const rReenabled = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree"));
+    expect(rReenabled.status).toBe(200);
+
+    // Hot-reload replacing route set -> old route becomes 404, new route works
+    const saveRes = await app.pluginHost.saveAndReloadPlugin(
+      "workspace-artifacts.ts",
+      `export default {
+        name: "workspace-artifacts",
+        setup(ctx) {
+          ctx.registerRoute({ method: "GET", path: "/v2", handler: () => new Response("v2") });
+          ctx.registerRoute({ method: "GET", path: "/boom", handler: () => { throw new Error("kaboom"); } });
+          ctx.registerRoute({ method: "GET", path: "/bad-return", handler: () => ("not-a-response" as unknown as Response) });
+        },
+      };`,
+    );
+    expect(saveRes.status.status).toBe("loaded");
+    expect((await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree"))).status).toBe(404);
+    expect(await (await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/v2"))).text()).toBe("v2");
+
+    // 500 on handler error or non-Response return
+    const rBoom = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/boom"));
+    expect(rBoom.status).toBe(500);
+    expect(await rBoom.json()).toMatchObject({ error: "kaboom" });
+
+    const rBad = await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/bad-return"));
+    expect(rBad.status).toBe(500);
+
+    // Unmount -> 404
+    await app.kernel.unmountPlugin("workspace-artifacts");
+    expect((await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/v2"))).status).toBe(404);
+  });
+
+  test("POST /api/plugins/verify dry-runs workspace-artifacts and reports capabilities.routes without polluting kernel", async () => {
+    const root = await makeTempDir("videcy-ws-verify-");
+    const emptyPluginsDir = await makeTempDir("videcy-ws-empty-plugins-");
+    const stateDir = await makeTempDir("videcy-ws-verify-state-");
+    const app = await createVidecyApp({
+      cwd: root,
+      pluginsDir: emptyPluginsDir,
+      dbPath: join(stateDir, "videcy.sqlite"),
+      watchPlugins: false,
+    });
+    apps.push(app);
+
+    const realHost = app.pluginHost;
+    // Verify against real repo plugins/ directory so relative imports resolve
+    const realSource = await readFile(join(process.cwd(), "plugins/workspace-artifacts.ts"), "utf8");
+    const res = await app.fetch(
+      new Request("http://localhost/api/plugins/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: "workspace-artifacts.ts",
+          source: realSource
+            .replace("../src/core/process", join(process.cwd(), "src/core/process"))
+            .replace("../src/core/types", join(process.cwd(), "src/core/types")),
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { ok: boolean; pluginName: string; capabilities: { routes: string[] } };
+    expect(data.ok).toBe(true);
+    expect(data.pluginName).toBe("workspace-artifacts");
+    expect(data.capabilities.routes).toEqual([
+      "GET /api/ext/workspace-artifacts/tree",
+      "GET /api/ext/workspace-artifacts/file",
+      "GET /api/ext/workspace-artifacts/changes",
+    ]);
+    // Live kernel remains unpolluted
+    expect(app.kernel.listRoutes()).toEqual([]);
+    expect((await app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/tree"))).status).toBe(404);
+    void realHost;
+  });
+
+  test("handles UTF-8 filenames in git status/diff, streams large diffs with truncation, and returns 400 on symlink loops (ELOOP)", async () => {
+    const gitRepo = await makeTempDir("videcy-ws-edge-");
+    await git(gitRepo, "init");
+    await git(gitRepo, "config", "user.email", "test@example.com");
+    await git(gitRepo, "config", "user.name", "Test User");
+    await writeFile(join(gitRepo, "测试文件.txt"), "初始内容\n");
+    await writeFile(join(gitRepo, "large.txt"), "0".repeat(100) + "\n");
+    await git(gitRepo, "add", ".");
+    await git(gitRepo, "commit", "-m", "init");
+
+    // Modify UTF-8 file and create a >250KB diff in large.txt
+    await writeFile(join(gitRepo, "测试文件.txt"), "更新内容\n");
+    await writeFile(join(gitRepo, "large.txt"), ("X".repeat(100) + "\n").repeat(2500));
+
+    // Create a circular symlink loop (a -> b, b -> a)
+    await symlink(join(gitRepo, "loop-b"), join(gitRepo, "loop-a"));
+    await symlink(join(gitRepo, "loop-a"), join(gitRepo, "loop-b"));
+
+    const app = await createTestApp(gitRepo);
+
+    // UTF-8 filename appears unescaped in git status and works with single-file diff
+    const rUtf8 = await app.fetch(
+      new Request(
+        `http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(gitRepo)}&path=${encodeURIComponent("测试文件.txt")}`,
+      ),
+    );
+    expect(rUtf8.status).toBe(200);
+    const utf8Data = (await rUtf8.json()) as {
+      files: Array<{ path: string }>;
+      diff: string;
+    };
+    expect(utf8Data.files.some((f) => f.path === "测试文件.txt")).toBe(true);
+    expect(utf8Data.diff).toContain("更新内容");
+
+    // Streaming truncation for large diff (> 200_000 bytes)
+    const rLarge = await app.fetch(
+      new Request(`http://localhost/api/ext/workspace-artifacts/changes?cwd=${encodeURIComponent(gitRepo)}`),
+    );
+    expect(rLarge.status).toBe(200);
+    const largeData = (await rLarge.json()) as { truncated: boolean; diff: string };
+    expect(largeData.truncated).toBe(true);
+    expect(largeData.diff.length).toBeLessThanOrEqual(200_000);
+
+    // ELOOP returns 400 instead of 500
+    const rLoopFile = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/file?path=loop-a"),
+    );
+    expect(rLoopFile.status).toBe(400);
+
+    const rLoopChanges = await app.fetch(
+      new Request("http://localhost/api/ext/workspace-artifacts/changes?path=loop-a"),
+    );
+    expect(rLoopChanges.status).toBe(400);
+  });
+});

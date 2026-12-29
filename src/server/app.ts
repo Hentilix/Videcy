@@ -3,7 +3,7 @@ import type { SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { builtinBackendsPlugin } from "../backends/builtin-plugin";
-import { VidecyKernel } from "../core/kernel";
+import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
@@ -310,6 +310,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         presets: kernel.listPresets(),
         files,
         commands: kernel.listCommands().map((c) => ({ name: c.name, description: c.description })),
+        routes: kernel.listRoutes(),
       });
     }
 
@@ -489,6 +490,51 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           Connection: "keep-alive",
         },
       });
+    }
+
+    if (pathname.startsWith("/api/ext/")) {
+      let decodedPathname: string;
+      try {
+        const decodedSegments = pathname.split("/").map((seg) => decodeURIComponent(seg));
+        if (decodedSegments.some((seg) => seg.includes("/") || seg.includes("\\") || seg.includes("\0"))) {
+          return json({ error: "Invalid route encoding" }, 400);
+        }
+        decodedPathname = decodedSegments.join("/");
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return json({ error: "Invalid route encoding" }, 400);
+      }
+      const match = kernel.matchRoute(method, decodedPathname);
+      if (match.kind === "method_not_allowed") {
+        return new Response(
+          JSON.stringify({ error: `Method ${method} not allowed for ${decodedPathname}` }),
+          {
+            status: 405,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+              Allow: match.allowedMethods.join(", "),
+            },
+          },
+        );
+      }
+      if (match.kind === "ok") {
+        try {
+          const res = await match.route.handler({
+            req,
+            url,
+            cwd: options.cwd,
+            resolveSessionCwd: (sessionId) => store.getSession(sessionId)?.cwd,
+            kernel,
+          });
+          if (!(res instanceof Response)) {
+            return json({ error: `Plugin route "${match.route.fullPath}" did not return a Response` }, 500);
+          }
+          return res;
+        } catch (err) {
+          return json({ error: toSafeError(err).message }, 500);
+        }
+      }
     }
 
     return json({ error: `Unknown API route: ${method} ${pathname}` }, 404);
