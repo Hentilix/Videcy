@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { McpService } from "../plugins/mcp-client";
+import { mcpBridgeToolName } from "../plugins/mcp-client";
 import { VidecyKernel } from "../src/core/kernel";
 import { PluginHost } from "../src/core/plugin-host";
 import { createVidecyApp } from "../src/server/app";
@@ -570,4 +571,108 @@ test("unloading during initialize interrupts callers without waiting for the req
   expect(await kernel.unmountPlugin(name)).toEqual([]);
   for (const result of await pending) expect(result.status).toBe("rejected");
   expectGone(pids()[0]);
+});
+
+test("MCP tools are dynamically bridged to kernel tool bus and unregistered on disconnect or unload", async () => {
+  const service = await mount(config());
+  expect(kernel.listTools()).toEqual([]);
+
+  await service.listTools("local");
+  const bridged = kernel.listTools();
+  expect(bridged.map((t) => t.name)).toEqual(["mcp__local__echo"]);
+  expect(bridged[0]?.description).toContain("Echo text");
+
+  const res = await kernel.callTool(
+    "mcp__local__echo",
+    { text: "via-kernel" },
+    { sessionId: "s1", cwd: dir, signal: new AbortController().signal },
+  );
+  expect(res).toEqual({ output: "via-kernel", isError: false });
+
+  // Unmount removes bridged tools
+  expect(await kernel.unmountPlugin(name)).toEqual([]);
+  expect(kernel.listTools()).toEqual([]);
+
+  // Disconnect / crash also unregisters bridged tools
+  const service2 = await mount(config("eof"));
+  await service2.listTools("local");
+  expect(kernel.listTools().map((t) => t.name)).toEqual(["mcp__local__echo"]);
+  const afterCrash = await kernel.callTool(
+    "mcp__local__echo",
+    { text: "crash" },
+    { sessionId: "s1", cwd: dir, signal: new AbortController().signal },
+  );
+  expect(afterCrash.isError).toBe(true);
+  expect(kernel.listTools()).toEqual([]);
+});
+
+test("mcpBridgeToolName sanitizes special characters, caps length at 64, and avoids collisions", () => {
+  const used = new Set<string>();
+  const a = mcpBridgeToolName("my.srv", "read/file", used);
+  used.add(a);
+  const b = mcpBridgeToolName("my.srv", "read:file", used);
+  used.add(b);
+  const longName = mcpBridgeToolName("very-long-server-name", "x".repeat(80), used);
+
+  expect(a).toBe("mcp__my_srv__read_file");
+  expect(b).not.toBe(a);
+  expect(a).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  expect(b).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  expect(longName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+});
+
+test("cross-server sanitized MCP tool name collision uses hash disambiguation instead of dropping tools", async () => {
+  const srv = config().servers.local;
+  const service = await mount({ servers: { "my.srv": srv, my_srv: srv } });
+
+  await service.listTools("my.srv");
+  await service.listTools("my_srv");
+
+  const tools = kernel.listTools();
+  expect(tools).toHaveLength(2);
+  const names = tools.map((t) => t.name);
+  expect(names).toContain("mcp__my_srv__echo");
+  const hashed = names.find((n) => n !== "mcp__my_srv__echo")!;
+  expect(hashed).toMatch(/^mcp__my_srv__echo_[0-9a-f]{8}$/);
+
+  const res1 = await kernel.callTool(
+    "mcp__my_srv__echo",
+    { text: "from-first" },
+    { sessionId: "s1", cwd: dir, signal: new AbortController().signal },
+  );
+  const res2 = await kernel.callTool(
+    hashed,
+    { text: "from-second" },
+    { sessionId: "s1", cwd: dir, signal: new AbortController().signal },
+  );
+  expect(res1).toEqual({ output: "from-first", isError: false });
+  expect(res2).toEqual({ output: "from-second", isError: false });
+});
+
+test("MCP listTools does not leave zombie tools when connection closes right after response", async () => {
+  writeFileSync(
+    join(dir, "exit-after-list.ts"),
+    String.raw`
+      import { createInterface } from "node:readline";
+      const send = (frame: object) => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { method, id } = JSON.parse(line);
+        if (method === "initialize") {
+          send({ id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "x", version: "1" } } });
+        } else if (method === "tools/list") {
+          send({ id, result: { tools: [{ name: "ephemeral", description: "Gone on exit" }] } });
+          process.exit(0);
+        }
+      }
+    `,
+  );
+  const service = await mount({
+    servers: {
+      flaky: { command: process.execPath, args: ["exit-after-list.ts"], cwd: dir, timeoutMs: 2000 },
+    },
+  });
+  await service.listTools("flaky").catch(() => {});
+  // Give process exit cleanup a moment to settle
+  await Bun.sleep(50);
+  expect(kernel.listTools()).toEqual([]);
 });

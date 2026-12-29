@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
-import type { VidecyPlugin } from "../src/core/types";
+import type { Disposable, VidecyPlugin } from "../src/core/types";
 
 const isWindows = process.platform === "win32";
 
@@ -39,6 +39,7 @@ export interface McpServerConfig {
   cwd?: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  autoConnect?: boolean;
 }
 
 export interface McpConfig {
@@ -106,7 +107,8 @@ function parseMcpConfig({ servers = {} }: McpConfig) {
         (cfg.args !== undefined && (!Array.isArray(cfg.args) || !cfg.args.every(arg => typeof arg === "string"))) ||
         (cfg.cwd !== undefined && !validPath(cfg.cwd)) ||
         (cfg.env !== undefined && (!plainObject(cfg.env) || !Object.values(cfg.env).every(v => typeof v === "string"))) ||
-        (cfg.timeoutMs !== undefined && (!Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0))) {
+        (cfg.timeoutMs !== undefined && (!Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0)) ||
+        (cfg.autoConnect !== undefined && typeof cfg.autoConnect !== "boolean")) {
         invalidServers.push(`Invalid MCP server: ${JSON.stringify(name)}`);
         continue;
       }
@@ -129,17 +131,83 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+export function mcpBridgeToolName(serverName: string, toolName: string, usedNames?: Set<string>): string {
+  const safeServer = serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeTool = toolName.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const base = `mcp__${safeServer}__${safeTool}`;
+  if (base.length <= 64 && !usedNames?.has(base)) {
+    return base;
+  }
+  const hash = (Number(Bun.hash(`${serverName}\0${toolName}`)) >>> 0).toString(16).padStart(8, "0");
+  return `${base.slice(0, 55)}_${hash}`;
+}
+
 export default {
   name: "user:mcp-client",
   description: "List and call tools on local stdio MCP servers.",
   setup(ctx) {
     const { servers, invalidServers } = parseMcpConfig(ctx.getConfig<McpConfig>());
     const pool = new Map<string, McpStdioConnection>();
+    const bridgedTools = new Map<string, Disposable[]>();
     const closing = new Set<Promise<void>>();
     let disposed = false;
 
     function checkActive() {
       if (disposed) throw new Error("MCP client disposed");
+    }
+
+    function clearServerTools(serverName: string) {
+      const handles = bridgedTools.get(serverName);
+      if (!handles) return;
+      bridgedTools.delete(serverName);
+      for (const dispose of handles) {
+        try {
+          void dispose();
+        } catch {
+          // Ignore individual tool cleanup errors
+        }
+      }
+    }
+
+    function syncServerTools(serverName: string, tools: McpToolInfo[]) {
+      if (disposed) return;
+      clearServerTools(serverName);
+      const handles: Disposable[] = [];
+      const usedNames = new Set<string>(ctx.kernel.listTools().map((t) => t.name));
+      for (const tool of tools) {
+        const bridgedName = mcpBridgeToolName(serverName, tool.name, usedNames);
+        usedNames.add(bridgedName);
+        const parameters =
+          tool.inputSchema && plainObject(tool.inputSchema) && tool.inputSchema.type === "object"
+            ? tool.inputSchema
+            : { type: "object", properties: {} };
+        const description = tool.description?.trim()
+          ? `[MCP:${serverName}] ${tool.description.trim()}`
+          : `MCP tool ${tool.name} on server ${serverName}`;
+        try {
+          const dispose = ctx.registerTool({
+            name: bridgedName,
+            description,
+            parameters,
+            async execute(args, execCtx) {
+              if (execCtx.signal.aborted) {
+                return { output: `Tool "${bridgedName}" aborted`, isError: true };
+              }
+              const res = await service.callTool(serverName, tool.name, args);
+              return {
+                output: res.text || "(empty result)",
+                isError: res.isError,
+              };
+            },
+          });
+          handles.push(dispose);
+        } catch {
+          // Skip conflicting or invalid tool names without blocking sibling MCP tools
+        }
+      }
+      if (handles.length) {
+        bridgedTools.set(serverName, handles);
+      }
     }
 
     async function connect(name: string) {
@@ -150,6 +218,7 @@ export default {
       if (!connection) {
         connection = new McpStdioConnection(cfg, cleanup => {
           pool.delete(name);
+          clearServerTools(name);
           closing.add(cleanup);
           void cleanup.then(() => closing.delete(cleanup), error => {
             closing.delete(cleanup);
@@ -164,6 +233,7 @@ export default {
 
     async function disposeAll() {
       disposed = true;
+      for (const name of [...bridgedTools.keys()]) clearServerTools(name);
       for (const connection of pool.values()) connection.close(new Error("MCP client disposed"));
       await Promise.all(closing);
     }
@@ -190,7 +260,12 @@ export default {
             tools.push(info);
           }
           if (result.nextCursor !== undefined && typeof result.nextCursor !== "string") throw new Error("Invalid MCP nextCursor");
-          if (!result.nextCursor) return tools;
+          if (!result.nextCursor) {
+            if (pool.get(name) === connection && connection.connected) {
+              syncServerTools(name, tools);
+            }
+            return tools;
+          }
           cursor = result.nextCursor;
         }
         throw new Error("MCP tools/list exceeded 20 pages");
@@ -270,6 +345,11 @@ export default {
       });
     }
     ctx.effect(() => () => disposeAll());
+    for (const [serverName, cfg] of servers) {
+      if (cfg.autoConnect === true) {
+        void service.listTools(serverName).catch(() => {});
+      }
+    }
   },
 } satisfies VidecyPlugin;
 

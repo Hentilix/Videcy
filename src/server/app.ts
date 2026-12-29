@@ -311,7 +311,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         files,
         commands: kernel.listCommands().map((c) => ({ name: c.name, description: c.description })),
         routes: kernel.listRoutes(),
+        tools: kernel.listTools(),
       });
+    }
+
+    if (method === "GET" && pathname === "/api/tools") {
+      return json({ tools: kernel.listTools() });
     }
 
     if (method === "POST" && pathname === "/api/plugins/verify") {

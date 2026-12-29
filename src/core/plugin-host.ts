@@ -459,7 +459,7 @@ export class PluginHost {
     const timeoutMs = options?.timeoutMs ?? 3000;
     const started = performance.now();
     const result: PluginVerifyResult = {
-      ok: false, capabilities: {commands: [], presets: [], widgets: [], backends: [], routes: []}, durationMs: 0,
+      ok: false, capabilities: {commands: [], presets: [], widgets: [], backends: [], routes: [], tools: []}, durationMs: 0,
     };
     const trimmed = filename.trim();
     if (!trimmed || basename(trimmed) !== trimmed || !this.isPluginFile(trimmed)) {
@@ -519,6 +519,7 @@ export class PluginHost {
         widgets: tempKernel.listWidgets().map(w => w.id),
         backends: (await verifyWithin(tempKernel.listBackends(), "backend.available", timeoutMs)).map(b => b.id),
         routes: tempKernel.listRoutes().map(r => `${r.method} ${r.fullPath}`),
+        tools: tempKernel.listTools().map(t => t.name),
       };
       result.ok = true;
     } catch (error) {

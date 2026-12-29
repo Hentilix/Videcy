@@ -226,6 +226,37 @@ export interface RegisteredPluginRoute {
   handler: PluginRoute["handler"];
 }
 
+export interface ToolExecutionContext {
+  sessionId: string;
+  cwd: string;
+  signal: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface ToolExecutionResult {
+  output: string;
+  isError?: boolean;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  timeoutMs?: number;
+  execute(
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext,
+  ): Promise<ToolExecutionResult | string> | ToolExecutionResult | string;
+}
+
+export interface ToolMetadata {
+  pluginName: string;
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
 export type Disposable = () => void | Promise<void>;
 
 export interface PluginStatus {
@@ -245,6 +276,7 @@ export interface PluginVerifyCapabilities {
   widgets: string[];
   backends: string[];
   routes: string[];
+  tools: string[];
 }
 
 export interface PluginVerifyResult {
@@ -275,6 +307,8 @@ export interface KernelView {
   listCommands(): SlashCommand[];
   listWidgets(): PluginWidget[];
   listRoutes(): Array<Omit<RegisteredPluginRoute, "handler">>;
+  listTools(): ToolMetadata[];
+  callTool(name: string, args: unknown, ctx: ToolExecutionContext): Promise<ToolExecutionResult>;
   listPlugins(): PluginStatus[];
   getService<T = unknown>(key: string): T | undefined;
 }
@@ -289,6 +323,7 @@ export interface PluginContext {
   registerCommand(command: SlashCommand): void;
   registerWidget(widget: PluginWidget): void;
   registerRoute(route: PluginRoute): void;
+  registerTool(tool: ToolDefinition): Disposable;
   onBeforeRun(hook: (ctx: RunHookContext) => void | Promise<void>, priority?: number): void;
   onAfterRun(hook: (ctx: AfterRunContext) => void | Promise<void>, priority?: number): void;
   provideService<T>(key: string, service: T): void;

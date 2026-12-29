@@ -25,6 +25,7 @@ export const builtinBackendsPlugin: VidecyPlugin = {
         apiKeyEnv: "DEEPSEEK_API_KEY",
         defaultBaseUrl: "https://api.deepseek.com/v1",
         defaultModel: "deepseek-chat",
+        kernel: ctx.kernel,
       }),
     );
     ctx.registerBackend(
@@ -36,6 +37,7 @@ export const builtinBackendsPlugin: VidecyPlugin = {
         apiKeyEnv: "OPENAI_API_KEY",
         defaultBaseUrl: "https://api.openai.com/v1",
         defaultModel: "gpt-4o-mini",
+        kernel: ctx.kernel,
       }),
     );
     ctx.registerBackend(createAcpBackend({

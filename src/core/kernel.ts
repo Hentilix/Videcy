@@ -16,6 +16,10 @@ import type {
   RunHookContext,
   RunRequest,
   SlashCommand,
+  ToolDefinition,
+  ToolExecutionContext,
+  ToolExecutionResult,
+  ToolMetadata,
   UnifiedEvent,
   VidecyPlugin,
 } from "./types";
@@ -23,6 +27,55 @@ import type {
 const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 const VALID_PLUGIN_ROUTE_NAMESPACE = /^[a-zA-Z0-9._:@-]+$/;
 const VALID_ROUTE_PATH = /^\/[a-zA-Z0-9._~/-]+$/;
+const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_TOOL_OUTPUT_CHARS = 200_000;
+
+interface RegisteredTool extends ToolMetadata {
+  execute: ToolDefinition["execute"];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function normalizeToolDefinition(pluginName: string, tool: ToolDefinition): RegisteredTool {
+  if (!tool || typeof tool !== "object") {
+    throw new Error("Invalid tool definition");
+  }
+  if (typeof tool.name !== "string" || !VALID_TOOL_NAME.test(tool.name)) {
+    throw new Error(`Invalid tool name: "${String(tool.name)}"`);
+  }
+  if (typeof tool.description !== "string" || !tool.description.trim()) {
+    throw new Error(`Tool "${tool.name}" description must be a non-empty string`);
+  }
+  if (!isPlainObject(tool.parameters) || tool.parameters.type !== "object") {
+    throw new Error(`Tool "${tool.name}" parameters must be a JSON Schema object with type "object"`);
+  }
+  if (typeof tool.execute !== "function") {
+    throw new Error(`Tool "${tool.name}" execute must be a function`);
+  }
+  if (tool.timeoutMs !== undefined && (typeof tool.timeoutMs !== "number" || !Number.isFinite(tool.timeoutMs) || tool.timeoutMs <= 0)) {
+    throw new Error(`Tool "${tool.name}" timeoutMs must be a positive finite number`);
+  }
+  return {
+    pluginName,
+    name: tool.name,
+    description: tool.description,
+    parameters: structuredClone(tool.parameters),
+    ...(tool.timeoutMs !== undefined ? { timeoutMs: tool.timeoutMs } : {}),
+    execute: tool.execute,
+  };
+}
+
+function capToolOutput(result: ToolExecutionResult): ToolExecutionResult {
+  if (result.output.length <= MAX_TOOL_OUTPUT_CHARS) return result;
+  return {
+    output: result.output.slice(0, MAX_TOOL_OUTPUT_CHARS) + "\n...[truncated]",
+    isError: result.isError,
+  };
+}
 
 function normalizePluginRoute(pluginName: string, route: PluginRoute): RegisteredPluginRoute {
   if (!VALID_PLUGIN_ROUTE_NAMESPACE.test(pluginName) || pluginName === "." || pluginName === "..") {
@@ -132,6 +185,11 @@ export class PluginScope {
     this.disposables.push(disposable);
   }
 
+  remove(disposable: Disposable): void {
+    const idx = this.disposables.lastIndexOf(disposable);
+    if (idx >= 0) this.disposables.splice(idx, 1);
+  }
+
   get size(): number {
     return this.disposables.length;
   }
@@ -170,6 +228,7 @@ export class VidecyKernel implements KernelView {
   private readonly commands = new Map<string, SlashCommand>();
   private readonly widgets = new Map<string, PluginWidget>();
   private readonly routes = new Map<string, RegisteredPluginRoute>();
+  private readonly tools = new Map<string, RegisteredTool>();
   private readonly services = new Map<string, unknown>();
   private readonly scopes = new Map<string, PluginScope>();
   private readonly pluginStatuses = new Map<string, PluginStatus>();
@@ -267,6 +326,40 @@ export class VidecyKernel implements KernelView {
       registerRoute: (route) => {
         const record = normalizePluginRoute(scope.name, route);
         register("route", this.routes, `${record.method} ${record.fullPath}`, record);
+      },
+      registerTool: (tool) => {
+        const record = normalizeToolDefinition(scope.name, tool);
+        const id = "tool:" + record.name;
+        if (owned.has(id) || this.tools.has(record.name)) {
+          throw new Error(`Duplicate tool: ${record.name}`);
+        }
+        let active = true;
+        const check = () => {
+          if (!active) return;
+          if (this.tools.has(record.name)) throw new Error(`Duplicate tool: ${record.name}`);
+        };
+        const write = () => {
+          if (!active) return;
+          this.tools.set(record.name, record);
+        };
+        if (stage && !stage.committed) {
+          stage.checks.push(check);
+          stage.writes.push(write);
+        } else {
+          write();
+        }
+        owned.add(id);
+        const dispose: Disposable = () => {
+          if (!active) return;
+          active = false;
+          owned.delete(id);
+          scope.remove(dispose);
+          if (this.tools.get(record.name) === record) {
+            this.tools.delete(record.name);
+          }
+        };
+        scope.add(dispose);
+        return dispose;
       },
       onBeforeRun: (fn, priority = 100) => {
         const entry: HookEntry<RunHookContext> = { pluginName: scope.name, priority, fn };
@@ -463,6 +556,88 @@ export class VidecyKernel implements KernelView {
 
   listRoutes(): Array<Omit<RegisteredPluginRoute, "handler">> {
     return Array.from(this.routes.values(), ({ handler: _handler, ...meta }) => ({ ...meta }));
+  }
+
+  listTools(): ToolMetadata[] {
+    return Array.from(this.tools.values(), ({ execute: _execute, parameters, ...meta }) => ({
+      ...meta,
+      parameters: structuredClone(parameters),
+    }));
+  }
+
+  async callTool(name: string, args: unknown, ctx: ToolExecutionContext): Promise<ToolExecutionResult> {
+    const record = this.tools.get(name);
+    if (!record) {
+      return { output: `Unknown tool: ${name}`, isError: true };
+    }
+    if (ctx.signal.aborted) {
+      return { output: `Tool "${name}" aborted`, isError: true };
+    }
+    const normalizedArgs = args === undefined ? {} : args;
+    if (!isPlainObject(normalizedArgs)) {
+      return { output: "Tool arguments must be a JSON object", isError: true };
+    }
+
+    const rawTimeout = ctx.timeoutMs ?? record.timeoutMs ?? 15_000;
+    const timeoutMs = Number.isFinite(rawTimeout)
+      ? Math.max(100, Math.min(120_000, Math.floor(rawTimeout)))
+      : 15_000;
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const abortPromise = new Promise<ToolExecutionResult>((resolve) => {
+      onAbort = () => {
+        controller.abort(ctx.signal.reason ?? new Error(`Tool "${name}" aborted`));
+        resolve({ output: `Tool "${name}" aborted`, isError: true });
+      };
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    const timeoutPromise = new Promise<ToolExecutionResult>((resolve) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Tool "${name}" timed out after ${timeoutMs}ms`);
+        controller.abort(err);
+        resolve({ output: err.message, isError: true });
+      }, timeoutMs);
+    });
+
+    const execPromise = Promise.resolve().then(() =>
+      record.execute(normalizedArgs, {
+        sessionId: ctx.sessionId,
+        cwd: ctx.cwd,
+        signal: controller.signal,
+        timeoutMs,
+      }),
+    );
+    // Prevent unhandled rejections if timeout or abort wins the race.
+    execPromise.catch(() => {});
+
+    try {
+      const raced = await Promise.race([
+        execPromise.then((value): ToolExecutionResult => {
+          if (typeof value === "string") {
+            return { output: value, isError: false };
+          }
+          if (value && typeof value === "object" && typeof (value as ToolExecutionResult).output === "string") {
+            return {
+              output: (value as ToolExecutionResult).output,
+              isError: (value as ToolExecutionResult).isError === true,
+            };
+          }
+          return { output: "Invalid tool result", isError: true };
+        }),
+        abortPromise,
+        timeoutPromise,
+      ]);
+      return capToolOutput(raced);
+    } catch (err) {
+      return capToolOutput({ output: toSafeError(err).message, isError: true });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
+    }
   }
 
   matchRoute(
