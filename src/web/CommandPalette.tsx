@@ -1,6 +1,7 @@
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { SessionSearchHit } from "../core/types";
 
-export type CommandPaletteGroup = "action" | "session" | "command" | "backend" | "preset";
+export type CommandPaletteGroup = "action" | "session" | "message" | "command" | "backend" | "preset";
 
 export interface CommandPaletteItem {
   id: string;
@@ -19,11 +20,41 @@ export interface CommandPaletteProps {
   open: boolean;
   items: CommandPaletteItem[];
   onClose: () => void;
+  onSearchMessages?: (query: string, signal: AbortSignal) => Promise<SessionSearchHit[]>;
+  onSelectSearchHit?: (hit: SessionSearchHit) => void | Promise<void>;
+  activeSessionId?: string | null;
+  sessionBusy?: boolean;
 }
 
 const groups: Record<CommandPaletteGroup, string> = {
-  action:"快捷操作", session:"会话跳转", command:"斜杠命令", backend:"切换订阅", preset:"Agent 预设",
+  action:"快捷操作", session:"会话跳转", message:"历史消息", command:"斜杠命令", backend:"切换订阅", preset:"Agent 预设",
 };
+
+const MAX_SEARCH_QUERY_LEN = 200;
+
+export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
+  const term = query.replace(/\s+/g, " ").trim();
+  if (!term || !snippet) return snippet;
+  const lowerSnippet = snippet.toLowerCase();
+  const lowerTerm = term.toLowerCase();
+  if (lowerSnippet.length !== snippet.length || lowerTerm.length !== term.length) {
+    return snippet;
+  }
+  const nodes: ReactNode[] = [];
+  let pos = 0;
+  let key = 0;
+  while (pos < snippet.length) {
+    const idx = lowerSnippet.indexOf(lowerTerm, pos);
+    if (idx < 0) {
+      nodes.push(snippet.slice(pos));
+      break;
+    }
+    if (idx > pos) nodes.push(snippet.slice(pos, idx));
+    nodes.push(<mark key={key++} className="search-highlight">{snippet.slice(idx, idx + term.length)}</mark>);
+    pos = idx + term.length;
+  }
+  return nodes.length ? nodes : snippet;
+}
 
 export function filterPaletteItems(items: CommandPaletteItem[], query: string): CommandPaletteItem[] {
   const term = query.trim().toLowerCase();
@@ -32,16 +63,72 @@ export function filterPaletteItems(items: CommandPaletteItem[], query: string): 
   )));
 }
 
-export function CommandPalette({open, items, onClose}: CommandPaletteProps) {
-  return open ? <PaletteDialog items={items} onClose={onClose} /> : null;
+export function CommandPalette({open, items, onClose, onSearchMessages, onSelectSearchHit, activeSessionId, sessionBusy}: CommandPaletteProps) {
+  return open ? <PaletteDialog items={items} onClose={onClose} onSearchMessages={onSearchMessages}
+    onSelectSearchHit={onSelectSearchHit} activeSessionId={activeSessionId} sessionBusy={sessionBusy} /> : null;
 }
 
-function PaletteDialog({items, onClose}: Omit<CommandPaletteProps, "open">) {
+function PaletteDialog({items, onClose, onSearchMessages, onSelectSearchHit, activeSessionId, sessionBusy}: Omit<CommandPaletteProps, "open">) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
+  const [remoteHits, setRemoteHits] = useState<SessionSearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const current = useRef<HTMLButtonElement>(null);
-  const filtered = filterPaletteItems(items, query);
+
+  const trimmedQuery = query.trim();
+  const queryTooLong = trimmedQuery.length > MAX_SEARCH_QUERY_LEN;
+
+  useEffect(() => {
+    setRemoteHits([]);
+    if (!trimmedQuery || queryTooLong || !onSearchMessages) {
+      setSearching(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearching(true);
+    const timer = setTimeout(() => {
+      void onSearchMessages(trimmedQuery, controller.signal)
+        .then(hits => {
+          if (!controller.signal.aborted) {
+            setRemoteHits(hits);
+            setSearching(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setRemoteHits([]);
+            setSearching(false);
+          }
+        });
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmedQuery, queryTooLong, onSearchMessages]);
+
+  const localFiltered = filterPaletteItems(items, query);
+  const localSessionIds = new Set(
+    localFiltered.filter(i => i.group === "session" && i.id.startsWith("session:")).map(i => i.id.slice("session:".length)),
+  );
+  const messageItems: CommandPaletteItem[] = query.trim()
+    ? remoteHits
+        .filter(hit => !(hit.matchKind === "title" && localSessionIds.has(hit.sessionId)))
+        .map((hit): CommandPaletteItem => ({
+          id: "message:" + hit.sessionId + (hit.messageId ? ":" + hit.messageId : ""),
+          group: "message",
+          label: hit.sessionTitle,
+          description: hit.snippet,
+          badge: [hit.role, hit.archivedAt ? "已归档" : undefined].filter(Boolean).join(" · ") || (hit.matchKind === "title" ? "标题" : undefined),
+          active: hit.sessionId === activeSessionId,
+          disabled: sessionBusy,
+          onSelect: () => onSelectSearchHit?.(hit),
+        }))
+    : [];
+  const filtered = (Object.keys(groups) as CommandPaletteGroup[]).flatMap(group =>
+    group === "message" ? messageItems : localFiltered.filter(item => item.group === group),
+  );
   const activeIndex = Math.max(0, Math.min(index, filtered.length - 1));
   const selected = filtered[activeIndex];
 
@@ -81,26 +168,35 @@ function PaletteDialog({items, onClose}: Omit<CommandPaletteProps, "open">) {
           input.current!.focus();
         }
       }}>
-      <input ref={input} className="command-palette-input" placeholder="搜索操作、会话、命令、订阅或预设"
+      <input ref={input} className="command-palette-input" placeholder="搜索操作、会话、历史消息、命令、订阅或预设"
         role="combobox" aria-label="搜索命令" aria-expanded="true" aria-controls="palette-options"
         aria-activedescendant={selected && "palette-option-" + activeIndex} value={query}
         onChange={e => { setQuery(e.target.value); setIndex(0); }} />
       <div className="command-palette-list" id="palette-options" role="listbox" aria-label="搜索结果">
-        {!selected && <div className="command-palette-empty">没有匹配项</div>}
+        {searching && <div className="command-palette-status">正在检索历史消息…</div>}
+        {queryTooLong && <div className="command-palette-status">跨会话搜索关键词最多支持 {MAX_SEARCH_QUERY_LEN} 个字符</div>}
+        {!selected && !searching && !queryTooLong && <div className="command-palette-empty">没有匹配项</div>}
         {filtered.map((item, i) => <Fragment key={item.id}>
           {item.group !== filtered[i-1]?.group && <div className="command-palette-group">{groups[item.group]}</div>}
           <button type="button" role="option" tabIndex={-1} className="command-palette-item"
             id={"palette-option-" + i} data-item-id={item.id} data-active={i === activeIndex}
             aria-selected={i === activeIndex} ref={i === activeIndex ? current : null}
             disabled={item.disabled} onClick={() => select(item)}>
-            <span>{item.label}{item.description && <small>{item.description}</small>}</span>
+            <span>
+              {item.group === "message" ? renderHighlightedSnippet(item.label, query) : item.label}
+              {item.description && (
+                item.group === "message"
+                  ? <small className="command-palette-snippet">{renderHighlightedSnippet(item.description, query)}</small>
+                  : <small>{item.description}</small>
+              )}
+            </span>
             {item.active && <span className="command-palette-current">当前</span>}
             {item.badge && <span className="badge">{item.badge}</span>}
             {item.disabled && item.disabledReason && <small>{item.disabledReason}</small>}
           </button>
         </Fragment>)}
       </div>
-      <div className="command-palette-hints">↑ ↓ 选择 · Enter 执行 · Esc 关闭</div>
+      <div className="command-palette-hints">↑ ↓ 选择 · Enter 执行 · Esc 关闭 · ⌘⇧F 跨会话搜索</div>
     </div>
   </div>;
 }

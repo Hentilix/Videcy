@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SessionStore } from "../src/core/store";
+import { buildSearchSnippet, escapeLikePattern, SessionStore } from "../src/core/store";
 
 describe("SessionStore (SQLite unified session sovereignty)", () => {
   test("persists sessions, messages, and preserves history across backend switches", () => {
@@ -235,4 +235,127 @@ test("session search folds upper and lower sharp S across title, group and path"
       expect(store.listSessions({q}).map(s=>s.id)).toEqual([c.id,b.id,a.id]);
     }
   } finally { store.close(); }
+});
+
+test("searchSessions searches messages and titles with literal LIKE escaping, SQL injection safety, filters, deduplication and snippet truncation", () => {
+  const store = new SessionStore(":memory:");
+  try {
+    expect(escapeLikePattern("a%b_c\\d")).toBe("a\\%b\\_c\\\\d");
+    expect(store.searchSessions({ q: "   " })).toEqual([]);
+
+    const s1 = store.createSession({ title: "Alpha Needle Title", cwd: "/work/a", backendId: "local:harness", groupName: "Core" });
+    const s2 = store.createSession({ title: "Beta Session", cwd: "/work/a", backendId: "cli:codex" });
+    const s3 = store.createSession({ title: "Gamma Archived", cwd: "/work/b", backendId: "api:deepseek" });
+    const s4 = store.createSession({ title: "Special 100%_path\\ok", cwd: "/work/a", backendId: "local:harness" });
+
+    // Multiple matching messages in s2: should deduplicate and pick the latest message
+    store.appendMessage({ sessionId: s2.id, role: "user", content: "First needle mention in s2" });
+    const latestS2Msg = store.appendMessage({
+      sessionId: s2.id,
+      role: "assistant",
+      content: `${"prefix ".repeat(15)}latest NEEDLE with\n\tnewlines and ${"suffix ".repeat(20)}`,
+    });
+
+    // s3 matches in message and is archived
+    const s3Msg = store.appendMessage({ sessionId: s3.id, role: "user", content: "Archived needle context" });
+    store.updateSession(s3.id, { archived: true });
+
+    // s4 has literal %, _, \ in message
+    const s4Msg = store.appendMessage({ sessionId: s4.id, role: "assistant", content: "Progress is 100%_done\\verified" });
+
+    // Search "needle": hits s3 (archived, latest), s2 (message, deduped to latestS2Msg), s1 (title only)
+    const allHits = store.searchSessions({ q: "needle" });
+    expect(allHits.map(h => h.sessionId)).toContain(s1.id);
+    expect(allHits.map(h => h.sessionId)).toContain(s2.id);
+    expect(allHits.map(h => h.sessionId)).toContain(s3.id);
+    expect(allHits).toHaveLength(3);
+
+    const hitS2 = allHits.find(h => h.sessionId === s2.id)!;
+    expect(hitS2.matchKind).toBe("message");
+    expect(hitS2.messageId).toBe(latestS2Msg.id);
+    expect(hitS2.role).toBe("assistant");
+    expect(hitS2.snippet.length).toBeLessThanOrEqual(120);
+    expect(hitS2.snippet).toContain("latest NEEDLE with newlines");
+    expect(hitS2.snippet.startsWith("…")).toBe(true);
+    expect(hitS2.snippet.endsWith("…")).toBe(true);
+
+    const hitS1 = allHits.find(h => h.sessionId === s1.id)!;
+    expect(hitS1.matchKind).toBe("title");
+    expect(hitS1.messageId).toBeUndefined();
+    expect(hitS1.role).toBeUndefined();
+    expect(hitS1.groupName).toBe("Core");
+
+    const hitS3 = allHits.find(h => h.sessionId === s3.id)!;
+    expect(hitS3.matchKind).toBe("message");
+    expect(hitS3.messageId).toBe(s3Msg.id);
+    expect(hitS3.archivedAt).toBeDefined();
+
+    // Filter by archived
+    expect(store.searchSessions({ q: "needle", archived: "active" }).map(h => h.sessionId)).not.toContain(s3.id);
+    expect(store.searchSessions({ q: "needle", archived: "archived" }).map(h => h.sessionId)).toEqual([s3.id]);
+
+    // Filter by cwd
+    expect(store.searchSessions({ q: "needle", cwd: "/work/b" }).map(h => h.sessionId)).toEqual([s3.id]);
+    expect(store.searchSessions({ q: "needle", cwd: "/work/a" }).map(h => h.sessionId)).not.toContain(s3.id);
+
+    // Limit clamping
+    expect(store.searchSessions({ q: "needle", limit: 1 })).toHaveLength(1);
+    expect(store.searchSessions({ q: "needle", limit: 0 })).toHaveLength(1);
+
+    // Literal LIKE wildcards (%, _, \) must not act as wildcards
+    expect(store.searchSessions({ q: "100%_done\\verified" }).map(h => ({ id: h.sessionId, msg: h.messageId }))).toEqual([
+      { id: s4.id, msg: s4Msg.id },
+    ]);
+    expect(store.searchSessions({ q: "%" }).map(h => h.sessionId)).toEqual([s4.id]);
+    expect(store.searchSessions({ q: "_" }).map(h => h.sessionId)).toEqual([s4.id]);
+    expect(store.searchSessions({ q: "\\" }).map(h => h.sessionId)).toEqual([s4.id]);
+
+    // SQL injection payload is safely parameterized and returns 0 hits without corrupting DB
+    expect(store.searchSessions({ q: "' OR 1=1 --" })).toEqual([]);
+    expect(store.searchSessions({ q: "'; DROP TABLE messages; --" })).toEqual([]);
+    expect(store.listMessages(s2.id)).toHaveLength(2);
+
+    // buildSearchSnippet fallback when query not found
+    const fallback = buildSearchSnippet("a".repeat(200), "missing", 40);
+    expect(fallback.length).toBeLessThanOrEqual(40);
+    expect(fallback.endsWith("…")).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
+test("buildSearchSnippet preserves UTF-16 surrogate pairs, collapses query whitespace, and keeps long keywords intact", () => {
+  const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  // Fallback truncation on emoji-only text must not split a surrogate pair
+  const emojiFallback = buildSearchSnippet("😀".repeat(80), "missing", 120);
+  expect(emojiFallback.length).toBeLessThanOrEqual(120);
+  expect(emojiFallback.endsWith("…")).toBe(true);
+  expect(loneSurrogateRe.test(emojiFallback)).toBe(false);
+
+  // Match window boundaries landing on emoji / CJK Ext-B surrogate pairs must stay well-formed
+  const emojiAroundMatch = buildSearchSnippet(`a${"😀".repeat(40)}TARGET${"𠮷".repeat(40)}`, "TARGET", 60);
+  expect(emojiAroundMatch).toContain("TARGET");
+  expect(emojiAroundMatch.startsWith("…")).toBe(true);
+  expect(emojiAroundMatch.endsWith("…")).toBe(true);
+  expect(loneSurrogateRe.test(emojiAroundMatch)).toBe(false);
+
+  // Multi-whitespace query aligns with normalized text so match context is preserved
+  const spacedText = `${"prefix ".repeat(25)}alpha\n\t  beta${" suffix".repeat(25)}`;
+  const spacedSnippet = buildSearchSnippet(spacedText, "alpha  \n beta", 120);
+  expect(spacedSnippet).toContain("alpha beta");
+  expect(spacedSnippet.length).toBeLessThanOrEqual(120);
+
+  // Long keyword (100 chars within 120 maxLen) is not truncated
+  const longKey = "K".repeat(100);
+  const longText = `${"x".repeat(80)}${longKey}${"y".repeat(80)}`;
+  const longSnippet = buildSearchSnippet(longText, longKey, 120);
+  expect(longSnippet).toContain(longKey);
+  expect(longSnippet.length).toBeLessThanOrEqual(120);
+
+  // Very long keyword (> maxLen) still keeps the entire keyword intact for highlighting
+  const veryLongKey = "V".repeat(150);
+  const veryLongText = `${"a".repeat(60)}${veryLongKey}${"b".repeat(60)}`;
+  const veryLongSnippet = buildSearchSnippet(veryLongText, veryLongKey, 120);
+  expect(veryLongSnippet).toContain(veryLongKey);
 });

@@ -1552,6 +1552,9 @@ textarea:disabled {
 }
 .command-palette-item > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .command-palette-item small { display: block; color: var(--muted); font-size: 12px; }
+.command-palette-snippet { margin-top: 2px; }
+.search-highlight { background: var(--accent-dim); color: var(--accent); padding: 0 2px; border-radius: 3px; font-weight: 600; }
+.command-palette-status { color: var(--muted); padding: 8px 12px; font-size: 12px; }
 .command-palette-current { color: var(--ok); font-size: 12px; }
 .command-palette-item:hover:not(:disabled) { background: var(--panel-2); }
 .command-palette-item[data-active="true"] { background: var(--accent-dim); box-shadow: inset 3px 0 var(--accent); }

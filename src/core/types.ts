@@ -109,6 +109,27 @@ export interface SessionListFilter {
   group?: string;
 }
 
+export interface SessionSearchOptions {
+  q: string;
+  cwd?: string;
+  archived?: SessionArchiveFilter;
+  limit?: number;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  backendId: string;
+  cwd: string;
+  groupName?: string;
+  archivedAt?: number;
+  matchKind: "message" | "title";
+  messageId?: string;
+  role?: MessageRecord["role"];
+  snippet: string;
+  matchedAt: number;
+}
+
 export interface SessionUpdatePatch {
   title?: string;
   backendId?: string;

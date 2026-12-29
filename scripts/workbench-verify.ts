@@ -1914,6 +1914,83 @@ try {
     await wait(() => !document.querySelector(".inspector-panel"), "close Inspector after R15");
   }
   console.log("PASS · R15 Terminal SSE & stop · Preview whitelist & sandbox iframe · Scheduler widget & /schedule");
+
+  // --- R16: Cross-session full-text search via CommandPalette (Ctrl/Cmd+Shift+F, safe <mark> highlight, debounce abort & archived jump) ---
+  {
+    const archivedSession = app.store.createSession({
+      title: "Archived Deep Knowledge",
+      cwd: process.cwd(),
+      backendId: "local:harness",
+    });
+    const xssMsg = app.store.appendMessage({
+      sessionId: archivedSession.id,
+      role: "assistant",
+      content: "Historical note: <img src=x onerror=alert(1)> contains R16CrossSearchToken for verification",
+    });
+    app.store.updateSession(archivedSession.id, { archived: true });
+
+    // Open CommandPalette via Ctrl+Shift+F
+    assert.ok(press(trigger, "F", { ...ctrl, shiftKey: true }).defaultPrevented);
+    await wait(() => document.querySelector(dialog), "Ctrl+Shift+F opens CommandPalette");
+
+    // Verify debounce abort / stale out-of-order response does not overwrite newer query
+    const staleGate = Promise.withResolvers<Response>();
+    let staleAborted = false;
+    intercept = (url, init) => {
+      if (!url.startsWith("/api/sessions/search")) return;
+      if (url.includes("R16StaleQuery")) {
+        init?.signal?.addEventListener("abort", () => { staleAborted = true; });
+        return staleGate.promise;
+      }
+      return request(url, init);
+    };
+
+    await input(search, "R16StaleQuery");
+    await Bun.sleep(190); // let 150ms debounce fire stale request
+    await input(search, "R16CrossSearchToken");
+    assert.equal(staleAborted, true, "newer query aborts stale search request");
+
+    const hitId = `message:${archivedSession.id}:${xssMsg.id}`;
+    await wait(() => document.querySelector(`.command-palette-item[data-item-id="${hitId}"]`), "R16 message hit appears");
+
+    // Resolve stale response late; ensure it does not overwrite current results
+    staleGate.resolve(Response.json({
+      query: "R16StaleQuery",
+      hits: [{
+        sessionId: "stale-id",
+        sessionTitle: "Stale Should Never Render",
+        backendId: "local:harness",
+        cwd: process.cwd(),
+        matchKind: "message",
+        messageId: "stale-msg",
+        role: "user",
+        snippet: "Stale Should Never Render",
+        matchedAt: Date.now(),
+      }],
+    }));
+    await Bun.sleep(20);
+    assert.equal(document.querySelector('[data-item-id="message:stale-id:stale-msg"]'), null);
+
+    // Verify safe React <mark> highlighting and no injected <img> tag
+    const hitBtn = item(hitId);
+    const marks = hitBtn.querySelectorAll("mark.search-highlight");
+    assert.ok(marks.length >= 1, "renders <mark class='search-highlight'>");
+    assert.equal(marks[0]!.textContent, "R16CrossSearchToken");
+    assert.equal(hitBtn.querySelector("img"), null, "no XSS HTML injection in snippet");
+    assert.ok(hitBtn.textContent?.includes("已归档"), "archived badge shown");
+
+    // Click hit to jump across archived filter boundary and load the archived session's messages
+    intercept = undefined;
+    hitBtn.click();
+    await closedPalette();
+    await wait(
+      () =>
+        document.querySelector(`.session-item.active[data-session-id="${archivedSession.id}"]`) &&
+        document.body.textContent?.includes("R16CrossSearchToken"),
+      "jump to archived session from message search hit",
+    );
+    console.log("PASS · R16 CommandPalette Ctrl+Shift+F · debounced AbortController search · safe <mark> highlight · archived jump");
+  }
 } finally {
   root.unmount();
   for (const gate of [release, finishAbort, nextTurn, beforeStart, background, queuedTurn, traceResult, traceEnd, firstStatsTurn, secondStatsTurn]) gate.resolve();

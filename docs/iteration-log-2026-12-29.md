@@ -26,15 +26,33 @@
 | R9 | P2/P3 | 纯插件模式多订阅并发对比（`/compare`）与自定义多角色协作工作流（`/council`、`/workflows`） | `plugins/multi-opinion.ts`, `tests/multi-opinion.test.ts` | Evaluator (`high`) ×2 发现 9 项异步交接/卸载防穿透/代码围栏闭合问题全部修复；`R9-Audit`: `AUDIT_PASS` |
 | R10 | P1/P3 | 安全 GFM Markdown 表格渲染（含 `MAX_TABLE_CELLS` 防放大与窄屏横向滚动） | `src/web/{Markdown.tsx,styles.css}`, `tests/markdown.test.ts`, `scripts/workbench-verify.ts` | Evaluator ×2（R2 直接 `PASS`）；`R10-Audit`: `AUDIT_PASS` |
 
+## R11–R16 迭代演进（日间持续迭代与开源收尾）
+
+- **最新实测基线（R16）**：
+  - `bun run typecheck`：PASS（0 错误）
+  - `bun test`：**275 pass / 0 fail / 12,771 assertions**（17 个测试文件）
+  - `bun run build`：PASS（36 modules，零新增运行依赖）
+  - `scripts/workbench-verify.ts`：**69/69 组 PASS**（离线 React + Domino + 内存 SQLite 端到端交互与故障注入）
+
+| 轮次 | Commit | 主题 | 关键交付文件 |
+| :--- | :--- | :--- | :--- |
+| R11 | `45f2d0e` | MIT License、Windows 兼容性修复与纯 Go `egoist/mygo` Windows 桌面壳（`CGO_ENABLED=0`）及一键启动脚本 | `LICENSE`, `desktop/*`, `scripts/start-windows.ps1`, `src/core/process.ts` |
+| R12 | `14982a4` | 微核 `registerRoute` 原语、Alma 风格 Artifact 文件侧边栏（Files / Changes / Diff）与 `@file` 补全注入 | `src/core/{types,kernel,plugin-host}.ts`, `plugins/workspace-artifacts.ts`, `src/web/{ArtifactPanel.tsx,App.tsx,styles.css}` |
+| R13 | `a8ff34c` | 微核 `registerTool` 工具总线、`workspace-tools.ts`、MCP 工具桥接与 OpenAI 兼容 API 多轮 Tool-Use Loop | `src/core/{types,kernel,plugin-host}.ts`, `src/backends/api-openai.ts`, `plugins/{workspace-tools,mcp-client}.ts`, `tests/{tool-bus,api-tool-loop}.test.ts` |
+| R14 | `e3e178a` | Self-Extending Plugin Forge 插件（`plugin_forge_*` 工具集、隔离干跑验证、原子热重载回滚与内置插件保护） | `src/core/{types,plugin-host}.ts`, `src/server/app.ts`, `plugins/plugin-forge.ts`, `tests/plugin-forge.test.ts` |
+| R15 | `a4caef6` | 工作区 SSE 终端执行器、Artifact 4 标签页 Live Preview 沙箱与定时调度插件（`/schedule`） | `plugins/{workspace-runner,scheduler}.ts`, `src/web/{ArtifactPanel.tsx,App.tsx,styles.css}`, `tests/{workspace-runner,scheduler}.test.ts` |
+| R16 | 待提交 | 跨会话消息全文检索（参数化 `LIKE ? ESCAPE '\'` + `GET /api/sessions/search` + 命令面板 `Ctrl/Cmd+Shift+F` 防抖取消、安全 `<mark>` 高亮与跨归档跳转）及开源旗舰 `README.md` 与迭代日志同步 | `src/core/{types,store}.ts`, `src/server/app.ts`, `src/web/{CommandPalette.tsx,App.tsx,styles.css}`, `tests/{store,server}.test.ts`, `scripts/workbench-verify.ts`, `README.md`, `docs/iteration-log-2026-12-29.md` |
+
 ## 后续接手指引
-- **启动服务**：`bun run build && bun run dev`（默认监听 `http://127.0.0.1:3840`），或前端热更新开发 `bun run dev` + `bun run dev:web`（`5173`）。
+- **启动服务**：`bun run build && bun run dev`（默认监听 `http://127.0.0.1:3840`），或前端热更新开发 `bun run dev` + `bun run dev:web`（`5173`）；Windows 亦可使用 `.\scripts\start-windows.ps1` 或交叉编译 `desktop/` 生成 `videcy-desktop.exe`。
 - **验证命令**：
   ```bash
-  bun run typecheck && bun test && bun run build
-  DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino bun scripts/workbench-smoke.ts
-  DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino bun scripts/workbench-verify.ts
+  bun run typecheck
+  bun test
+  bun run build
+  DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino bun run scripts/workbench-verify.ts
   ```
 - **已知限制**：
-  1. 沙箱限制 `EPERM` 阻止了本机无头 Chromium 与 Alma Preview 连接，所有 66 组交互与窄屏 CSS 规则已在 Domino + PostCSS 离线实测，真实浏览器像素级渲染待宿主机打开 `http://127.0.0.1:3840` 目检一次。
+  1. 沙箱限制 `EPERM` 阻止了本机无头 Chromium 与 Alma Preview 连接，所有 69 组交互与窄屏 CSS 规则已在 Domino + PostCSS 离线实测，真实浏览器像素级渲染待宿主机打开 `http://127.0.0.1:3840` 目检一次。
   2. `acp-backend.ts` 与 `mcp-client.ts` 的非 Linux `ps` 后代清理回退分支未在 macOS/Windows 实测；Bun 1.5.0 在受限 Linux 下对子进程 `stdin.flush()` 报 `EPERM`，当前使用 `_getFd()` + POSIX `writeSync` 绕过。
-  3. 当前目录尚未初始化 Git，按指令全程未执行 `git init`/`commit`/`push`。
+  3. 仓库已初始化 Git 并同步至 `origin/main`（`2018107` 初始提交至 `a4caef6` R15）；R16 当前处于工作区未提交状态，留待独立盲审与红线审计通过后统一提交。

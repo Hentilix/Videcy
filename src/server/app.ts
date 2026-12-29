@@ -204,6 +204,31 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({sessions: store.listSessions({q, archived, group}), groups: store.listGroups(archived)});
     }
 
+    if (method === "GET" && pathname === "/api/sessions/search") {
+      const q = (url.searchParams.get("q") ?? "").trim();
+      if (q.length > 200) {
+        return json({ error: "Search query too long (max 200 characters)" }, 400);
+      }
+      const archived = url.searchParams.get("archived") ?? "all";
+      if (archived !== "active" && archived !== "archived" && archived !== "all") {
+        return json({ error: "Invalid archived filter" }, 400);
+      }
+      const rawLimit = url.searchParams.get("limit");
+      let limit = 20;
+      if (rawLimit !== null) {
+        if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1) {
+          return json({ error: "Invalid limit" }, 400);
+        }
+        limit = Math.min(50, Number(rawLimit));
+      }
+      if (!q) {
+        return json({ query: "", hits: [] });
+      }
+      const rawCwd = url.searchParams.get("cwd")?.trim();
+      const cwd = rawCwd ? resolve(rawCwd) : undefined;
+      return json({ query: q, hits: store.searchSessions({ q, cwd, archived, limit }) });
+    }
+
     if (method === "POST" && pathname === "/api/sessions") {
       const body = await readObjectBody<SessionUpdatePatch>(req);
       if (closing) return unavailable();

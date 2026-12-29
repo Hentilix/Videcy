@@ -15,6 +15,7 @@ import {
   type WidgetAction,
   type WidgetPayload,
   type SessionRecord,
+  type SessionSearchHit,
   type SessionUpdatePatch,
   type RunStreamEvent,
   type ToolCallTrace,
@@ -1250,6 +1251,9 @@ export function App() {
       if (!e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen(open => !open);
+      } else if (e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setPaletteOpen(true);
       } else if (e.shiftKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         toggleInspector();
@@ -1288,6 +1292,33 @@ export function App() {
       setExporting(false);
     }
   }
+
+  const searchMessages = useCallback(async (q: string, signal: AbortSignal): Promise<SessionSearchHit[]> => {
+    const res = await fetch(`/api/sessions/search?q=${encodeURIComponent(q)}&limit=20`, { signal });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { hits?: SessionSearchHit[] };
+    return Array.isArray(data.hits) ? data.hits : [];
+  }, []);
+
+  const selectSearchHit = useCallback(async (hit: SessionSearchHit) => {
+    if (sessionBusy) return;
+    if (sessions.some(s => s.id === hit.sessionId)) {
+      selectSession(hit.sessionId);
+      return;
+    }
+    const nextFilters = {
+      searchQuery: "",
+      archivedFilter: (hit.archivedAt ? "archived" : "active") as "active" | "archived",
+      groupFilter: "",
+    };
+    const params = new URLSearchParams();
+    if (nextFilters.archivedFilter !== "active") params.set("archived", nextFilters.archivedFilter);
+    sessionPath.current = "/api/sessions" + (params.size ? "?" + params : "");
+    setFilters(nextFilters);
+    setEdit(null);
+    selectSession(hit.sessionId);
+    await refreshSessions();
+  }, [sessionBusy, sessions, selectSession, refreshSessions]);
 
   const paletteItems: CommandPaletteItem[] = paletteOpen ? [
     {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
@@ -1845,7 +1876,15 @@ export function App() {
           </div>
         )}
       </main>
-      <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette
+        open={paletteOpen}
+        items={paletteItems}
+        onClose={() => setPaletteOpen(false)}
+        onSearchMessages={searchMessages}
+        onSelectSearchHit={selectSearchHit}
+        activeSessionId={activeSessionId}
+        sessionBusy={sessionBusy}
+      />
     </div>
   );
 }

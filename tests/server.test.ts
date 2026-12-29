@@ -1459,3 +1459,60 @@ test("Markdown export reads persisted messages while a run and queued request st
     await response.text();
   } finally { release.resolve(); await app.close(); }
 });
+
+test("GET /api/sessions/search validates query parameters, clamps limit, filters cwd/archived and returns hits", async () => {
+  const { app } = await fixture();
+  const search = (qs = "") => app.fetch(new Request("http://localhost/api/sessions/search" + qs));
+  try {
+    // Empty query returns 200 with empty hits
+    const emptyRes = await search("?q=%20%20");
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.headers.get("cache-control")).toBe("no-store");
+    expect(await emptyRes.json()).toEqual({ query: "", hits: [] });
+
+    // Query > 200 chars -> 400
+    const longRes = await search("?q=" + "a".repeat(201));
+    expect(longRes.status).toBe(400);
+    expect(await longRes.json()).toEqual({ error: "Search query too long (max 200 characters)" });
+
+    // Invalid limit -> 400
+    for (const bad of ["0", "-1", "abc", "1.5", ""]) {
+      const res = await search(`?q=hello&limit=${encodeURIComponent(bad)}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Invalid limit" });
+    }
+
+    // Invalid archived -> 400
+    const badArchived = await search("?q=hello&archived=deleted");
+    expect(badArchived.status).toBe(400);
+    expect(await badArchived.json()).toEqual({ error: "Invalid archived filter" });
+
+    // Seed sessions across cwds and archived state
+    const s1 = app.store.createSession({ cwd: "/nonexistent/work-a", backendId: "test:a", title: "Alpha" });
+    const s2 = app.store.createSession({ cwd: "/nonexistent/work-b", backendId: "test:b", title: "Beta" });
+    const m1 = app.store.appendMessage({ sessionId: s1.id, role: "assistant", content: "UniqueSearchToken inside s1" });
+    app.store.appendMessage({ sessionId: s2.id, role: "user", content: "UniqueSearchToken inside archived s2" });
+    app.store.updateSession(s2.id, { archived: true });
+
+    // Default archived=all returns both
+    const allRes = await search("?q=UniqueSearchToken&limit=999");
+    expect(allRes.status).toBe(200);
+    const allData = await allRes.json() as { query: string; hits: Array<Record<string, unknown>> };
+    expect(allData.query).toBe("UniqueSearchToken");
+    expect(allData.hits).toHaveLength(2);
+    const hit1 = allData.hits.find(h => h.sessionId === s1.id)!;
+    expect(hit1.matchKind).toBe("message");
+    expect(hit1.messageId).toBe(m1.id);
+    expect(hit1.role).toBe("assistant");
+    expect(hit1.snippet).toBe("UniqueSearchToken inside s1");
+
+    // Filter by archived=active & non-existent cwd
+    const activeRes = await search("?q=UniqueSearchToken&archived=active");
+    expect(((await activeRes.json()) as { hits: Array<{ sessionId: string }> }).hits.map(h => h.sessionId)).toEqual([s1.id]);
+
+    const cwdRes = await search("?q=UniqueSearchToken&cwd=" + encodeURIComponent("/nonexistent/work-b"));
+    expect(((await cwdRes.json()) as { hits: Array<{ sessionId: string }> }).hits.map(h => h.sessionId)).toEqual([s2.id]);
+  } finally {
+    await app.close();
+  }
+});

@@ -3,7 +3,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { usageTotals } from "./context";
 import { isCompletedReply, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
-  type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch } from "./types";
+  type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
+  type SessionSearchOptions, type SessionSearchHit } from "./types";
 
 const SESSION_QUERY = `SELECT s.*, b.parent_id, b.message_id, b.inherited_count
   FROM sessions s LEFT JOIN branches b ON b.session_id = s.id`;
@@ -15,6 +16,68 @@ function foldCase(value: string) {
 
 function archiveCondition(archived: SessionArchiveFilter = "active") {
   return archived === "all" ? "1" : archived === "archived" ? "s.archived_at IS NOT NULL" : "s.archived_at IS NULL";
+}
+
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, "\\$&");
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+export function buildSearchSnippet(text: string, query: string, maxLen = 120): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized || maxLen <= 0) return "";
+  if (normalized.length <= maxLen) return normalized;
+  const normalizedQuery = query.replace(/\s+/g, " ").trim();
+  const idx = normalizedQuery ? normalized.toLowerCase().indexOf(normalizedQuery.toLowerCase()) : -1;
+  if (idx < 0) {
+    if (maxLen <= 1) return "…";
+    let end = maxLen - 1;
+    if (end > 0 && end < normalized.length && isHighSurrogate(normalized.charCodeAt(end - 1)) && isLowSurrogate(normalized.charCodeAt(end))) {
+      end--;
+    }
+    return normalized.slice(0, end).trimEnd() + "…";
+  }
+  const matchEnd = idx + normalizedQuery.length;
+  const windowLen = Math.max(maxLen, normalizedQuery.length + 2);
+  const defaultBefore = Math.min(40, Math.floor(windowLen / 3));
+  const maxBefore = Math.max(0, windowLen - normalizedQuery.length - 2);
+  const before = Math.min(defaultBefore, maxBefore);
+  let start = Math.max(0, idx - before);
+  if (start > 0 && isLowSurrogate(normalized.charCodeAt(start)) && isHighSurrogate(normalized.charCodeAt(start - 1))) {
+    start = start < idx ? start + 1 : start - 1;
+  }
+  const prefix = start > 0 ? "…" : "";
+  const remaining = windowLen - prefix.length;
+  const needSuffix = start + remaining < normalized.length;
+  const sliceLen = needSuffix ? Math.max(1, remaining - 1) : remaining;
+  let end = Math.min(normalized.length, Math.max(start + sliceLen, matchEnd));
+  if (end > start && end < normalized.length && isHighSurrogate(normalized.charCodeAt(end - 1)) && isLowSurrogate(normalized.charCodeAt(end))) {
+    end = end > matchEnd ? end - 1 : end + 1;
+  }
+  const hasSuffix = end < normalized.length;
+  const slice = normalized.slice(start, end);
+  return prefix + (hasSuffix ? slice.trimEnd() + "…" : slice);
+}
+
+interface SearchHitRow {
+  session_id: string;
+  session_title: string;
+  backend_id: string;
+  cwd: string;
+  group_name: string | null;
+  archived_at: number | null;
+  match_kind: "message" | "title";
+  message_id: string | null;
+  role: "user" | "assistant" | "system" | null;
+  match_text: string;
+  matched_at: number;
 }
 
 interface SessionRow {
@@ -164,6 +227,93 @@ export class SessionStore {
       [row.title, row.group_name, row.cwd].some(value => value !== null && foldCase(value).includes(q))
     ) : rows;
     return matches.map(this.mapSession);
+  }
+
+  searchSessions(options: SessionSearchOptions): SessionSearchHit[] {
+    const q = options.q.trim();
+    if (!q) return [];
+    const archived = options.archived ?? "all";
+    const rawLimit = options.limit ?? 20;
+    const limit = Math.min(50, Math.max(1, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 20)));
+    const cwd = options.cwd?.trim() || undefined;
+    const likePattern = "%" + escapeLikePattern(q) + "%";
+    const archiveSql = archiveCondition(archived);
+    const cwdSql = cwd ? "AND s.cwd = ?" : "";
+    const params: Array<string | number> = [];
+    if (cwd) params.push(cwd);
+    params.push(likePattern);
+    if (cwd) params.push(cwd);
+    params.push(likePattern);
+    params.push(limit);
+
+    const rows = this.db.query<SearchHitRow, Array<string | number>>(`
+      WITH msg_hits AS (
+        SELECT
+          s.id AS session_id,
+          s.title AS session_title,
+          s.backend_id,
+          s.cwd,
+          s.group_name,
+          s.archived_at,
+          'message' AS match_kind,
+          m.id AS message_id,
+          m.role AS role,
+          m.content AS match_text,
+          m.created_at AS matched_at,
+          ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at DESC, m.rowid DESC) AS rn
+        FROM messages m
+        JOIN sessions s ON s.id = m.session_id
+        WHERE ${archiveSql}
+          ${cwdSql}
+          AND m.content LIKE ? ESCAPE '\\'
+      ),
+      title_hits AS (
+        SELECT
+          s.id AS session_id,
+          s.title AS session_title,
+          s.backend_id,
+          s.cwd,
+          s.group_name,
+          s.archived_at,
+          'title' AS match_kind,
+          NULL AS message_id,
+          NULL AS role,
+          s.title AS match_text,
+          s.updated_at AS matched_at
+        FROM sessions s
+        WHERE ${archiveSql}
+          ${cwdSql}
+          AND s.title LIKE ? ESCAPE '\\'
+          AND s.id NOT IN (SELECT session_id FROM msg_hits WHERE rn = 1)
+      )
+      SELECT session_id, session_title, backend_id, cwd, group_name, archived_at,
+             match_kind, message_id, role, match_text, matched_at
+      FROM (
+        SELECT session_id, session_title, backend_id, cwd, group_name, archived_at,
+               match_kind, message_id, role, match_text, matched_at
+        FROM msg_hits WHERE rn = 1
+        UNION ALL
+        SELECT session_id, session_title, backend_id, cwd, group_name, archived_at,
+               match_kind, message_id, role, match_text, matched_at
+        FROM title_hits
+      )
+      ORDER BY matched_at DESC, session_id ASC
+      LIMIT ?
+    `).all(...params);
+
+    return rows.map((row): SessionSearchHit => ({
+      sessionId: row.session_id,
+      sessionTitle: row.session_title,
+      backendId: row.backend_id,
+      cwd: row.cwd,
+      groupName: row.group_name ?? undefined,
+      archivedAt: row.archived_at ?? undefined,
+      matchKind: row.match_kind,
+      messageId: row.message_id ?? undefined,
+      role: row.role ?? undefined,
+      snippet: buildSearchSnippet(row.match_text, q),
+      matchedAt: row.matched_at,
+    }));
   }
 
   listGroups(archived: SessionArchiveFilter = "active"): string[] {
