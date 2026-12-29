@@ -347,7 +347,7 @@ export class SettingsManager {
   createSecretsService(): SecretsService {
     return {
       listKeys: () => this.listSecrets(),
-      getRedactionValues: () => [...this.secretValues()],
+      getRedactionValues: () => this.collectRedactionValues(),
       has: (key) => validKey(key) && Object.hasOwn(this.readSecrets(), key),
       resolveEnv: (keys) => {
         const secrets = this.readSecrets();

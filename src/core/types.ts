@@ -27,7 +27,21 @@ export interface UsageInfo {
   contextWindow?: number;
 }
 
+export type ImageAttachmentMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface ImageAttachmentMeta {
+  id: string;
+  name: string;
+  mimeType: ImageAttachmentMimeType;
+  size: number;
+}
+
+export interface ImageAttachment extends ImageAttachmentMeta {
+  dataUrl: string;
+}
+
 export interface MessageTraceMeta {
+  attachments?: ImageAttachment[];
   thinking?: string;
   toolCalls?: ToolCallTrace[];
   usage?: UsageInfo;
@@ -250,7 +264,11 @@ export interface WorkerReadResult {
   status: WorkerRunState;
   activeRun: ActiveRunSummary | null;
   queueLength: number;
-  messages: MessageRecord[];
+  messages: Array<Omit<MessageRecord, "meta"> & {
+    meta?: Record<string, unknown> & Omit<MessageTraceMeta, "attachments"> & {
+      attachments?: Array<ImageAttachmentMeta & { type: "image" }>;
+    };
+  }>;
   latestReply?: string;
 }
 
@@ -319,6 +337,7 @@ export interface AgentPreset {
 }
 
 export interface RunRequest {
+  attachments?: ImageAttachment[];
   presetId?: string;
   branch?: BranchOrigin;
   sessionId: string;
@@ -495,6 +514,7 @@ export interface RuntimeService {
   parseCompactArgs: typeof import("./context").parseCompactArgs;
   compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult;
   submitTurn(input: {
+    attachments?: ImageAttachment[];
     sessionId: string;
     prompt: string;
     backendId?: string;
@@ -562,6 +582,7 @@ export type RunStreamEvent =
   | { type: "assistant_message"; message: MessageRecord };
 
 export interface QueuedTurn {
+  attachments?: ImageAttachmentMeta[];
   id: string;
   sessionId: string;
   prompt: string;

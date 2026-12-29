@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { contextHistory } from "../core/context";
+import { contextHistory, formatAttachmentsSummary } from "../core/context";
 import { isWindows, terminateProcessTree, writeStdinFrame } from "../core/process";
 import type { AgentBackend, RunRequest, UnifiedEvent, UsageInfo } from "../core/types";
 
@@ -26,12 +26,13 @@ function promptText(req: RunRequest) {
   if (req.systemPrompt.trim()) sections.push(`[System Instructions]\n${req.systemPrompt.trim()}`);
   if (history.length) {
     const transcript = history
-      .map((m) => `${m.role.toUpperCase()}${m.backendId ? `(${m.backendId})` : ""}: ${m.content}`)
+      .map((m) => `${m.role.toUpperCase()}${m.backendId ? `(${m.backendId})` : ""}: ${[m.content, formatAttachmentsSummary(m.meta?.attachments)].filter(Boolean).join("\n")}`)
       .join("\n\n");
     sections.push(`[Previous Thread Context]\n${transcript}`);
   }
-  if (!sections.length) return req.prompt;
-  sections.push(`[Current User Request]\n${req.prompt}`);
+  const prompt = [req.prompt, formatAttachmentsSummary(req.attachments)].filter(Boolean).join("\n");
+  if (!sections.length) return prompt;
+  sections.push(`[Current User Request]\n${prompt}`);
   return sections.join("\n\n---\n\n");
 }
 

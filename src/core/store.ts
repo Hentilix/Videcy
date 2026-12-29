@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { redactText } from "./redaction";
-import { redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
+import { normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
@@ -788,7 +788,7 @@ export class SessionStore {
       content: row.content,
       backendId: row.backend_id ?? undefined,
       model: row.model ?? undefined,
-      meta: parseMessageMeta(row.meta_json),
+      meta: normalizeStoredMessageMeta(parseMessageMeta(row.meta_json)),
       createdAt: row.created_at,
     }));
   }

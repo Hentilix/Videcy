@@ -18,14 +18,17 @@ const READ_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}\.(ts|js|mts|mjs)$/;
 
 const PROTECTED_BUILTIN_FILES = new Set([
   "agent-presets.ts",
+  "lead-mode.ts",
   "local-skills.ts",
   "mcp-client.ts",
+  "memory.ts",
   "multi-opinion.ts",
   "plugin-forge.ts",
   "scheduler.ts",
   "slash-commands.ts",
   "smart-router.ts",
   "system-prompt.ts",
+  "web-tools.ts",
   "workspace-artifacts.ts",
   "workspace-runner.ts",
   "workspace-tools.ts",

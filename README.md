@@ -19,7 +19,7 @@
 ```mermaid
 flowchart TB
   subgraph Clients["客户端层"]
-    WebUI["Web Workbench (React 19 + Vite 6)<br/>Chat · Artifact 4-Tab · Inspector · CommandPalette · Plugin Studio"]
+    WebUI["Web Workbench (React 19 + Vite 6)<br/>Chat · Artifact 4-Tab · Inspector · Board · Side Chat · Settings · Plugin Studio · Web Speech"]
     Desktop["Windows Desktop Shell (desktop/)<br/>纯 Go (CGO_ENABLED=0) egoist/mygo + Edge WebView2 + 系统托盘"]
   end
 
@@ -30,13 +30,13 @@ flowchart TB
   subgraph Core["微核与运行时 (src/core/)"]
     Kernel["VidecyKernel<br/>Backends · Tools · Routes · Commands · Widgets · Presets · Hooks · Services"]
     Host["PluginHost<br/>文件监听 · 依赖拓扑 · 原子热重载/回滚 · 隔离干跑 Verify"]
-    Store["SessionStore (bun:sqlite WAL)<br/>sessions · branches · messages · kv_settings · 参数化全文检索"]
-    Runs["RunManager<br/>多会话并发 · 显式取消 · FIFO 队列 · SSE 重连续订"]
+    Store["SessionStore (bun:sqlite WAL)<br/>sessions · messages + 图片 · settings · memories · hooks · board"]
+    Runs["RunManager<br/>多会话并发 · 显式取消 · FIFO / Steer · SSE 重连续订"]
   end
 
   subgraph Ecosystem["内置后端与本地插件 (src/backends/ & plugins/)"]
     Backends["core:backends<br/>local:harness · cli:codex · cli:agy<br/>api:deepseek · api:openai · acp:agy/dsh/codex"]
-    Plugins["plugins/*.ts<br/>workspace-artifacts · workspace-tools · workspace-runner<br/>mcp-client · plugin-forge · scheduler · local-skills · smart-router · multi-opinion"]
+    Plugins["plugins/*.ts<br/>workspace-artifacts · workspace-tools · workspace-runner<br/>mcp-client · plugin-forge · scheduler · local-skills · smart-router · multi-opinion<br/>memory · lead-mode · web-tools"]
   end
 
   Desktop -->|管理子进程 + WebView2| HTTP
@@ -76,6 +76,71 @@ flowchart TB
 - **微核工具总线与本地 MCP**：通过 `ctx.registerTool` 统一注册工具并自动暴露给 API Tool-Use Loop；内置 `plugins/workspace-tools.ts`（`workspace_list_files`、`workspace_read_file`、`workspace_search_text`、`workspace_git_diff` 及可选 `workspace_write_file`）与纯插件实现的本地 Stdio MCP 客户端（`plugins/mcp-client.ts`）。
 - **可编程编排与自动化**：本地 Skills 注入（`plugins/local-skills.ts`）、可编程模型路由（`plugins/smart-router.ts`）、多订阅并发对比与多角色工作流（`plugins/multi-opinion.ts`：`/compare`、`/council`、`/workflows`）、定时任务调度（`plugins/scheduler.ts`：`/schedule`）。
 - **Self-Extending Plugin Forge（`plugins/plugin-forge.ts`）**：让 Agent 在对话中安全查看、沙箱干跑验证、安装与原子热重载/回滚自定义插件。
+
+### 4. R18–R23 工作流
+
+| 轮次 | 工作台与运行时 |
+| --- | --- |
+| R18 | 桌面壳自动构建缺失的前端、默认端口冲突时选择空闲端口。会话可置顶、收藏与筛选，支持切换主题、折叠侧栏和按会话暂存或交换文字草稿。 |
+| R19 | 设置中心管理主题、字号、密度、默认后端。Providers 的地址、模型和密钥可动态更新。Prompts 支持增删改与输入框补全，Secrets 只返回元信息。 |
+| R20 | `/compact [keep=N] [关注点]` 保留原始历史，默认保留最近 4 条消息。Side Chat 可基于主会话快照临时追问，用 Bring back 引回草稿。Steer 中断当前轮并插到 FIFO 队首。 |
+| R21 | 用 `/remember [--global] [--pin] [#tag ...] [标题 :: ] 内容` 保存长期记忆。支持全局与工作区召回、`memory_search`、`memory_save`、`memory_delete` 三个工具和设置中心管理。Hooks 支持 `session_created`、`before_run`、`after_run`、`after_compact`，可测试命令并查看脱敏日志，仅运行前可注入提示。 |
+| R22 | `/lead [--role 角色] [--isolated] [--backend id] 任务` 创建 Worker，`/lead status` 查看进度。每个 Lead 最多 8 个 Worker，Worker 不能再派生，隔离模式禁用长期记忆。工具为 `lead_spawn`、`lead_status`、`lead_read`、`lead_send`。Board 支持待办、进行中、评审、完成四列，可派给独立会话或 Worker。 |
+| R23 | 联网工具、图片附件、语音听写与朗读。图片随会话持久化，待发图片只保留在页面内存，刷新即丢失。 |
+
+**联网工具**由本地热重载插件 `plugins/web-tools.ts` 注册，可在 Plugin Studio 停用。空插件目录不会注册工具。
+
+- `web_search({query, limit?, timeoutMs?})` 通过 DuckDuckGo HTML 搜索。查询长度 1–400 字符，默认 5 条，最多 10 条，返回标题、URL 和摘要。
+- `web_fetch({url, maxChars?, raw?, timeoutMs?})` 返回起止 URL、状态码、内容类型、可选标题、正文和截断标记。默认提取 HTML 纯文本，`raw: true` 保留源码。默认 12,000 字符，可调至 200–50,000。
+- 插件配置支持 `searchEndpoint`、`userAgent`、`timeoutMs`（默认 8 秒，范围 1–15 秒）及 `maxBytes`（默认 200,000，范围 4,096–1,000,000）。仅请求公开 HTTP(S) 文本资源，校验 DNS 全部地址，连接固定到已验证 IP，最多手动跟随 3 跳并逐跳复查。每跳在 DNS 解析前检查 URL、主机名、查询参数与 User-Agent，命中 Secrets、Provider 密钥或受保护环境变量值时拒绝请求。响应跨块脱敏，截断时隐藏可能的密钥前缀，错误也会脱敏。搜索词和网页地址会发给外部站点。
+
+**图片和语音**可直接从聊天输入框操作。
+
+- 选择或粘贴 PNG、JPEG、WebP、GIF，每条最多 4 张，每张解码后最多 2 MiB。可移除缩略图、仅发送图片、排队或插队。点击历史图片放大，按 Esc 关闭。OpenAI 兼容 API 会向所选服务发送当前和有效历史中的用户图片，请选择支持 Vision 的模型。CLI、ACP 和本地诊断只接收或显示图片信息摘要。
+- 图片存入 SQLite 的 `messages.meta_json`。上下文按每张 256 Token 估算。读取旧消息时会丢弃非法附件。压缩摘要、Side Chat 快照、`lead_read` 与 Markdown 导出不含图片字节。Vision 错误和全局事件用 `[IMAGE_DATA_OMITTED]` 替代回显的图片数据 URL。JSON 导出含图片，超过 5 MiB 的文件无法通过会话导入接口回灌。
+- 点击「听写」授权麦克风，确定的语句会追加到草稿，发送时停止。已完成的助手回复可切换「朗读」与「停止朗读」。发送、排队或插队时立即停读。切换会话、切换标签页或卸载时停止语音。两项均调用浏览器 Web Speech API，支持情况和数据处理取决于浏览器与系统，缺少 API 时按钮禁用。
+
+## 快捷键
+
+下表的 Mod 在 Windows / Linux 上表示 Ctrl，在 macOS 上表示 Cmd。Alt 对应 Option。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| Mod+Shift+K | 任务看板 |
+| Mod+K | 命令面板 |
+| Mod+, | 设置中心 |
+| Mod+Shift+F | 搜索历史消息 |
+| Mod+B | 切换侧边栏 |
+| Mod+Alt+Shift+A | 切换主题 |
+| Mod+Shift+I | 上下文检查器 |
+| Mod+Shift+E | 工作区文件 |
+| Mod+Alt+S | Side Chat |
+| Mod+Shift+Enter | 运行中立即插队 |
+| Mod+S | 暂存或恢复文字草稿 |
+| Mod+Shift+P | 收藏或取消收藏 |
+| Enter / Shift+Enter | 发送消息 / 换行 |
+| `@` / `/` | 补全工作区文件 / 补全模板或输入命令 |
+| ↑ / ↓ | 选择候选项 |
+| Enter / Tab | 插入补全内容 |
+| Esc | 优先关闭图片灯箱、关闭最上层弹窗或取消编辑 |
+
+## HTTP API
+
+以下路径以 `/api` 为前缀。花括号表示并列的路径选项。
+
+| 功能 | 方法与路径 |
+| --- | --- |
+| 服务与事件 | `GET /health`、`GET /backends`、`GET /stats`、`GET /runs`、`GET /events`（SSE） |
+| 会话 | `GET/POST /sessions`、`PATCH/DELETE /sessions/:id`、`GET /sessions/search`、`GET /sessions/:id/{messages,context,export}`、`POST /sessions/import`、`POST /sessions/:id/branch` |
+| 对话 | `POST /sessions/:id/{run,cancel,compact,side-chat}`、`GET /sessions/:id/stream`、`DELETE /sessions/:id/queue/:itemId` |
+| 设置 | `GET /settings`、`PUT /settings/general`、`PUT /settings/providers/:id`、`POST /settings/prompts`、`PUT/DELETE /settings/prompts/:id`、`GET /settings/secrets`、`PUT/DELETE /settings/secrets/:key` |
+| 记忆与钩子 | `GET/POST /{memories,hooks}`、`PUT/DELETE /{memories,hooks}/:id`、`POST /hooks/:id/test`、`GET /hooks/logs` |
+| 编排看板 | `GET/POST /sessions/:id/workers`、`POST /sessions/:id/workers/:workerId/send`、`GET/POST /board/cards`、`PUT/DELETE /board/cards/:id`、`POST /board/cards/:id/dispatch` |
+| 插件 | `GET /{plugins,tools,widgets}`、`POST /plugins/verify`、`PUT /plugins/:name/{enabled,config}`、`GET/PUT/DELETE /plugins/file/:filename`、`POST /commands/:name`，插件路由位于 `/ext/*` |
+
+`GET /sessions?favorite=1` 筛选收藏，`PATCH /sessions/:id` 支持布尔字段 `pinned` 和 `favorite`。导出可指定 `?format=json&includeTrace=0`。压缩接口接受 `keepRecent`（0–50）和 `focus`。
+
+`POST /api/sessions/:id/run` 接受 JSON 对象，流式限制 **12 MiB**，超限返回 413。`prompt` 与 `attachments` 至少一项非空。附件为 `{id, name, mimeType, size, dataUrl}` 数组，`dataUrl` 使用匹配 MIME 的 base64 数据 URL。服务端校验文件头和格式尾部或 RIFF 长度，重算大小并清理名称。附件 ID 仅允许 1–64 个 ASCII 字母、数字、下划线和连字符，不合规时由服务端生成 UUID。可指定 `backendId`、`model`、`presetId`。运行中使用互斥的 `enqueue: true` 或 `steer: true`，立即执行返回 200 SSE，入队或插队返回 202 JSON。202 响应、运行列表和全局事件的队列只含附件元信息。
 
 ---
 
@@ -129,24 +194,15 @@ bun run dev:web
 
 `desktop/` 提供了一个无 CGO（`CGO_ENABLED=0`）的轻量 Go 桌面壳，启动本地 Bun 守护进程并托管 Edge WebView2 窗口与系统托盘（`显示 Videcy` / `退出 Videcy`）。
 
-- **运行环境（Windows）**：`PATH` 中存在 `bun`、系统已装 Microsoft Edge WebView2 Runtime（Windows 10/11 默认预装），且已在仓库根目录执行过 `bun run build`。
-- **构建环境**：Go `1.27.3+`。
+在仓库根目录安装依赖后执行以下命令。构建机需要 Bun 和 Go 1.27.3+。
 
 ```bash
-# 1. 运行桌面壳单元测试与静态检查
-cd desktop
-go test -v ./...
-go vet ./...
-
-# 2. 交叉编译 Windows x64 无控制台窗口可执行文件
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o videcy-desktop.exe .
+bun run build:exe
 ```
 
-将生成的 `videcy-desktop.exe` 置于仓库根目录或 `desktop/`（或通过 `-cwd <path>` 指定仓库路径）即可直接双击或运行：
+脚本先将前端写入 `dist/web/`，再交叉编译 Windows x64 GUI 启动器 `dist/Videcy.exe`。在 Windows 上保留仓库、依赖与 `dist/` 目录结构，确保 PATH 中有 Bun 并已安装 Edge WebView2 Runtime，然后双击启动器。单独复制 exe 缺少后端和工作台资源。
 
-```powershell
-.\videcy-desktop.exe
-```
+桌面壳查找含 `src/server/index.ts` 的工作目录，也可通过 `-cwd` 或 `VIDECY_CWD` 指定。缺少 `dist/web/index.html` 时会自动执行 `bun run build`。默认优先使用 `127.0.0.1:3840`，端口占用时选择空闲端口。可用 `-port` 或 `VIDECY_PORT` 显式指定。关闭窗口隐藏到托盘，选择「退出 Videcy」停止守护进程。
 
 更多细节参见 [desktop/README.md](desktop/README.md)。
 
@@ -198,7 +254,7 @@ export default {
 内置 `user:plugin-forge` 插件向 Agent 与用户提供安全的自我扩展闭环：
 - **Agent 工具集**：`plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install`。
 - **斜杠命令**：`/forge` 查看当前用户插件与工坊状态。
-- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖失败自动回滚，并默认保护全部 13 个内置插件文件不被覆写（`PROTECTED_BUILTIN_FILES`）。
+- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖失败自动回滚，并默认保护全部 16 个内置插件文件（含 `lead-mode.ts`、`memory.ts` 和 `web-tools.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
 
 ---
 
@@ -213,14 +269,19 @@ bun run build
 DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino bun run scripts/workbench-verify.ts
 ```
 
-R16（`00fdefa`）加入跨会话全文检索，R17（`df682b4`）新增 Plugin Studio 能力全景、插件模板与会话 JSON 迁移。
+R23 在 2026-12-29 的 Linux 受限环境中使用 Bun 1.5.0 实测。全量验收仍受本地端口权限限制。
 
-当前实测基线（2026-12-29，R17-Evaluator-2 #95）：
-- `bun run typecheck`：PASS（0 错误）
-- `bun test`：**280 pass / 0 fail / 12,898 assertions**（17 个测试文件）
-- `bun run build`：PASS（36 modules）
-- `scripts/workbench-verify.ts`：**72/72 PASS**
-- 在 `desktop/` 运行 `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build`：PASS（基于 pure-Go `egoist/mygo` 的 Windows `.exe`）
+| 命令 | 实测结果 |
+| --- | --- |
+| `bun run typecheck` | 通过，0 个 TypeScript 错误 |
+| `bun test tests/web-tools.test.ts tests/multimodal.test.ts` | 新增离线测试 21 项通过，329 条断言 |
+| `bun test tests/web-tools.test.ts tests/multimodal.test.ts tests/lead-board.test.ts tests/server.test.ts` | 107 项通过，11,520 条断言 |
+| `bun test` | 22 个文件，共 398 项，**391 通过、7 失败**，15,606 条断言 |
+| `bun run build` | 通过，Vite 转换 41 个模块 |
+| `scripts/workbench-verify.ts` | React + Domino + 内存 SQLite 共 115 组通过，含 5 组 R23 交互 |
+| `bun run build:exe` | 交叉编译通过，`file dist/Videcy.exe` 识别为 PE32+ GUI x86-64。未在 Windows 上启动 |
+
+全量测试失败均发生在既有用例调用 `Bun.serve` 时，沙箱返回 `EPERM: operation not permitted, listen`。`tests/settings.test.ts` 1 项、`tests/api-tool-loop.test.ts` 5 项、`tests/plugin-forge.test.ts` 1 项需要允许本机监听的环境复验。新增联网测试全部注入 DNS 和 HTTP 响应，语音由浏览器 API 测试替身驱动。
 
 ---
 

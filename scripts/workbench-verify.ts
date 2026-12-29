@@ -3580,3 +3580,175 @@ try {
     intercept = undefined;
   }
 }
+
+// R23 — exercise the actual composer, HTTP/SSE path and media lifecycle in Domino.
+{
+  persistent.clear();
+  storage.clear();
+  const server = await createVidecyApp({cwd:process.cwd(),pluginsDir:resolve("plugins"),dbPath:":memory:",watchPlugins:false});
+  const create = (title:string) => server.store.createSession({title,cwd:process.cwd(),backendId:"local:harness"});
+  const other = create("Other media");
+  const {id} = create("Media");
+  server.store.appendMessage({sessionId:id,role:"assistant",content:"## **你好** [世界](https://example.org)\n\n```ts\ncode\n```"});
+  const route = (url:string,init?:RequestInit) => server.fetch(new Request("http://localhost"+url,init));
+  intercept = route;
+  const button = (name:string) => get<HTMLButtonElement>('[data-action="'+name+'"]');
+  const switchTo = async (target:string) => {
+    const selector = '.session-item[data-session-id="'+target+'"]';
+    await wait(()=>document.querySelector(selector),"media session present");
+    get(selector).click();
+    await wait(()=>document.querySelector(selector+".active") && !area().disabled,"media session selected");
+  };
+  const previewCount = () => all(".composer-attachments img").length;
+  const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const png = new File([Buffer.from(data,"base64")],"pixel.png",{type:"image/png"});
+  const chooseFiles = (...files:File[]) => {
+    const input = button("attach-image-input");
+    Object.defineProperty(input,"files",{value:files,configurable:true});
+    input.dispatchEvent(new window.Event("change",{bubbles:true}));
+  };
+  const root = mount(true);
+  let recognition: Recognition, started = 0, stopped = 0, cancelled = 0;
+  class Recognition {
+    onresult?: (event:unknown)=>void;
+    start() { recognition = this; started++; }
+    stop() { stopped++; }
+    result(transcript:string,isFinal:boolean) {
+      this.onresult?.({resultIndex:0,results:[{0:{transcript},isFinal}]});
+    }
+  }
+  const spoken: Array<{text:string;onend?:()=>void}> = [];
+  try {
+    await switchTo(id);
+    await wait(()=>document.querySelector(".msg-actions"),"assistant loaded");
+    assert.equal(button("voice-input").disabled,true);
+    assert.match(button("voice-input").title,/Web Speech API/);
+    assert.equal(button("speak-message").disabled,true);
+    assert.match(button("speak-message").title,/Speech Synthesis/);
+    console.log("PASS · R23 unsupported speech controls are disabled with explanations");
+
+    chooseFiles(new File(["bad"],"x.svg",{type:"image/svg+xml"}));
+    await expectError("PNG");
+    chooseFiles(new File([new Uint8Array(2097153)],"big.png",{type:"image/png"}));
+    await expectError("2 MiB");
+    chooseFiles(png);
+    await wait(()=>previewCount()===1,"file thumbnail");
+    const paste = new window.Event("paste",{bubbles:true,cancelable:true});
+    Object.assign(paste,{clipboardData:{files:[png]}});
+    area().dispatchEvent(paste);
+    await wait(()=>previewCount()===2,"pasted thumbnail");
+    assert.ok(paste.defaultPrevented);
+    button("remove-attachment").click();
+    await wait(()=>previewCount()===1,"remove one image");
+    const itemsPaste = new window.Event("paste",{bubbles:true,cancelable:true});
+    Object.assign(itemsPaste,{clipboardData:{files:[],items:[{kind:"file",type:"image/png",getAsFile:()=>png}]}});
+    area().dispatchEvent(itemsPaste);
+    await wait(()=>previewCount()===2,"clipboard items");
+    button("remove-attachment").click();
+    await wait(()=>previewCount()===1,"remove pasted image");
+    await switchTo(other.id);
+    assert.equal(previewCount(),0);
+    await switchTo(id);
+    assert.equal(previewCount(),1);
+    intercept = (url,init) => url.endsWith("/run") ? Promise.resolve(Response.json({error:"image rejected"},{status:400})) : route(url,init);
+    get(".composer .btn-primary").click();
+    await expectError("image rejected");
+    assert.equal(previewCount(),1);
+    intercept = route;
+    get(".composer .btn-primary").click();
+    await wait(()=>document.querySelector(".msg-attachments img") && !document.querySelector(".msg-streaming"),"image-only message");
+    assert.equal(previewCount(),0);
+    assert.equal(server.store.listMessages(id)[1].meta?.attachments?.[0]?.dataUrl,"data:image/png;base64,"+data);
+    assert.ok(![...persistent.values(),...storage.values()].join("").includes(data));
+    button("preview-image").click();
+    await wait(()=>document.querySelector(".lightbox-dialog img"),"image dialog");
+    assert.equal(get(".lightbox-dialog img").getAttribute("src"),"data:image/png;base64,"+data);
+    const esc = new window.Event("keydown",{bubbles:true,cancelable:true});
+    Object.assign(esc,{key:"Escape"});
+    button("close-lightbox").dispatchEvent(esc);
+    await wait(()=>!document.querySelector(".lightbox-backdrop"),"lightbox Escape");
+    assert.ok(esc.defaultPrevented);
+    assert.ok(document.querySelector(".msg-attachments img"));
+    console.log("PASS · R23 select, paste, reject, remove, switch, restore on failure, image-only send and lightbox Escape");
+
+    window.webkitSpeechRecognition = Recognition;
+    window.speechSynthesis = {speak:(u:any)=>spoken.push(u),cancel:()=>cancelled++};
+    window.SpeechSynthesisUtterance = class { constructor(public text:string) {} };
+    await type("草稿");
+    button("voice-input").click();
+    await wait(()=>started===1 && button("voice-input").getAttribute("aria-pressed")==="true","start dictation");
+    recognition!.result("临时",false);
+    await wait(()=>document.querySelector(".composer-wrap")?.textContent?.includes("临时"),"interim words");
+    assert.equal(area().value,"草稿");
+    recognition!.result("听写",true);
+    await wait(()=>area().value==="草稿听写","final words");
+    button("speak-message").click();
+    await wait(()=>spoken.length===1,"speak");
+    assert.equal(spoken[0].text,"你好 世界 code");
+    button("speak-message").click();
+    await wait(()=>button("speak-message").textContent==="朗读" && cancelled>0,"stop reading");
+    button("speak-message").click();
+    await wait(()=>spoken.length===2,"restart reading");
+    spoken[0].onend?.();
+    await Bun.sleep(15);
+    assert.equal(button("speak-message").textContent,"停止朗读");
+    const beforeSwitch = cancelled;
+    await switchTo(other.id);
+    assert.ok(stopped===1 && cancelled>beforeSwitch);
+    recognition!.result("迟到",true);
+    await switchTo(id);
+    assert.equal(area().value,"草稿听写");
+    button("voice-input").click();
+    await wait(()=>started===2,"restart dictation");
+    get(".composer .btn-primary").click();
+    await wait(()=>stopped===2 && !area().value && !document.querySelector(".msg-streaming"),"send stops recognition");
+    button("speak-message").click();
+    await wait(()=>spoken.length===3,"reading before tab change");
+    const beforeTab = cancelled;
+    get(".tabs button:last-child").click();
+    await wait(()=>cancelled>beforeTab,"tab change stops speech");
+    get(".tabs button:first-child").click();
+    await wait(()=>document.querySelector(".msg-actions") && !area().disabled,"return to chat");
+    await server.kernel.mountPlugin({name:"verify:speech", setup(ctx) {
+      ctx.onBeforeRun(async ({request}) => {
+        if (request.prompt === "hold for speech" && !request.signal.aborted) {
+          await new Promise<void>(resolve => request.signal.addEventListener("abort",()=>resolve(),{once:true}));
+        }
+      });
+    }});
+    const submitDuringSpeech = async (prompt:string, steer = false) => {
+      await type(prompt);
+      button("speak-message").click();
+      await wait(()=>button("speak-message").textContent==="停止朗读","reading before "+prompt);
+      const before = cancelled;
+      (steer ? button("steer") : get(".composer .btn-primary")).click();
+      assert.equal(cancelled,before+1,"speech cancelled synchronously on "+prompt);
+    };
+    await submitDuringSpeech("hold for speech");
+    await wait(()=>document.querySelector('[data-action="steer"]') && !area().value,"active speech turn");
+    await submitDuringSpeech("queued during speech");
+    await wait(()=>document.querySelector(".queue-item")?.textContent?.includes("queued during speech") && !area().value,"queued speech turn");
+    await submitDuringSpeech("steered during speech",true);
+    await wait(()=>!server.runManager.isRunning(id) && !document.querySelector(".msg-streaming"),"speech turns drained");
+    assert.deepEqual(server.store.listMessages(id).filter(m=>m.role==="user").slice(-3).map(m=>m.content),
+      ["hold for speech","steered during speech","queued during speech"]);
+    console.log("PASS · R23 send, enqueue and Steer synchronously stop active speech");
+
+    button("voice-input").click();
+    button("speak-message").click();
+    await wait(()=>started===3 && spoken.length===7,"media before unmount");
+    console.log("PASS · R23 final dictation, stale results, Markdown speech, stop, switch and send cleanup");
+  } finally {
+    const beforeUnmount = cancelled;
+    root.unmount();
+    await server.close();
+    intercept = undefined;
+    delete window.webkitSpeechRecognition;
+    delete window.speechSynthesis;
+    delete window.SpeechSynthesisUtterance;
+    if (started===3) {
+      assert.ok(stopped===3 && cancelled>beforeUnmount);
+      console.log("PASS · R23 unmount stops both speech APIs");
+    }
+  }
+}

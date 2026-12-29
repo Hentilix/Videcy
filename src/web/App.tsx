@@ -5,6 +5,7 @@ import { SettingsModal } from "./SettingsModal";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
 import { SideChatPanel, type SideChatTurn } from "./SideChatPanel";
+import { getSpeechRecognitionCtor, getSpeechSynthesisApi, readImageFiles, stripMarkdownForSpeech, type SpeechRecognitionCtor } from "./media";
 import { Markdown } from "./Markdown";
 import { MessageMetrics, MessageTrace } from "./MessageTrace";
 import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
@@ -18,6 +19,7 @@ import {
   type ThemeMode,
   type UiDensity,
   type UiFontSize,
+  type ImageAttachment,
   type MessageRecord,
   type PluginStatus,
   type PluginVerifyResult,
@@ -590,6 +592,115 @@ export function App() {
   const [rollbackOnError, setRollbackOnError] = useState<boolean>(true);
   const [pluginNotice, setPluginNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const [pendingAttachmentsBySession, setPendingAttachments] = useState<Record<string,ImageAttachment[]>>({});
+  const pending = activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : [];
+  const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const [readingImages,setReadingImages] = useState(false);
+  const Recognition = getSpeechRecognitionCtor();
+  const speech = getSpeechSynthesisApi();
+  const recognition = useRef<InstanceType<SpeechRecognitionCtor> | null>(null);
+  const [listening,setListening] = useState(false);
+  const [interim,setInterim] = useState("");
+  const [speakingMessageId,setSpeakingMessageId] = useState<string | null>(null);
+  const speechSequence = useRef(0);
+  const activeSynth = useRef<SpeechSynthesis | null>(null);
+
+  async function attachImages(files: File[]) {
+    const id = activeSessionId;
+    if (!id || !files.length || readingImages || sending.has(id)) return;
+    setReadingImages(true);
+    try {
+      const {added,errors} = await readImageFiles(files,pending.length);
+      if (added.length) setPendingAttachments(prev => ({...prev,[id]:[...(prev[id] ?? []),...added]}));
+      if (activeSessionIdRef.current === id) setChatError(errors.join(" · ") || null);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setReadingImages(false);
+    }
+  }
+
+  const stopListening = useCallback(() => {
+    const current = recognition.current;
+    if (!current) return;
+    recognition.current = null;
+    current.onresult = current.onend = current.onerror = null;
+    setListening(false);
+    setInterim("");
+    current.stop();
+  }, []);
+
+  function toggleListening() {
+    if (recognition.current) return stopListening();
+    const id = activeSessionId;
+    if (!Recognition || !id) return;
+    const current = new Recognition();
+    recognition.current = current;
+    current.lang = document.documentElement.lang || "zh-CN";
+    current.continuous = current.interimResults = true;
+    current.onresult = event => {
+      if (recognition.current !== current || activeSessionIdRef.current !== id) return;
+      let finalText = "", partial = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (result.isFinal) finalText += result[0].transcript;
+        else partial += result[0].transcript;
+      }
+      if (finalText) setDrafts(prev => ({...prev,[id]:(prev[id] ?? "")+finalText}));
+      setInterim(partial);
+    };
+    const finish = () => {
+      if (recognition.current !== current) return;
+      recognition.current = null;
+      setInterim("");
+      setListening(false);
+    };
+    current.onend = finish;
+    current.onerror = event => {
+      if (recognition.current === current) setChatError("语音输入失败 · "+event.error);
+      finish();
+    };
+    setListening(true);
+    try { current.start(); }
+    catch (error) { finish(); reportError(error); }
+  }
+
+  const stopSpeaking = useCallback(() => {
+    ++speechSequence.current;
+    activeSynth.current?.cancel();
+    activeSynth.current = null;
+    setSpeakingMessageId(null);
+  }, []);
+
+  function speak(message: MessageRecord) {
+    if (!speech) return;
+    stopSpeaking();
+    if (speakingMessageId === message.id) return;
+    const sequence = speechSequence.current;
+    const utterance = new speech.Utterance(stripMarkdownForSpeech(message.content));
+    const finish = () => {
+      if (sequence !== speechSequence.current) return;
+      activeSynth.current = null;
+      setSpeakingMessageId(null);
+    };
+    utterance.onend = finish;
+    utterance.onerror = event => {
+      if (sequence === speechSequence.current) setChatError("语音朗读失败 · "+event.error);
+      finish();
+    };
+    activeSynth.current = speech.synth;
+    setSpeakingMessageId(message.id);
+    try { speech.synth.speak(utterance); }
+    catch (error) { finish(); reportError(error); }
+  }
+
+  useLayoutEffect(() => () => {
+    stopListening();
+    stopSpeaking();
+    setLightboxImage(null);
+  }, [activeSessionId,tab,stopListening,stopSpeaking]);
+
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
   const [branchDraft, setBranchDraft] = useState<{ messageId: string; backendId: string } | null>(null);
@@ -608,7 +719,7 @@ export function App() {
   const composerDisabled = sessionBusy || isLoadingMessages || messagesFailed || !activeSession;
   const stashDisabled = composerDisabled || (!!activeSessionId && sending.has(activeSessionId));
   const backendMissing = !!activeSession && !!backends && !backends.some(b => b.id === activeSession.backendId);
-  const sendDisabled = composerDisabled || !backends || backendMissing || (!!activeSessionId && sending.has(activeSessionId));
+  const sendDisabled = readingImages || composerDisabled || !backends || backendMissing || (!!activeSessionId && sending.has(activeSessionId));
 
   const preset = presets.find(p => p.id === selectedPresetId &&
     (!p.backendId || p.backendId === activeSession?.backendId));
@@ -1057,6 +1168,7 @@ export function App() {
       if (sessions.find(s=>s.id===id)?.parentSessionId) setWorkerRevision(n=>n+1);
       updateDraft(id, "");
       updatePreset(id, "");
+      setPendingAttachments(prev => ({...prev,[id]:[]}));
       setSideChats(previous => {
         const next = { ...previous };
         delete next[id];
@@ -1387,7 +1499,9 @@ export function App() {
 
   const handleSend = async (overridePrompt?: string, options?: { steer?: boolean }) => {
     const text = (overridePrompt ?? prompt).trim();
-    if (!text || composerDisabled || !activeSession) return;
+    const attachments = overridePrompt === undefined && pending.length ? pending : undefined;
+    if ((!text && !attachments) || composerDisabled || !activeSession) return;
+    stopListening();
     const compact = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text);
     if (compact) {
       const parsed = parseCompactArgs(compact[1] ?? "");
@@ -1395,6 +1509,7 @@ export function App() {
       return handleCompact(parsed, overridePrompt === undefined ? prompt : undefined);
     }
     if (sendDisabled) return;
+    stopSpeaking();
     const { id, backendId, model, cwd } = activeSession;
     setMentionState(null);
     setPromptPopoverState(null);
@@ -1402,6 +1517,7 @@ export function App() {
     const submittingDraft = overridePrompt === undefined && !isActiveRunning;
     // Persist the cleared composer even if this view unmounts before the POST headers arrive.
     const queueingDraft = overridePrompt === undefined && isActiveRunning;
+    if (attachments) setPendingAttachments(prev => ({...prev,[id]:[]}));
     if (submittingDraft) updateDraft(id, "");
     if (queueingDraft) saveDrafts({ ...loadDrafts(PENDING_QUEUE_KEY), [id]: prompt }, PENDING_QUEUE_KEY);
     setChatError(null);
@@ -1473,7 +1589,7 @@ export function App() {
       const response = await api(`/api/sessions/${encodeURIComponent(id)}/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: finalPrompt, backendId, model, presetId: preset?.id,
+        body: JSON.stringify({ prompt: finalPrompt, attachments, backendId, model, presetId: preset?.id,
           ...(options?.steer ? { steer: true } : { enqueue: isActiveRunning || undefined }) }),
       });
       if (queueingDraft) settleQueuedDraft(id, prompt, true);
@@ -1488,6 +1604,7 @@ export function App() {
         if (mountedRef.current) void refreshRuns();
       }
     } catch (error) {
+      if (attachments) setPendingAttachments(prev => ({...prev,[id]:attachments}));
       if (queueingDraft) settleQueuedDraft(id, prompt, false);
       if (submittingDraft) setDrafts(prev => prev[id] ? prev : { ...prev, [id]: prompt });
       if (activeSessionIdRef.current === id) reportError(error);
@@ -1757,6 +1874,12 @@ export function App() {
   useLayoutEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (e.isComposing) return;
+      if (lightboxImage && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxImage(null);
+        return;
+      }
       if (paletteOpen && e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -1824,7 +1947,7 @@ export function App() {
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, settingsOpen, boardOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  }, [lightboxImage, paletteOpen, settingsOpen, boardOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -2262,12 +2385,24 @@ export function App() {
                     </div>
                     {m.role === "assistant" && <MessageTrace thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
                     <div className="msg-body">{m.role !== "user" ? <Markdown text={m.content} /> : m.content}</div>
+                    {!!m.meta?.attachments?.length && (
+                      <div className="msg-attachments">
+                        {m.meta.attachments.map((image,index) => (
+                          <button key={index} data-action="preview-image" title={image.name} onClick={() => setLightboxImage(image)}>
+                            <img src={image.dataUrl} alt={image.name} loading="lazy" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     {activeSession && isCompletedReply(m) && (
                       <div className="msg-actions">
                         <button className="btn" disabled={composerDisabled || locked}
                           onClick={() => setBranchDraft({ messageId: m.id, backendId: activeSession.backendId })}>
                           从这里分支
                         </button>
+                        <button className="btn" data-action="speak-message" disabled={!speech}
+                          title={!speech ? "当前浏览器不支持语音朗读 (Speech Synthesis)" : undefined}
+                          onClick={() => speak(m)}>{speakingMessageId === m.id ? "停止朗读" : "朗读"}</button>
                         {branch && idx >= branch.inheritedCount && (
                           <button className="btn" disabled={!parentSession || sessionBusy} onClick={() => bringBack(m)}>
                             带回原会话
@@ -2336,7 +2471,7 @@ export function App() {
                 <div className="queue-bar">
                   {queue.map(item => (
                     <div className="queue-item" key={item.id}>
-                      <span title={item.prompt}>{item.prompt}</span>
+                      <span title={item.prompt}>{item.attachments?.length ? "图片 × "+item.attachments.length+" " : ""}{item.prompt}</span>
                       <button className="icon-btn" aria-label={`移出队列 ${item.prompt}`}
                         onClick={() => void changeRun(item.sessionId, item.id)}>×</button>
                     </div>
@@ -2377,8 +2512,40 @@ export function App() {
                   ))}
                 </div>
               )}
+              {pending.length > 0 && activeSessionId && (
+                <div className="composer-attachments">
+                  {pending.map(image => (
+                    <div key={image.id} title={image.name}>
+                      <img src={image.dataUrl} alt={image.name} />
+                      <button data-action="remove-attachment" aria-label={"移除 "+image.name}
+                        onClick={() => setPendingAttachments(prev => ({...prev,
+                          [activeSessionId]:prev[activeSessionId].filter(a => a.id !== image.id)}))}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {interim && <div className="voice-interim" aria-live="polite">{interim}</div>}
               <div className="composer">
+                <input hidden type="file" ref={imageInput} data-action="attach-image-input"
+                  accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e => {
+                    const files = Array.from(e.currentTarget.files ?? []);
+                    e.currentTarget.value = "";
+                    void attachImages(files);
+                  }} />
                 <textarea
+                  onPaste={e => {
+                    const files = Array.from(e.clipboardData.files ?? []).filter(f => f.type.startsWith("image/"));
+                    if (!files.length) {
+                      for (const item of Array.from(e.clipboardData.items ?? [])) {
+                        if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
+                        const file = item.getAsFile();
+                        if (file) files.push(file);
+                      }
+                    }
+                    if (!files.length) return;
+                    e.preventDefault();
+                    void attachImages(files);
+                  }}
                   ref={composerRef}
                   value={prompt}
                   disabled={composerDisabled}
@@ -2450,6 +2617,13 @@ export function App() {
                   rows={2}
                 />
                 <div className="composer-actions">
+                  <button className="btn" data-action="attach-image" disabled={stashDisabled || readingImages}
+                    title="添加图片 · 最多 4 张，每张 2 MiB" onClick={() => imageInput.current?.click()}>图片</button>
+                  <button className="btn" data-action="voice-input" aria-pressed={listening}
+                    disabled={!Recognition || stashDisabled} onClick={toggleListening}
+                    title={!Recognition ? "当前浏览器不支持语音输入 (Web Speech API)" : "麦克风听写"}>
+                    {listening ? "停止听写" : "听写"}
+                  </button>
                   {activeSessionId && (prompt.trim() || stashedPrompt) && (
                     <button className="btn stash-btn" type="button" title="暂存或恢复草稿 (⌘S)" disabled={stashDisabled}
                       onClick={() => toggleStash(activeSessionId)}>
@@ -2461,8 +2635,8 @@ export function App() {
                       onClick={() => void changeRun(activeSessionId)}>Stop</button>
                   )}
                   {isActiveRunning && <button className="btn btn-steer" data-action="steer" title="立即插队 (⌘⇧Enter)"
-                    disabled={sendDisabled || !prompt.trim()} onClick={() => void handleSend(undefined, { steer: true })}>立即插队</button>}
-                  <button className="btn btn-primary" disabled={sendDisabled || !prompt.trim()} onClick={() => void handleSend()}>
+                    disabled={sendDisabled || (!prompt.trim() && !pending.length)} onClick={() => void handleSend(undefined, { steer: true })}>立即插队</button>}
+                  <button className="btn btn-primary" disabled={sendDisabled || (!prompt.trim() && !pending.length)} onClick={() => void handleSend()}>
                     {isActiveRunning ? "加入队列" : "Send"}
                   </button>
                 </div>
@@ -2688,6 +2862,15 @@ export function App() {
           if (file) void importSessionJson(file);
         }}
       />
+      {lightboxImage && (
+        <div className="lightbox-backdrop" onClick={() => setLightboxImage(null)}>
+          <div className="lightbox-dialog" role="dialog" aria-modal="true" aria-label={lightboxImage.name}
+            onClick={e => e.stopPropagation()}>
+            <img src={lightboxImage.dataUrl} alt={lightboxImage.name} />
+            <button autoFocus className="btn" data-action="close-lightbox" onClick={() => setLightboxImage(null)}>关闭</button>
+          </div>
+        </div>
+      )}
       <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
         backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
         onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />

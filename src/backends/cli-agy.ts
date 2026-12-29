@@ -40,7 +40,7 @@ export function createAgyBackend(): AgentBackend {
         throw new Error("`agy` binary not found on PATH.");
       }
 
-      const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt);
+      const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt, req.attachments);
       const args = [bin, "-p", fullPrompt, "--output-format", "stream-json"];
       if (req.model) {
         args.push("--model", req.model);

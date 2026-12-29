@@ -1,14 +1,17 @@
-import { createDeltaRedactor, redactText, redactToolFields, snapshotToolInput } from "./redaction";
+import { createDeltaRedactor, omitImageData, redactText, redactToolFields, snapshotToolInput } from "./redaction";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { HookRunner } from "./hooks";
-import { boundedRedactedText, initialSessionTitle, redactMessage, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
+import { boundedRedactedText, initialSessionTitle, normalizeImageAttachments, redactMessage, resolveCompactedHistory, resolveSessionSystemPrompt } from "./context";
 import type { VidecyKernel } from "./kernel";
 import type { SessionStore } from "./store";
 import type {
-  ActiveRunSummary, Disposable, QueuedTurn, RunManagerEventMap, RunStreamEvent, SessionRunSnapshot,
+  ActiveRunSummary, Disposable, ImageAttachment, QueuedTurn, RunManagerEventMap, RunStreamEvent, SessionRunSnapshot,
 } from "./types";
 
+type PendingTurn = QueuedTurn & { attachments?: ImageAttachment[] };
+
 export interface RunSubmitInput {
+  attachments?: ImageAttachment[];
   sessionId: string;
   prompt: string;
   backendId?: string;
@@ -46,6 +49,7 @@ function refreshSecrets(run: ActiveRun) {
 
 function broadcast(run: ActiveRun, event: RunStreamEvent) {
   refreshSecrets(run);
+  if (event.type === "error" || event.type === "status") event = {...event,message:omitImageData(event.message)};
   if (event.type === "status") run.summary.statusLine = event.message;
   if (event.type === "source") {
     event = {...event,backendId:redactText(event.backendId,run.secrets),
@@ -63,9 +67,13 @@ function broadcast(run: ActiveRun, event: RunStreamEvent) {
 }
 
 export function redactQueue(queue: QueuedTurn[], values: readonly string[]) {
-  if (!values.length) return queue;
-  return queue.map(item=>({...item,backendId:redactText(item.backendId,values),prompt:redactText(item.prompt,values),
-    model:item.model && redactText(item.model,values)}));
+  return queue.map(item => !values.length && !item.attachments ? {...item} : ({
+    ...item, backendId:redactText(item.backendId,values), prompt:redactText(item.prompt,values),
+    model:item.model && redactText(item.model,values),
+    ...(item.attachments && {attachments:item.attachments.map(({id,name,mimeType,size}) => ({
+      id:redactText(id,values), name:redactText(name,values), mimeType, size,
+    }))}),
+  }));
 }
 
 // Replay and live deltas share a buffer per subscriber. A secret may span their boundary.
@@ -144,9 +152,9 @@ export class RunManager {
 
   private readonly activeRuns = new Map<string, ActiveRun>();
   // The FIFO also reserves the session between turns, without retaining a finished run.
-  private readonly queues = new Map<string, QueuedTurn[]>();
+  private readonly queues = new Map<string, PendingTurn[]>();
   // Reserved only while notifying synchronous listeners of a dequeue, before run:start.
-  private readonly handoffs = new Map<string, QueuedTurn>();
+  private readonly handoffs = new Map<string, PendingTurn>();
   private readonly listeners: {
     [K in keyof RunManagerEventMap]: Set<(payload: RunManagerEventMap[K]) => void>
   } = { "run:start": new Set(), "run:end": new Set(), "queue:updated": new Set() };
@@ -194,7 +202,7 @@ export class RunManager {
       if (activeRun.model) activeRun.model = redactText(activeRun.model,values);
     }
     const queue = this.queues.get(sessionId) ?? [];
-    return {sessionId, running:!!run, activeRun, queue:values.length ? redactQueue(queue,values) : queue.map(item=>({...item}))};
+    return {sessionId, running:!!run, activeRun, queue:redactQueue(queue,values)};
   }
 
   private validate(input: RunSubmitInput) {
@@ -223,7 +231,9 @@ export class RunManager {
       const prefix = command?.[0] ?? "";
       prompt = prefix + redactText(prompt.slice(prefix.length),values);
     }
-    if (!prompt) return { status: 400, error: "Prompt is required" } as const;
+    const normalized = normalizeImageAttachments(input.attachments,values);
+    if (!normalized.ok) return {status:400,error:normalized.error} as const;
+    if (!prompt && !normalized.attachments) return { status: 400, error: "Prompt is required" } as const;
     if (input.model !== undefined && typeof input.model !== "string") {
       return { status: 400, error: "Invalid model" } as const;
     }
@@ -236,7 +246,7 @@ export class RunManager {
       return { status: 400, error: "预设已卸载或与此订阅不兼容，请重新选择" } as const;
     }
     const model = "model" in input ? input.model : backendId === session.backendId ? session.model : undefined;
-    return { session, prompt, backendId, model:model && redactText(model,values), preset };
+    return { session, prompt, attachments:normalized.attachments, backendId, model:model && redactText(model,values), preset };
   }
 
   submit(input: RunSubmitInput, reqSignal?: AbortSignal): SubmitRunResult {
@@ -251,7 +261,8 @@ export class RunManager {
     const validated = this.validate(input);
     if (validated.error !== undefined) return { kind: "error", ...validated };
     const { prompt, backendId, model, preset } = validated;
-    const item: QueuedTurn = {
+    const item: PendingTurn = {
+      ...(validated.attachments && {attachments:validated.attachments}),
       id: crypto.randomUUID(), sessionId, prompt, backendId, model, presetId: preset?.id, enqueuedAt: Date.now(),
     };
     if (queue && input.steer) {
@@ -267,11 +278,12 @@ export class RunManager {
         run.summary.cancelling = true;
         run.abortController.abort();
       }
-      return { kind: "steered", item: { ...item }, queue: updated, cancelledRunId: run?.summary.runId ?? null };
+      return { kind: "steered", item: updated[0]!, queue: updated, cancelledRunId: run?.summary.runId ?? null };
     }
     if (queue) {
       queue.push(item);
-      return { kind: "queued", item: { ...item }, queue: this.queueUpdated(sessionId, queue) };
+      const updated = this.queueUpdated(sessionId, queue);
+      return { kind: "queued", item: updated.at(-1)!, queue: updated };
     }
     this.queues.set(sessionId, []);
     return connect(this.start(item), reqSignal);
@@ -284,7 +296,7 @@ export class RunManager {
   }
 
   private queueUpdated(sessionId: string, items: QueuedTurn[]) {
-    const queue = items.map(item => ({ ...item }));
+    const queue = redactQueue(items,this.options.getRedactionValues?.() ?? []);
     this.emit("queue:updated", { sessionId, queue });
     return queue;
   }
@@ -313,7 +325,7 @@ export class RunManager {
     return { kind: "ok" as const, cancelled: !!run, runId: run?.summary.runId, clearedQueueCount };
   }
 
-  private start(item: QueuedTurn) {
+  private start(item: PendingTurn) {
     const { sessionId, backendId, model, presetId } = item;
     const start = { runId: crypto.randomUUID(), sessionId, backendId, model, presetId, startedAt: Date.now() };
     const done = Promise.withResolvers<void>();
@@ -329,7 +341,7 @@ export class RunManager {
     return run;
   }
 
-  private async execute(run: ActiveRun, item: QueuedTurn) {
+  private async execute(run: ActiveRun, item: PendingTurn) {
     const { sessionId, runId, startedAt } = run.summary;
     const { signal } = run.abortController;
     let error: string | undefined;
@@ -337,7 +349,7 @@ export class RunManager {
     try {
       const validated = this.validate(item);
       if (validated.error !== undefined) throw new Error(validated.error);
-      const { session, backendId, model, preset, prompt } = validated;
+      const { session, backendId, model, preset, prompt, attachments } = validated;
       if (backendId !== session.backendId || model !== session.model) {
         this.store.updateSession(sessionId, { backendId, model });
       }
@@ -347,10 +359,10 @@ export class RunManager {
       const message = this.store.appendMessage({
         sessionId, role: "user", content: prompt, backendId,
         model: effectiveModel && redactText(effectiveModel,run.secrets),
-        meta: preset ? { presetId: preset.id } : undefined,
+        meta: preset || attachments ? { ...(preset && {presetId:preset.id}), ...(attachments && {attachments}) } : undefined,
       });
       if (session.title === "New Session") {
-        this.store.updateSession(sessionId, { title: initialSessionTitle(prompt) });
+        this.store.updateSession(sessionId, { title: initialSessionTitle(prompt,attachments) });
       }
       broadcast(run, { type: "user_message", message });
       const {hookRunner,getRedactionValues} = this.options;
@@ -368,7 +380,7 @@ export class RunManager {
         workspacePath:session.cwd,isolated:session.isolated,memories,redactionValues:values});
       const injected = extra && redactText(extra.injectedPrompt,values);
       const result = await this.kernel.runTurn({
-        sessionId, prompt, history:safeHistory, branch: session.branch, presetId: preset?.id,
+        sessionId, prompt, attachments, history:safeHistory, branch: session.branch, presetId: preset?.id,
         systemPrompt: [systemPrompt,injected].filter(Boolean).join("\n\n"), cwd: session.cwd,
         backendId, model: effectiveModel && redactText(effectiveModel,values), signal,
       }, event => broadcast(run,event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
@@ -383,7 +395,7 @@ export class RunManager {
       // A hook or a tool may have registered a secret since the source event.
       refreshSecrets(run);
       const latest = [...run.secrets];
-      error = result.error && redactText(result.error,latest);
+      error = result.error && redactText(omitImageData(result.error),latest);
       finishReason = signal.aborted ? "aborted" : result.finishReason;
       const { usage, durationMs } = result;
       const assistantText = redactText(result.assistantText,latest);
@@ -401,7 +413,7 @@ export class RunManager {
         await hookRunner.trigger("after_run",ctx);
       }
     } catch (cause) {
-      error = redactText(cause instanceof Error ? cause.message : String(cause),run.secrets);
+      error = redactText(omitImageData(cause instanceof Error ? cause.message : String(cause)),run.secrets);
       finishReason = "error";
       broadcast(run, { type: "error", message: error });
       broadcast(run, { type: "done", finishReason });

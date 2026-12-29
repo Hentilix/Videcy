@@ -255,7 +255,13 @@ export function createOrchestrationServices({
         throw new OrchestrationError("limit 须为 1..100 的整数");
       const values = getRedactionValues();
       const { status, activeRun, queueLength, latestReply } = inspect(worker, values);
-      const messages = store.listMessages(worker.id, limit).map(m => redactMessage(m, values));
+      const messages = store.listMessages(worker.id, limit).map(m => {
+        const {meta,...message} = redactMessage(m, values);
+        if (!meta) return message;
+        const {attachments,...rest} = meta;
+        const images = attachments?.map(({id,mimeType,name,size}) => ({id,type:"image" as const,mimeType,name,size}));
+        return {...message,meta:images ? {...rest,attachments:images} : rest};
+      });
       return { worker: publicSession(worker, values), status, activeRun, queueLength, messages, latestReply };
     },
   };

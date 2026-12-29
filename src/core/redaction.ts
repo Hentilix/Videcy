@@ -94,6 +94,11 @@ export function createDeltaRedactor(secrets: RedactionValues, emit: (type: Delta
   };
 }
 
+// For diagnostics and global events only. Validated Vision payloads must remain byte-exact.
+export function omitImageData(text: string): string {
+  return text.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/gi, "[IMAGE_DATA_OMITTED]");
+}
+
 export function redactText(text: string, secrets: Iterable<string>): string {
   for (const value of [...new Set(secrets)].filter(Boolean).sort((a,b) => b.length - a.length)) {
     text = text.replaceAll(value, "[REDACTED]");

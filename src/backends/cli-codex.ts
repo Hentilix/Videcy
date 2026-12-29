@@ -1,4 +1,4 @@
-import { contextHistory } from "../core/context";
+import { contextHistory, formatAttachmentsSummary } from "../core/context";
 import { spawnCli } from "../core/process";
 import type { AgentBackend, MessageRecord, RunRequest, UnifiedEvent } from "../core/types";
 
@@ -6,6 +6,7 @@ export function formatHandoffPrompt(
   systemPrompt: string,
   history: MessageRecord[],
   prompt: string,
+  attachments?: RunRequest["attachments"],
 ): string {
   const sections: string[] = [];
   if (systemPrompt.trim()) {
@@ -14,11 +15,11 @@ export function formatHandoffPrompt(
   const recent = contextHistory("cli:codex", history);
   if (recent.length > 0) {
     const transcript = recent
-      .map((m) => `${m.role.toUpperCase()}${m.backendId ? `(${m.backendId})` : ""}: ${m.content}`)
+      .map((m) => `${m.role.toUpperCase()}${m.backendId ? `(${m.backendId})` : ""}: ${[m.content, formatAttachmentsSummary(m.meta?.attachments)].filter(Boolean).join("\n")}`)
       .join("\n\n");
     sections.push(`[Previous Thread Context]\n${transcript}`);
   }
-  sections.push(`[Current User Request]\n${prompt}`);
+  sections.push(`[Current User Request]\n${[prompt, formatAttachmentsSummary(attachments)].filter(Boolean).join("\n")}`);
   return sections.join("\n\n---\n\n");
 }
 
@@ -52,7 +53,7 @@ export function createCodexBackend(): AgentBackend {
         throw new Error("`codex` binary not found on PATH.");
       }
 
-      const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt);
+      const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt, req.attachments);
       const args = [bin, "exec", "--json", "--skip-git-repo-check", "-C", req.cwd];
       if (req.model) {
         args.push("-m", req.model);

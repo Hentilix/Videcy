@@ -19,7 +19,7 @@ import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
-import { createDeltaRedactor, redactText } from "../core/redaction";
+import { createDeltaRedactor, omitImageData, redactText } from "../core/redaction";
 import { createOrchestrationServices, OrchestrationError } from "../core/orchestration";
 import type { BoardCardInput, BoardCardListFilter, LeadService, SpawnWorkerInput, SessionRecord } from "../core/types";
 import { RunManager, redactQueue } from "../core/run-manager";
@@ -40,6 +40,8 @@ export interface VidecyApp {
   fetch: (req: Request) => Promise<Response>;
   close: () => Promise<void>;
 }
+
+const MAX_RUN_BODY_BYTES = 12 * 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -93,7 +95,7 @@ function decodeSessionId(encoded: string): string | null {
 }
 
 function sseLine(data: unknown): string {
-  return `data: ${JSON.stringify(data)}\n\n`;
+  return `data: ${JSON.stringify(data, (_, value) => typeof value === "string" ? omitImageData(value) : value)}\n\n`;
 }
 
 async function readTextWithByteLimit(
@@ -866,10 +868,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const missing = () => json({ error: "Session not found" }, 404);
       let body;
       if (method === "POST" && (action === "run" || action === "cancel")) {
-        const text = await req.text();
+        const result = action === "run" ? await readTextWithByteLimit(req, MAX_RUN_BODY_BYTES)
+          : {ok:true as const,text:await req.text()};
         if (closing) return unavailable();
+        if (!result.ok) return json({error:"Run payload too large (max 12 MiB)"},413);
         try {
-          body = text ? JSON.parse(text) : {};
+          body = result.text ? JSON.parse(result.text) : {};
+          if (action === "run" && (!body || typeof body !== "object" || Array.isArray(body)))
+            return json({error:"Invalid run options"},400);
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           return json({ error: "Invalid JSON" }, 400);

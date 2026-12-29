@@ -1,4 +1,4 @@
-import { contextHistory } from "../core/context";
+import { contextHistory, formatAttachmentsSummary } from "../core/context";
 import type { AgentBackend, RunRequest, UnifiedEvent } from "../core/types";
 
 /**
@@ -24,6 +24,7 @@ export function createLocalHarnessBackend(): AgentBackend {
         `- **Workspace**: \`${req.cwd}\`\n`,
         `- **History turns**: ${contextHistory(req.backendId, req.history).length}\n`,
         `- **System prompt length**: ${req.systemPrompt.length} chars\n`,
+        ...(req.attachments?.length ? [`- **Attachments**: ${formatAttachmentsSummary(req.attachments)}\n`] : []),
         `- **Your prompt**: ${req.prompt}\n\n`,
         `> 提示：你可以在顶部切换已检测到的官方 CLI（如 \`cli:codex\` / \`cli:agy\`）或配置 API Key 使用 \`api:deepseek\` / \`api:openai\`，且当前会话历史会自动无缝接力。也可以输入 \`/help\` 测试热重载插件命令。`,
       ];

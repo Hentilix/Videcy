@@ -1,6 +1,6 @@
 import { contextHistory } from "../core/context";
 import { normalizeProviderBaseUrl } from "../core/settings";
-import { createDeltaRedactor, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
+import { createDeltaRedactor, omitImageData, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
 import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
 export interface OpenAiCompatConfig extends ProviderDescriptor {
@@ -10,8 +10,18 @@ export interface OpenAiCompatConfig extends ProviderDescriptor {
   maxToolRounds?: number;
 }
 
+type UserPart = {type:"text"; text:string} | {type:"image_url"; image_url:{url:string}};
+
+function userMessage(text: string, attachments?: RunRequest["attachments"]): OpenAiMessage {
+  if (!attachments?.length) return {role:"user",content:text};
+  const content: UserPart[] = text ? [{type:"text",text}] : [];
+  for (const image of attachments) content.push({type:"image_url",image_url:{url:image.dataUrl}});
+  return {role:"user",content};
+}
+
 type OpenAiMessage =
-  | { role: "system" | "user"; content: string }
+  | { role: "system"; content: string }
+  | { role: "user"; content: string | UserPart[] }
   | {
       role: "assistant";
       content: string | null;
@@ -92,7 +102,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       const redact = (text: string) => redactText(text, secrets);
       const safeError = (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        const safe = redact(message);
+        const safe = redact(omitImageData(message));
         return safe === message ? error : new Error(safe);
       };
       const deltas = createDeltaRedactor(secrets, (type, text) => emit({ type, text }));
@@ -110,11 +120,9 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const messages: OpenAiMessage[] = [
         ...(req.systemPrompt.trim() ? [{ role: "system" as const, content: req.systemPrompt.trim() }] : []),
-        ...contextHistory(req.backendId, req.history).map((m) => ({
-          role: m.role as "user" | "assistant" | "system",
-          content: m.content,
-        })),
-        { role: "user" as const, content: req.prompt },
+        ...contextHistory(req.backendId, req.history).map((m): OpenAiMessage =>
+          m.role === "user" ? userMessage(m.content,m.meta?.attachments) : {role:m.role,content:m.content}),
+        userMessage(req.prompt,req.attachments),
       ];
 
       for (let round = 0; ; round++) {
@@ -126,7 +134,9 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         // Revisit earlier rounds when a tool has added credentials during this turn.
         refresh();
         for (const message of messages) {
-          if (message.content) message.content = message.role === "tool" ? redactToolOutput(message.content,secrets) : redact(message.content);
+          if (Array.isArray(message.content)) {
+            for (const part of message.content) if (part.type === "text") part.text = redact(part.text);
+          } else if (message.content) message.content = message.role === "tool" ? redactToolOutput(message.content,secrets) : redact(message.content);
           if (message.role === "tool") message.tool_call_id = redact(message.tool_call_id);
           if (message.role !== "assistant") continue;
           if (message.reasoning_content) message.reasoning_content = redact(message.reasoning_content);
@@ -184,7 +194,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
 
         if (!response.ok || !response.body) {
           const errBody = await response.text().catch(() => "");
-          throw new Error(`HTTP ${response.status}: ${redact(errBody).slice(0, 300)}`);
+          throw new Error(`HTTP ${response.status}: ${redact(omitImageData(errBody)).slice(0, 300)}`);
         }
 
         const reader = response.body.getReader();
