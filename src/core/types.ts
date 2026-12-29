@@ -291,6 +291,22 @@ export interface PluginVerifyResult {
   durationMs: number;
 }
 
+export interface PluginHostService {
+  readonly pluginsDir: string;
+  listPluginFiles(): Promise<Array<{ filename: string; path: string; pluginName?: string }>>;
+  readPluginSource(filename: string): Promise<{ filename: string; path: string; source: string }>;
+  verifyPluginSource(
+    filename: string,
+    source: string,
+    options?: { config?: unknown; timeoutMs?: number },
+  ): Promise<PluginVerifyResult>;
+  saveAndReloadPlugin(
+    filename: string,
+    source: string,
+    options?: { rollbackOnError?: boolean },
+  ): Promise<{ status: PluginStatus; rolledBack: boolean; path: string }>;
+}
+
 export interface KernelEventMap {
   "plugin:loaded": { name: string; filePath?: string };
   "plugin:disabled": { name: string; filePath?: string };

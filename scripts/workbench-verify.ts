@@ -1045,8 +1045,9 @@ try {
   await wait(() => document.querySelector(".inspector-anchor")?.textContent?.includes("50 / 100"), "context anchor");
   assert.match(get(".inspector-session").textContent!, /输入 90/);
   assert.match(get(".inspector-session").textContent!, /输出 8/);
-  assert.equal(get(".inspector-panel .widget-card strong").textContent, "verified");
-  assert.match(get(".inspector-panel .widget-card").textContent!, /Offline/);
+  const traceWidget = all(".inspector-panel .widget-card").find(c => c.textContent?.includes("Trace widget"))!;
+  assert.equal(traceWidget.querySelector("strong")!.textContent, "verified");
+  assert.match(traceWidget.textContent!, /Offline/);
   const statsRow = () => document.querySelector('.inspector-stats [data-backend="test:b"]');
   const replies = app.store.getUsageStats().byBackend.find(b=>b.backendId==="test:b")!.replies;
   assert.match(statsRow()!.textContent!, new RegExp(replies+" 条回复"));

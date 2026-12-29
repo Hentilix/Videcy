@@ -1,5 +1,5 @@
 import { buildExportDisposition, buildSessionContext, formatSessionMarkdown } from "../core/context";
-import type { SessionUpdatePatch } from "../core/types";
+import type { PluginHostService, SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { builtinBackendsPlugin } from "../backends/builtin-plugin";
@@ -84,6 +84,21 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
 
   await kernel.mountPlugin(builtinBackendsPlugin);
+  await kernel.mountPlugin({
+    name: "core:plugin-host",
+    description: "Exposes minimal PluginHost capabilities via the plugin-host service.",
+    setup(ctx) {
+      ctx.provideService<PluginHostService>("plugin-host", {
+        get pluginsDir() {
+          return pluginHost.pluginsDir;
+        },
+        listPluginFiles: () => pluginHost.listPluginFiles(),
+        readPluginSource: (filename) => pluginHost.readPluginSource(filename),
+        verifyPluginSource: (filename, source, opts) => pluginHost.verifyPluginSource(filename, source, opts),
+        saveAndReloadPlugin: (filename, source, opts) => pluginHost.saveAndReloadPlugin(filename, source, opts),
+      });
+    },
+  });
   await pluginHost.init(options.watchPlugins ?? true);
 
   const staticDir = options.staticDir ? resolve(options.staticDir) : undefined;
