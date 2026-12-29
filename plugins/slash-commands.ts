@@ -11,12 +11,12 @@ const slashCommandsPlugin: VidecyPlugin = {
     ctx.registerCommand({
       name: "compact",
       description: "压缩较早上下文，保留原始消息 · /compact [keep=N] [关注点]",
-      run(args, {kernel, sessionId}) {
+      async run(args, {kernel, sessionId}) {
         const runtime = kernel.getService<RuntimeService>("runtime");
         if (!runtime) throw new Error("Runtime service unavailable");
         const parsed = runtime.parseCompactArgs(args);
         if (!parsed.ok || !sessionId) throw Object.assign(new Error(parsed.ok ? "请选择会话" : parsed.error), {status:400});
-        const result = runtime.compactSession(sessionId, parsed);
+        const result = await runtime.compactSession(sessionId, parsed);
         if (!result.ok) throw Object.assign(new Error(result.error), {status:result.status});
         const {stats} = result;
         return (result.compacted ? "### 已压缩上下文" : "### 跳过压缩 · " + result.reason) +

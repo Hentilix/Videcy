@@ -9,7 +9,12 @@ import { AppearanceSection } from "./sections/AppearanceSection";
 import { PromptsSection } from "./sections/PromptsSection";
 import { SecretsSection } from "./sections/SecretsSection";
 import { AboutSection } from "./sections/AboutSection";
-import { ProviderCard, MemorySettings, HookSettings, KeybindingsSection } from "./sections/LegacySections";
+import { ProvidersSection } from "./sections/ProvidersSection";
+import { ProviderDetailView } from "./sections/ProviderDetailView";
+import { HooksSection } from "./sections/HooksSection";
+import { MemorySection } from "./sections/MemorySection";
+import { UsageSection } from "./sections/UsageSection";
+import { KeybindingsSection } from "./sections/LegacySections";
 
 const tabs: Record<SettingsTab, string> = {
   general: "通用",
@@ -20,6 +25,7 @@ const tabs: Record<SettingsTab, string> = {
   secrets: "密钥",
   memory: "记忆",
   hooks: "钩子",
+  usage: "使用量",
   keybindings: "快捷键",
   about: "关于 Videcy",
 };
@@ -44,6 +50,16 @@ export function SettingsShell(props: SettingsModalProps) {
     escapeHandlerRef,
   } = props;
   const [tab, setTab] = useState<SettingsTab>("general");
+  const [path, setPath] = useState<string[]>([]);
+  const [filter, setFilter] = useState("");
+  const [danger, setDanger] = useState<{ message: string; action: () => void }>();
+  const ask = (message: string, action: () => void) => setDanger({ message, action });
+  function open(...next: string[]) {
+    setPath(next);
+    setDanger(undefined);
+    setError("");
+  }
+  const provider = [...(settings?.providers ?? []), ...(settings?.acpProviders ?? [])].find((p) => p.id === path[0]);
   const [detail, setDetail] = useState(false);
   const [query, setQuery] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
@@ -92,6 +108,8 @@ export function SettingsShell(props: SettingsModalProps) {
   }
 
   function navigate(next: SettingsTab, focus = "") {
+    open();
+    setFilter("");
     setQuery("");
     setFocusItem(focus);
     setTab(next);
@@ -106,7 +124,10 @@ export function SettingsShell(props: SettingsModalProps) {
   }
   useLayoutEffect(() => {
     escapeHandlerRef.current = () => {
-      if (confirm) setConfirm(undefined);
+      if (danger) setDanger(undefined);
+      else if (confirm) setConfirm(undefined);
+      else if (path.length && !query) open(...path.slice(0, -1));
+      else if (filter && !query) setFilter("");
       else if (template) setTemplate(undefined);
       else if (query) setQuery("");
       else return false;
@@ -115,7 +136,7 @@ export function SettingsShell(props: SettingsModalProps) {
     return () => {
       escapeHandlerRef.current = null;
     };
-  }, [confirm, template, query, escapeHandlerRef]);
+  }, [danger, path, filter, confirm, template, query, escapeHandlerRef]);
   useLayoutEffect(() => {
     if (focusItem) {
       const row = dialog.current?.querySelector<HTMLElement>('[data-setting="' + focusItem + '"]');
@@ -200,6 +221,8 @@ export function SettingsShell(props: SettingsModalProps) {
               value={query}
               disabled={busy}
               onChange={(e) => {
+                open();
+                setFilter("");
                 setQuery(e.target.value);
                 setConfirm(undefined);
                 setTemplate(undefined);
@@ -208,11 +231,7 @@ export function SettingsShell(props: SettingsModalProps) {
             />
           </div>
           {names.slice(0, 3).map(nav)}
-          <details
-            className="settings-nav-more"
-            open={moreOpen}
-            onToggle={(e) => setMoreOpen(e.currentTarget.open)}
-          >
+          <details className="settings-nav-more" open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
             <summary>更多</summary>
             {names.slice(3).map(nav)}
           </details>
@@ -222,7 +241,8 @@ export function SettingsShell(props: SettingsModalProps) {
             <button
               className="btn settings-back"
               onClick={() => {
-                if (template) setTemplate(undefined);
+                if (path.length) open(...path.slice(0, -1));
+                else if (template) setTemplate(undefined);
                 else {
                   setDetail(false);
                   setConfirm(undefined);
@@ -234,6 +254,25 @@ export function SettingsShell(props: SettingsModalProps) {
             <h2>
               {searching ? (
                 "搜索结果"
+              ) : path.length ? (
+                <span data-breadcrumb="">
+                  <button className="btn" onClick={() => open()}>
+                    {tabs[tab]}
+                  </button>{" "}
+                  ›{" "}
+                  {path.length > 1 ? (
+                    <>
+                      <button className="btn" onClick={() => open(path[0])}>
+                        {provider?.name}
+                      </button>{" "}
+                      › {path[1]}
+                    </>
+                  ) : tab === "hooks" ? (
+                    path[0]
+                  ) : (
+                    (provider?.name ?? "新建提供商")
+                  )}
+                </span>
               ) : template ? (
                 <>
                   <button className="btn" onClick={() => setTemplate(undefined)}>
@@ -248,7 +287,7 @@ export function SettingsShell(props: SettingsModalProps) {
             {settings && !searching && targets.length > 0 && (
               <button
                 className="btn"
-                disabled={busy || !!confirm}
+                disabled={busy || !!confirm || !!danger}
                 data-action="reset-page"
                 onClick={() => setConfirm("page")}
               >
@@ -257,6 +296,17 @@ export function SettingsShell(props: SettingsModalProps) {
             )}
             {close}
           </header>
+          {danger && (
+            <InlineConfirm
+              label="确认"
+              message={danger.message}
+              onCancel={() => setDanger(undefined)}
+              onConfirm={() => {
+                setDanger(undefined);
+                danger.action();
+              }}
+            />
+          )}
           {confirm && (
             <InlineConfirm
               message={confirm === "all" ? "恢复全部偏好？将保留密钥、提供商、模板和会话。" : "恢复本页所有默认设置？"}
@@ -264,7 +314,13 @@ export function SettingsShell(props: SettingsModalProps) {
               onConfirm={() => reset(confirm === "all" ? { scope: "all" } : { targets })}
             />
           )}
-          <fieldset key={tab} className="settings-body" data-section={tab} aria-busy={busy} disabled={busy}>
+          <fieldset
+            key={tab}
+            className="settings-body"
+            data-section={tab}
+            aria-busy={busy}
+            disabled={busy || !!danger || !!confirm}
+          >
             {error && <div role="alert">{error}</div>}
             {!settings &&
               (loadError ? (
@@ -288,21 +344,53 @@ export function SettingsShell(props: SettingsModalProps) {
                     change: (ns, patch) => void submit(() => onNamespaceChange(ns, patch)),
                   }}
                 >
+                  <datalist id="utility-models">
+                    {backends.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                    {settings.providers.flatMap((p) =>
+                      p.models
+                        .filter((m) => m.enabled)
+                        .map((m) => <option key={p.id + m.id} value={p.id + "::" + m.id} />),
+                    )}
+                  </datalist>
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
                   {tab === "chat" && <ChatSection backends={backends} />}
                   {tab === "appearance" && <AppearanceSection />}
-                  {tab === "providers" && (
-                    <>
-                      <p>设置优先于环境变量。清除覆盖后将使用环境变量或内置默认值。仅使用可信的 API 地址。</p>
-                      {settings.providers.map((p) => (
-                        <ProviderCard
-                          key={p.id + p.updatedAt + p.baseUrl}
-                          provider={p}
-                          saving={savingProviders.includes(p.id)}
-                          save={(patch) => void submit(() => onSectionChange("providers", "PUT", p.id, patch))}
-                        />
-                      ))}
-                    </>
+                  {tab === "providers" &&
+                    (!path.length ? (
+                      <ProvidersSection
+                        settings={settings}
+                        query={filter}
+                        setQuery={setFilter}
+                        plugins={props.onOpenPlugins}
+                        open={open}
+                      />
+                    ) : provider || path[0].startsWith("new-") ? (
+                      <ProviderDetailView
+                        key={path[0] + provider?.updatedAt}
+                        provider={provider}
+                        page={path[0]}
+                        model={path[1]}
+                        open={open}
+                        ask={ask}
+                        submit={submit}
+                        saving={savingProviders.includes(path[0])}
+                        write={onSectionChange}
+                      />
+                    ) : (
+                      <p>提供商已移除</p>
+                    ))}
+                  {tab === "usage" && (
+                    <UsageSection
+                      providers={settings.providers}
+                      open={(id, model) => {
+                        navigate("providers");
+                        open(id, model);
+                      }}
+                    />
                   )}
                   {tab === "prompts" && (
                     <PromptsSection
@@ -317,7 +405,8 @@ export function SettingsShell(props: SettingsModalProps) {
                     <SecretsSection secrets={settings.secrets} submit={submit} onSectionChange={onSectionChange} />
                   )}
                   {tab === "memory" && (
-                    <MemorySettings
+                    <MemorySection
+                      ask={ask}
                       setLoaded={setLoaded}
                       revision={resourceVersions.memories}
                       onResourceWrite={onResourceWrite}
@@ -326,7 +415,10 @@ export function SettingsShell(props: SettingsModalProps) {
                     />
                   )}
                   {tab === "hooks" && (
-                    <HookSettings
+                    <HooksSection
+                      ask={ask}
+                      editor={path[0]}
+                      open={(name) => (name ? open(name) : open())}
                       setLoaded={setLoaded}
                       revision={resourceVersions.hooks}
                       onResourceWrite={onResourceWrite}

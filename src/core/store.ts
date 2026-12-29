@@ -1,9 +1,9 @@
-import type { BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
+import type { UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { redactText } from "./redaction";
-import { normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
+import { mergeUsage,normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
@@ -17,7 +17,7 @@ type MemoryRow = Omit<MemoryRecord,"tags"|"pinned"> & {tags:string; pinned:numbe
 type HookRow = Omit<LifecycleHookRecord,"enabled"> & {enabled:number};
 const MEMORY_SELECT = `SELECT id,title,content,tags_json AS tags,scope,workspace_path AS workspacePath,pinned,
   created_at AS createdAt,updated_at AS updatedAt FROM memories`;
-const HOOK_SELECT = `SELECT id,name,event,action_type AS actionType,enabled,workspace_filter AS workspaceFilter,
+const HOOK_SELECT = `SELECT id,name,event,matcher,action_type AS actionType,enabled,workspace_filter AS workspaceFilter,
   prompt_text AS promptText,command,timeout_ms AS timeoutMs,created_at AS createdAt,updated_at AS updatedAt FROM hooks`;
 
 function memoryRecord(row: MemoryRow): MemoryRecord {
@@ -25,7 +25,7 @@ function memoryRecord(row: MemoryRow): MemoryRecord {
 }
 
 function hookRecord(row: HookRow): LifecycleHookRecord {
-  return {...row,enabled:!!row.enabled,workspaceFilter:row.workspaceFilter ?? undefined,
+  return {...row,matcher:row.matcher??undefined,enabled:!!row.enabled,workspaceFilter:row.workspaceFilter ?? undefined,
     promptText:row.promptText ?? undefined,command:row.command ?? undefined};
 }
 
@@ -268,6 +268,16 @@ export class SessionStore {
         updated_at INTEGER NOT NULL
       );
     `);
+    if(!this.db.query<{name:string},[]>("PRAGMA table_info(hooks)").all().some(c=>c.name==="matcher"))
+      this.db.run("ALTER TABLE hooks ADD COLUMN matcher TEXT");
+  }
+
+  clearMemories({scope,workspacePath}:{scope:"all"|MemoryScope;workspacePath?:string}){
+    if(scope==="workspace"){
+      if(!workspacePath)throw new Error("缺少工作区路径");
+      return this.db.run("DELETE FROM memories WHERE scope='workspace' AND workspace_path=?",[workspacePath]).changes;
+    }
+    return (scope==="all"?this.db.run("DELETE FROM memories"):this.db.run("DELETE FROM memories WHERE scope=?",[scope])).changes;
   }
 
   listMemories(): MemoryRecord[] {
@@ -315,17 +325,20 @@ export class SessionStore {
     return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM hooks").get()!.n;
   }
 
+  importHooks(hooks:HookData[]){
+    return this.db.transaction(()=>hooks.map(h=>this.createHook(h)))();
+  }
   createHook(h: HookData): LifecycleHookRecord {
     const id = crypto.randomUUID(), now = Date.now();
-    this.db.run(`INSERT INTO hooks(id,name,event,action_type,enabled,workspace_filter,prompt_text,command,timeout_ms,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)`, [id,h.name,h.event,h.actionType,+h.enabled,h.workspaceFilter ?? null,
+    this.db.run(`INSERT INTO hooks(id,name,event,matcher,action_type,enabled,workspace_filter,prompt_text,command,timeout_ms,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [id,h.name,h.event,h.matcher??null,h.actionType,+h.enabled,h.workspaceFilter ?? null,
       h.promptText ?? null,h.command ?? null,h.timeoutMs,now,now]);
     return this.getHook(id)!;
   }
 
   updateHook(id: string, h: HookData): LifecycleHookRecord | null {
-    this.db.run(`UPDATE hooks SET name=?,event=?,action_type=?,enabled=?,workspace_filter=?,prompt_text=?,command=?,
-      timeout_ms=?,updated_at=? WHERE id=?`, [h.name,h.event,h.actionType,+h.enabled,h.workspaceFilter ?? null,
+    this.db.run(`UPDATE hooks SET name=?,event=?,matcher=?,action_type=?,enabled=?,workspace_filter=?,prompt_text=?,command=?,
+      timeout_ms=?,updated_at=? WHERE id=?`, [h.name,h.event,h.matcher??null,h.actionType,+h.enabled,h.workspaceFilter ?? null,
       h.promptText ?? null,h.command ?? null,h.timeoutMs,Date.now(),id]);
     return this.getHook(id);
   }
@@ -583,11 +596,13 @@ export class SessionStore {
     return row ? this.mapSession(row) : null;
   }
 
-  compactSession(sessionId: string, options?: CompactSessionOptions) {
+  compactSession(sessionId: string, options?: CompactSessionOptions & {summaryOverride?:string;requireReduction?:boolean}, values: readonly string[] = []) {
     return this.db.transaction(() => {
       if (!this.getSession(sessionId)) return {kind:"not_found" as const};
-      const plan = planSessionCompaction(this.listMessages(sessionId), options);
+      const plan = planSessionCompaction(this.listMessages(sessionId), options, values);
       if (!plan.canCompact) return {kind:"skipped" as const, reason:plan.reason, stats:plan.stats};
+      if ((options?.requireReduction || options?.summaryOverride) && plan.stats.afterTokens >= plan.stats.beforeTokens)
+        return {kind:"skipped" as const,reason:"摘要未减少 Token",stats:plan.stats};
       const message = this.appendMessage({sessionId, role:"system", content:plan.summary, meta:{compaction:plan.meta}});
       return {kind:"compacted" as const, message, stats:plan.stats};
     })();
@@ -817,19 +832,103 @@ export class SessionStore {
     }));
   }
 
-  getUsageStats(): UsageStatsSummary {
+  private usageRows(since = 0, model?: string) {
     // Rank the complete history before filtering roles. The inherited prefix includes user turns.
-    const rows = this.db.query<Pick<MessageRow, "backend_id" | "meta_json">, []>(`
+    return this.db
+      .query<
+        Pick<MessageRow, "backend_id" | "meta_json" | "model" | "created_at">,
+        [number, string | null, string | null]
+      >(
+        `
       WITH ranked AS (
         SELECT m.session_id, m.rowid AS message_row,
           ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at ASC, m.rowid ASC) AS rn
         FROM messages m
       )
-      SELECT m.backend_id, m.meta_json
+      SELECT m.backend_id, m.meta_json,m.model,m.created_at
       FROM ranked r JOIN messages m ON m.rowid = r.message_row
       LEFT JOIN branches b ON b.session_id = m.session_id
       WHERE m.role = 'assistant' AND (b.session_id IS NULL OR rn > b.inherited_count)
-    `).all();
+      AND m.created_at >= ? AND (? IS NULL OR COALESCE(m.model,'unknown')=?)
+    `,
+      )
+      .all(since, model ?? null, model ?? null);
+  }
+
+  getDetailedUsageStats(
+    { range = "all", model, nowMs = Date.now() }: UsageStatsFilter = {},
+    pricing?: (id: string, model: string) => ModelPricing | undefined,
+  ): DetailedUsageStats {
+    const now = new Date(nowMs);
+    const day = 86400000,
+      today = Math.floor(nowMs / day) * day;
+    const since = {
+      today,
+      "7d": today - 6 * day,
+      "30d": today - 29 * day,
+      week: today - ((now.getUTCDay() + 6) % 7) * day,
+      month: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+      year: Date.UTC(now.getUTCFullYear(), 0, 1),
+      all: 0,
+    }[range];
+    const rows = this.usageRows(since, model);
+    const backends = new Map<string, MessageTraceMeta[]>(),
+      daily = new Map<string, MessageTraceMeta[]>();
+    const models = new Map<
+      string,
+      { backendId: string; model: string; priced: boolean; messages: MessageTraceMeta[] }
+    >();
+    const replies: MessageTraceMeta[] = [];
+    function add(map: Map<string, MessageTraceMeta[]>, key: string, m: MessageTraceMeta) {
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(m);
+    }
+    for (const row of rows) {
+      const backendId = row.backend_id ?? "unknown",
+        name = row.model ?? "unknown";
+      const key = JSON.stringify([backendId, name]);
+      const { usage, durationMs } = parseMessageMeta(row.meta_json) ?? {};
+      const u = mergeUsage(undefined, usage ?? {});
+      const price = pricing?.(backendId, name);
+      const priced = !!u.costUsd || (!!price && Object.keys(price).length > 0);
+      if (!u.costUsd && price) {
+        const cached = u.cachedInputTokens ?? 0;
+        u.costUsd =
+          (Math.max(0, (u.inputTokens ?? 0) - cached) * (price.inputPerMillion ?? 0) +
+            cached * (price.cacheReadPerMillion ?? 0) +
+            (u.outputTokens ?? 0) * (price.outputPerMillion ?? 0) +
+            (u.cacheWriteTokens ?? 0) * (price.cacheWritePerMillion ?? 0)) /
+          1e6;
+      }
+      const meta = { usage: u, durationMs };
+      replies.push(meta);
+      add(backends, backendId, meta);
+      add(daily, new Date(row.created_at).toISOString().slice(0, 10), meta);
+      if (!models.has(key)) models.set(key, { backendId, model: name, priced, messages: [] });
+      const group = models.get(key)!;
+      group.priced &&= priced;
+      group.messages.push(meta);
+    }
+    const totals = usageTotals(replies);
+    const byModel = Array.from(models.values(), ({ messages, ...info }) => ({ ...info, ...usageTotals(messages) }));
+    return {
+      range,
+      modelFilter: model ?? null,
+      totals,
+      cacheHitRate: totals.inputTokens ? totals.cachedInputTokens / totals.inputTokens : 0,
+      availableModels: [...new Set((model ? this.usageRows(since) : rows).map((r) => r.model ?? "unknown"))].sort(),
+      byModel,
+      byBackend: Array.from(backends, ([backendId, list]) => ({ backendId, ...usageTotals(list) })),
+      daily: Array.from(daily, ([date, list]) => {
+        const { avgDurationMs, ...stats } = usageTotals(list);
+        return { date, ...stats };
+      }).sort((a, b) => a.date.localeCompare(b.date)),
+      unpricedModels: byModel.filter((m) => !m.priced).map(({ backendId, model }) => ({ backendId, model })),
+    };
+  }
+
+  getUsageStats(): UsageStatsSummary {
+    const rows=this.usageRows();
     const groups = new Map<string, MessageTraceMeta[]>();
     const replies = rows.map(row => {
       const backendId = row.backend_id ?? "unknown";

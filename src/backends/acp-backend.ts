@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { contextHistory, formatAttachmentsSummary } from "../core/context";
 import { isWindows, terminateProcessTree, writeStdinFrame } from "../core/process";
-import type { AgentBackend, RunRequest, UnifiedEvent, UsageInfo } from "../core/types";
+import type { ChatSettings, AgentBackend, RunRequest, UnifiedEvent, UsageInfo } from "../core/types";
 
 export interface AcpBackendConfig {
   id: string;
@@ -14,6 +14,12 @@ export interface AcpBackendConfig {
   env?: Record<string, string>;
   graceMs?: number;
   handshakeTimeoutMs?: number;
+  enabled?: boolean;
+  modelMapping?: Record<string, string>;
+  resolveEnv?: () => Record<string, string>;
+  resolvePoolPolicy?: () => PoolPolicy;
+  pool?: AcpIdlePool;
+  probe?: (version: number) => void;
 }
 
 type Emit = (event: UnifiedEvent) => void;
@@ -170,7 +176,61 @@ async function waitBriefly(promise: Promise<unknown>, ms: number) {
   }
 }
 
-export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
+type PoolPolicy = Pick<
+  ChatSettings,
+  "acpIdleSleepEnabled" | "acpIdleTimeoutMinutes" | "acpMaxIdleSessions" | "codexEphemeralChats"
+>;
+type IdleAgent = {
+  resume: (req: RunRequest, emit: Emit) => Promise<void>;
+  kill: () => Promise<void>;
+  alive: () => boolean;
+  timer?: ReturnType<typeof setTimeout>;
+};
+export class AcpIdlePool {
+  private idle = new Map<string, IdleAgent>();
+  private draining = new Set<Promise<void>>();
+  private closed = false;
+
+  private retire(agent?: IdleAgent) {
+    if (!agent) return;
+    const task = agent.kill();
+    this.draining.add(task);
+    void task.then(
+      () => this.draining.delete(task),
+      () => {
+        this.draining.delete(task);
+        console.error("ACP idle process cleanup failed");
+      },
+    );
+  }
+  async close() {
+    this.closed = true;
+    this.clear();
+    await Promise.allSettled([...this.draining]);
+  }
+  take(key: string) {
+    const agent = this.idle.get(key);
+    if (!agent) return;
+    clearTimeout(agent.timer);
+    this.idle.delete(key);
+    if (agent.alive()) return agent;
+    this.retire(agent);
+  }
+  put(key: string, agent: IdleAgent, p: PoolPolicy) {
+    if (this.closed) return false;
+    this.retire(this.take(key));
+    this.idle.set(key, agent);
+    if (p.acpIdleSleepEnabled) agent.timer = setTimeout(() => this.retire(this.take(key)), p.acpIdleTimeoutMinutes * 60000);
+    while (this.idle.size > p.acpMaxIdleSessions) this.retire(this.take(this.idle.keys().next().value!));
+    return true;
+  }
+  clear(id?: string) {
+    for (const k of this.idle.keys()) if (!id || k.startsWith(id + "\0")) this.retire(this.take(k));
+  }
+}
+export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dispose: () => void } {
+  const pool = config.pool ?? new AcpIdlePool();
+  let disposed = false;
   const { id, name, description, command, defaultModel } = config;
   return {
     id,
@@ -178,18 +238,30 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
     description,
     defaultModel,
     kind: "acp",
-    available: () => (isAbsolute(command) ? existsSync(command) : Bun.which(command) !== null),
+    dispose() {
+      disposed = true;
+      pool.clear(id);
+    },
+    available: () =>
+      config.enabled !== false && (isAbsolute(command) ? existsSync(command) : Bun.which(command) !== null),
     async run(req, emit) {
       const aborted = () => emit({ type: "done", finishReason: "aborted" });
       if (req.signal.aborted) return aborted();
       const cwd = resolve(req.cwd);
-      const text = promptText(req);
+      if (config.enabled === false || disposed) throw new Error("ACP provider disabled");
+      const policy = config.resolvePoolPolicy?.();
+      const ephemeral =
+        policy?.codexEphemeralChats && (id === "acp:codex" || /(^|[\\/])codex-acp(\.exe)?$/.test(command));
+      const pooled = policy && !config.probe && !ephemeral && !/^(sidechat|optimize|utility):/.test(req.sessionId);
+      const key = [id, req.sessionId, cwd].join("\0");
+      const idle = pooled && pool.take(key);
+      if (idle) return idle.resume(req, emit);
       emit({ type: "status", message: `Starting ${name}…` });
       if (req.signal.aborted) return aborted();
       const runId = crypto.randomUUID();
-      const proc = Bun.spawn([command, ...(config.args ?? [])], {
+      const proc = Bun.spawn([command, ...(config.args ?? []), ...(ephemeral ? ["--ephemeral"] : [])], {
         cwd,
-        env: { ...process.env, ...config.env, VIDECY_ACP_RUN_ID: runId },
+        env: { ...(config.resolveEnv?.() ?? process.env), ...config.env, VIDECY_ACP_RUN_ID: runId },
         detached: !isWindows,
         stdin: "pipe",
         stdout: "pipe",
@@ -203,7 +275,7 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
         while (true) {
           const { done, value } = await errors.read();
           if (done) break;
-          diagnostic += decoder.decode(value, { stream: true });
+          diagnostic = (diagnostic + decoder.decode(value, { stream: true })).slice(-65536);
         }
         diagnostic += decoder.decode();
       })();
@@ -321,29 +393,45 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
       }
 
       async function exchange() {
-        await rpc(1, "initialize", {
-          protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-          clientInfo: { name: "videcy", version: "0.1.0" },
+        if (!sessionId) {
+          const init = await rpc(1, "initialize", {
+            protocolVersion: 1,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+            clientInfo: { name: "videcy", version: "0.1.0" },
+          });
+          if (config.probe) {
+            if (typeof init?.protocolVersion !== "number") throw new Error("Invalid ACP handshake");
+            config.probe(init.protocolVersion);
+            forced = true;
+            return;
+          }
+        }
+        // Replay durable Videcy history in a fresh agent session on each warm process.
+        const session = await rpc(2, "session/new", {
+          cwd,
+          mcpServers: [],
+          ...(ephemeral && { _meta: { ephemeral: true } }),
         });
-        const session = await rpc(2, "session/new", { cwd, mcpServers: [] });
         if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
           throw new Error("ACP session/new returned an invalid sessionId");
         }
         sessionId = session.sessionId;
-        const model = req.model?.trim();
+        const requested = req.model?.trim() || defaultModel;
+        const model =
+          requested && config.modelMapping && Object.hasOwn(config.modelMapping, requested)
+            ? config.modelMapping[requested]
+            : requested;
         const option = session.configOptions?.find(
           (o: JsonObject) =>
             (o.type === "select" || o.type === undefined) && (o.category === "model" || o.id === "model"),
         );
         if (model && option)
           await rpc(4, "session/set_config_option", { sessionId, configId: option.id, value: model });
-        const result = await rpc(3, "session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+        const result = await rpc(3, "session/prompt", { sessionId, prompt: [{ type: "text", text: promptText(req) }] });
         if (result.usage) emitUsage(result.usage, emit);
         return result.stopReason;
       }
 
-      req.signal.addEventListener("abort", cancel, { once: true });
       let signalled = false;
       let reason: string | undefined;
       // Detached process group covers descendants that outlive the agent and inherit its pipes.
@@ -356,13 +444,38 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
         if (!(await waitBriefly(stdout, 250))) await reader.cancel();
         return code;
       });
-      try {
-        reason = await exchange();
-      } catch (error) {
-        failure = error;
-      } finally {
-        clearTimeout(timer);
-        req.signal.removeEventListener("abort", cancel);
+      const alive = () => proc.exitCode === null && !proc.signalCode && !failure && !stdoutEnded;
+      const kill = async () => {
+        forced = true;
+        collectDescendants(proc.pid, runId, descendants);
+        for (const child of descendants) signal(child, "SIGKILL");
+        if (proc.exitCode === null && !proc.signalCode) terminateProcessTree(proc.pid, true);
+        stdinClosed = true;
+        proc.stdin.end();
+        await exited;
+        await stdout;
+        if (!(await waitBriefly(stderr, 250))) await errors.cancel();
+        await stderr;
+      };
+      return resume(req, emit);
+      async function resume(request: RunRequest, listener: Emit) {
+        req = request;
+        emit = listener;
+        tools.clear();
+        req.signal.addEventListener("abort", cancel, { once: true });
+        let parked = false;
+        try {
+          reason = await exchange();
+          if (pooled && !disposed && alive() && !req.signal.aborted && reason !== "cancelled" && reason !== "error") {
+            parked = pool.put(key, { kill, alive, resume }, policy!);
+          }
+        } catch (error) {
+          failure = error;
+        } finally {
+          clearTimeout(timer);
+          req.signal.removeEventListener("abort", cancel);
+        }
+        if (parked) return emit({ type: "done", finishReason: reason });
         const running = () => proc.exitCode === null && !proc.signalCode;
         collectDescendants(proc.pid, runId, descendants);
         for (const child of [...descendants].reverse()) signal(child, "SIGTERM");
@@ -396,23 +509,25 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
         }
         await reader.cancel();
         await stdout;
+        const code = await exited;
+        if (!(await waitBriefly(stderr, 250))) {
+          await errors.cancel();
+          await stderr;
+        }
+        if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });
+        // A SIGTERM handler can choose its own exit code. Only suppress actual signal deaths.
+        const killed =
+          signalled &&
+          (isWindows
+            ? proc.signalCode !== null || code !== 0
+            : proc.signalCode === "SIGTERM" || proc.signalCode === "SIGKILL");
+        if (failure || (!killed && code !== 0)) {
+          const message = failure instanceof Error ? failure.message : failure;
+          const exit = !killed && code !== 0 ? `ACP exited with code ${code}` : "";
+          throw new Error([message, exit, diagnostic.trim()].filter(Boolean).join("\n"));
+        }
+        emit({ type: "done", finishReason: reason === "cancelled" ? "aborted" : reason });
       }
-      const code = await exited;
-      if (!(await waitBriefly(stderr, 250))) {
-        await errors.cancel();
-        await stderr;
-      }
-      if (req.signal.aborted) return aborted();
-      // A SIGTERM handler can choose its own exit code. Only suppress actual signal deaths.
-      const killed = signalled && (isWindows
-        ? proc.signalCode !== null || code !== 0
-        : proc.signalCode === "SIGTERM" || proc.signalCode === "SIGKILL");
-      if (failure || (!killed && code !== 0)) {
-        const message = failure instanceof Error ? failure.message : failure;
-        const exit = !killed && code !== 0 ? `ACP exited with code ${code}` : "";
-        throw new Error([message, exit, diagnostic.trim()].filter(Boolean).join("\n"));
-      }
-      emit({ type: "done", finishReason: reason === "cancelled" ? "aborted" : reason });
     },
   };
 }

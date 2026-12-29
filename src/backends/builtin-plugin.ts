@@ -1,4 +1,5 @@
-import { createAcpBackend } from "./acp-backend";
+import { BUILTIN_ACP_PROVIDERS, type SettingsManager } from "../core/settings";
+import { AcpIdlePool, createAcpBackend } from "./acp-backend";
 import type { ChatSettings, ProviderDescriptor, ProviderRuntimeOverride, VidecyPlugin } from "../core/types";
 import { createAgyBackend } from "./cli-agy";
 import { createCodexBackend } from "./cli-codex";
@@ -26,41 +27,79 @@ export const BUILTIN_API_PROVIDERS: readonly ProviderDescriptor[] = [
   },
 ];
 
-export function createBuiltinBackendsPlugin(options: {
-  resolveChatSettings?: () => ChatSettings;
-  getRedactionValues?: () => readonly string[];
-  resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
-} = {}): VidecyPlugin {
+export function createBuiltinBackendsPlugin(
+  options: {
+    settings?: SettingsManager;
+    selectTools?: import("./api-openai").OpenAiCompatConfig["selectTools"];
+    resolveChatSettings?: () => ChatSettings;
+    getRedactionValues?: () => readonly string[];
+    resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
+  } = {},
+): VidecyPlugin & { syncProviders: (id?: string) => void; closePool: () => Promise<void> } {
+  const { settings } = options;
+  let sync: (id?: string) => void;
+  const pool = new AcpIdlePool();
   return {
     name: "core:backends",
-    description: "Registers built-in official CLI, OpenAI-compatible API, and local diagnostic backends.",
+    description: "Registers official CLI, API, ACP and diagnostic backends.",
+    closePool: () => pool.close(),
+    syncProviders(id) {
+      sync(id);
+    },
     setup(ctx) {
       ctx.registerBackend(createLocalHarnessBackend());
       ctx.registerBackend(createCodexBackend());
       ctx.registerBackend(createAgyBackend());
-      for (const provider of BUILTIN_API_PROVIDERS) {
-        ctx.registerBackend(createOpenAiCompatBackend({
-          ...provider,
-          kernel: ctx.kernel,
-          resolveChatSettings: options.resolveChatSettings,
-          getRedactionValues: options.getRedactionValues,
-          resolveOverride: () => options.resolveProviderOverride?.(provider.id),
-        }));
-      }
-      ctx.registerBackend(createAcpBackend({
-        id: "acp:agy", name: "Antigravity ACP", description: "Antigravity via agy acp.",
-        command: "agy", args: ["acp"],
-      }));
-      ctx.registerBackend(createAcpBackend({
-        id: "acp:dsh", name: "DSH ACP", description: "DSH via the ACP profile.",
-        command: "dsh", args: ["--profile", "acp"],
-      }));
-      ctx.registerBackend(createAcpBackend({
-        id: "acp:codex", name: "Codex ACP", description: "Codex via codex-acp.",
-        command: "codex-acp", args: [],
-      }));
+      const remove = new Map<string, () => void>();
+      ctx.effect(() => () => {
+        for (const dispose of remove.values()) dispose();
+      });
+      sync = (id) => {
+        const acp = settings?.acpConfigs();
+        for (const [key, dispose] of remove)
+          if (
+            !id ||
+            key === id ||
+            (key.startsWith("acp:") && acp?.find((p) => p.id === key)?.linkedProviderId === id)
+          ) {
+            dispose();
+            remove.delete(key);
+          }
+        for (const p of settings?.apiDescriptors() ?? BUILTIN_API_PROVIDERS) {
+          if (remove.has(p.id)) continue;
+          const override = options.resolveProviderOverride?.(p.id);
+          const dispose = ctx.registerBackend(
+            createOpenAiCompatBackend({
+              ...p,
+              name: override?.name ?? p.name,
+              description: override?.description ?? p.description,
+              kernel: ctx.kernel,
+              selectTools: options.selectTools,
+              resolveChatSettings: options.resolveChatSettings,
+              getRedactionValues: options.getRedactionValues,
+              resolveOverride: () => options.resolveProviderOverride?.(p.id),
+            }),
+          );
+          remove.set(p.id, dispose);
+        }
+        for (const p of acp ??
+          BUILTIN_ACP_PROVIDERS.map((d) => ({ ...d, command: d.defaultCommand, args: d.defaultArgs }))) {
+          if (remove.has(p.id)) continue;
+          const backend = createAcpBackend({
+            ...p,
+            pool,
+            resolvePoolPolicy: options.resolveChatSettings,
+            resolveEnv: settings && "env" in p ? () => settings.acpEnv(p) : undefined,
+          });
+          const dispose = ctx.registerBackend(backend);
+          remove.set(p.id, () => {
+            backend.dispose();
+            dispose();
+          });
+        }
+      };
+      sync();
     },
   };
 }
-
 export const builtinBackendsPlugin = createBuiltinBackendsPlugin();

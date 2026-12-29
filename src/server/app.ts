@@ -1,3 +1,9 @@
+import {parseNewChatModelSpec,validateModelsPatch} from "../core/settings-schema";
+import {publicModelSpec} from "../core/settings";
+import {estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
+import type {ImageAttachment} from "../core/types";
+import {fetchProviderModels} from "../backends/api-openai";
+import {createAcpBackend} from "../backends/acp-backend";
 import pkg from "../../package.json";
 import type { SystemAboutInfo } from "../core/types";
 import { hostname } from "node:os";
@@ -12,7 +18,7 @@ import {
 } from "../core/context";
 import { HookRunner, HookError, hookEvent } from "../core/hooks";
 import type { MemoryInput, MemoryService, MemoryListFilter, LifecycleHookRecord } from "../core/types";
-import type { CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
+import type { CompactSessionServiceResult,CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
@@ -154,6 +160,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const store = new SessionStore(options.dbPath);
   const sideChatTasks = new Map<Promise<void>, { abort: AbortController; shutdownMs: number }>();
   let closing = false;
+  const shutdown = new AbortController();
+  const bgTasks = new Set<Promise<unknown>>();
+  async function trackTask<T>(task: Promise<T>): Promise<T> {
+    bgTasks.add(task);
+    try {
+      return await task;
+    } finally {
+      bgTasks.delete(task);
+    }
+  }
   const unavailable = () => json({ error: "Server closing" }, 503);
   const eventStreams = new Set<() => void>();
 
@@ -162,7 +178,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   // Concurrent side chats share a session ID but may have different context permissions.
   const isolatedSideChat = new AsyncLocalStorage<boolean>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
-  const kernel = new VidecyKernel({
+  const hookRunner = new HookRunner({store,defaultCwd:options.cwd,getRedactionValues,
+    getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
+  const kernel = new VidecyKernel({hookRunner,
     getRedactionValues,
     getToolApprovalPolicy: () => settings.getSecurity(),
     async requestToolApproval({sessionId,toolName,inputSummary,signal}) {
@@ -185,9 +203,174 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     },
   });
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
-  const hookRunner = new HookRunner({store,defaultCwd:options.cwd,getRedactionValues,
-    getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
-  const runManager = new RunManager(kernel,store,{hookRunner,getRedactionValues});
+  async function runUtilityTurn(
+    spec: string,
+    session: Pick<SessionRecord, "backendId" | "model" | "cwd">,
+    systemPrompt: string,
+    prompt: string,
+    parent: AbortSignal,
+    attachments?: ImageAttachment[],
+    effort = settings.getModels().toolModelReasoning,
+  ) {
+    const route = spec && spec !== "auto" ? parseNewChatModelSpec(spec) : session;
+    const backendId = route.backendId!;
+    const backend = kernel.getBackend(backendId);
+    if (!backend) throw new Error("后端未注册");
+    const values = new Set(getRedactionValues());
+    const safe = (s: string) => redactText(s, values);
+    const signal = AbortSignal.any([parent, shutdown.signal, AbortSignal.timeout(15000)]);
+    signal.throwIfAborted();
+    let output = "",
+      failure = "";
+    const task = isolatedSideChat.run(true, async () =>
+      backend.run(
+        {
+          sessionId: "utility:" + crypto.randomUUID(),
+          history: [],
+          cwd: session.cwd,
+          backendId,
+          attachments,
+          model: route.model && safe(route.model),
+          signal,
+          systemPrompt: safe(systemPrompt),
+          prompt: safe(prompt),
+          reasoningEffort: effort === "default" ? undefined : effort,
+        },
+        (event) => {
+          if (!closing) for (const v of getRedactionValues()) values.add(v);
+          if (event.type === "text_delta") output += event.text;
+          if (event.type === "error") failure = event.message;
+          if (event.type === "done" && ["aborted", "error"].includes(event.finishReason ?? ""))
+            failure ||= "工具模型未完成";
+        },
+      ),
+    );
+    const abort = Promise.withResolvers<never>();
+    const stop = () => abort.reject(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    try {
+      // Aborting the caller can finish before the backend releases its resources.
+      await Promise.race([trackTask(task), abort.promise]);
+      signal.throwIfAborted();
+      if (failure || !output.trim()) throw new Error(failure || "工具模型未返回文本");
+      for (const v of getRedactionValues()) values.add(v);
+      return safe(omitImageData(output.trim()));
+    } catch (error) {
+      if (!closing) for (const v of getRedactionValues()) values.add(v);
+      throw new Error(safe(omitImageData(toSafeError(error).message)));
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  }
+  const titleVersions = new Map<string, { manualTitleVersion: number; autoTitleVersion: number }>();
+  function versionsForTitle(id: string) {
+    let versions = titleVersions.get(id);
+    if (!versions) {
+      versions = { manualTitleVersion: 0, autoTitleVersion: 0 };
+      titleVersions.set(id, versions);
+    }
+    return versions;
+  }
+
+  async function updateTitle(session: SessionRecord, signal: AbortSignal) {
+    const versions = versionsForTitle(session.id);
+    const { manualTitleVersion } = versions;
+    const autoTitleVersion = ++versions.autoTitleVersion;
+    const messages = store.listMessages(session.id);
+    const models = settings.getModels();
+    const spec = models.toolModel;
+    const local =
+      (!spec || spec === "auto" ? session.backendId : parseNewChatModelSpec(spec).backendId) === "local:harness";
+    const first = messages.find((m) => m.role === "user");
+    const title = local
+      ? initialSessionTitle(
+          redactText(first?.content ?? session.title, getRedactionValues()),
+          first?.meta?.attachments,
+        )
+      : (
+          await runUtilityTurn(
+            spec,
+            session,
+            "为对话生成简短标题，只输出一行标题。" + models.titleInstructions,
+            messages
+              .slice(-8)
+              .map((m) => m.role + " " + m.content.slice(0, 1500))
+              .join("\n"),
+            signal,
+          )
+        )
+          .split("\n")[0]
+          .slice(0, 120);
+    if (closing || signal.aborted) throw new Error("标题更新已取消");
+    // A previous automatic title may have landed while the main reply was still running.
+    if (versions.manualTitleVersion !== manualTitleVersion || versions.autoTitleVersion !== autoTitleVersion) return;
+    const safe = redactText(title, getRedactionValues());
+    const updated = store.updateSession(session.id, { title: safe });
+    if (!updated) return;
+    return {
+      session: publicSession(updated),
+      title: safe,
+      source: local ? "heuristic" : "model",
+    };
+  }
+  async function compact(
+    session: SessionRecord,
+    opts: CompactSessionOptions,
+    signal: AbortSignal,
+    automatic = false,
+  ) {
+    const chat = settings.getChat();
+    const options = { ...opts, keepRecent: opts.keepRecent ?? chat.autoCompactKeepRecent };
+    const spec = chat.autoCompactSummaryModel || settings.getModels().toolModel;
+    const values = getRedactionValues();
+    let summaryOverride: string | undefined;
+    if (spec) {
+      const messages = store.listMessages(session.id);
+      const plan = planSessionCompaction(messages, options, values);
+      if (plan.canCompact) {
+        const summary = await runUtilityTurn(
+          spec,
+          session,
+          "总结上下文，保留目标、结论、路径和未完成工作。" + (plan.meta.focus ?? ""),
+          plan.toCompact.map((m) => m.role + " " + m.content).join("\n"),
+          signal,
+        ).catch((error) => {
+          signal.throwIfAborted();
+          if (closing) throw error;
+          return undefined;
+        });
+        if (closing || signal.aborted) throw new Error("压缩已取消");
+        if (store.listMessages(session.id).at(-1)?.id !== messages.at(-1)?.id)
+          return { kind: "skipped" as const, reason: "会话已变更", stats: plan.stats };
+        if (
+          summary &&
+          estimateTokens(summary) < plan.meta.summaryTokens + plan.stats.beforeTokens - plan.stats.afterTokens
+        )
+          summaryOverride = summary;
+      }
+    }
+    return store.compactSession(
+      session.id,
+      { ...options, summaryOverride, requireReduction: automatic || !!spec },
+      spec ? [...values, ...getRedactionValues()] : values,
+    );
+  }
+  const runManager = new RunManager(kernel, store, {
+    hookRunner,
+    getRedactionValues,
+    settings,
+    compact,
+    runUtilityTurn,
+    updateTitle: (session) => {
+      if (closing) return;
+      void trackTask(updateTitle(session, shutdown.signal)).catch((error) => {
+        if (!closing)
+          console.warn("Title update failed", redactText(toSafeError(error).message, getRedactionValues()));
+      });
+    },
+  });
+
   const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
   function publicSession(session: SessionRecord, values = getRedactionValues()) {
     const first = values.length && session.title.endsWith("...") ? store.firstUserPrompt(session.id) : undefined;
@@ -205,11 +388,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   }
   function publicHook(h: LifecycleHookRecord) {
     const values = getRedactionValues();
-    return {...h,name:redactText(h.name,values),command:h.command && redactText(h.command,values),
+    return {...h,matcher:h.matcher&&redactText(h.matcher,values),name:redactText(h.name,values),command:h.command && redactText(h.command,values),
       workspaceFilter:h.workspaceFilter && redactText(h.workspaceFilter,values),
       promptText:h.promptText && redactText(h.promptText,values)};
   }
+  function recall(){
+    const m=settings.getMemory();
+    return {memories:m.enabled&&m.autoRetrieve?store.listMemories():[],memoryMaxItems:m.maxRetrievedMemories,memoryBudgetChars:m.maxChars};
+  }
   const memory:MemoryService = {
+    isEnabled:()=>settings.getMemory().enabled,
+    clear:filter=>store.clearMemories(filter),
     isIsolated: id => !!isolatedSideChat.getStore() || !!store.getSession(id.replace(/^sidechat:/,""))?.isolated,
     list(filter = {}) {
       const values = getRedactionValues();
@@ -242,11 +431,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       ctx.provideService<SecretsService>("secrets", secrets);
     },
   });
-  await kernel.mountPlugin(createBuiltinBackendsPlugin({
+  const builtin=createBuiltinBackendsPlugin({settings,
+    selectTools:(req,prompt,signal)=>{
+      const model=settings.getModels().toolModel;
+      if(!model)return Promise.resolve(undefined);
+      return runUtilityTurn(model,req,"从工具列表选择适用工具，只输出工具名 JSON 数组。",prompt,signal);
+    },
     getRedactionValues,
     resolveChatSettings: () => settings.getChat(),
     resolveProviderOverride: id => settings.resolveProviderOverride(id),
-  }));
+  });
+  await kernel.mountPlugin(builtin);
   await kernel.mountPlugin({
     name: "core:plugin-host",
     description: "Exposes minimal PluginHost capabilities via the plugin-host service.",
@@ -284,13 +479,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           }
           const error = validateCompactOptions(options);
           if (error) return {ok:false, status:400, error};
-          const result = store.compactSession(sessionId, turn?.sessionId === sessionId
-            ? {...options, excludeMessageIds:[turn.userMessageId]} : options);
+          options={...options,keepRecent:options.keepRecent??settings.getChat().autoCompactKeepRecent};
+          const request=turn?.sessionId===sessionId?{...options,excludeMessageIds:[turn.userMessageId]}:options;
+          const session=store.getSession(sessionId);
+          if(!session)return {ok:false,status:404,error:"Session not found"};
+          if(settings.getChat().autoCompactSummaryModel||settings.getModels().toolModel)
+            return compact(session,request,turn?.signal??shutdown.signal).then(finish);
+          return finish(store.compactSession(sessionId,request,getRedactionValues()));
+          function finish(result:ReturnType<SessionStore["compactSession"]>):CompactSessionServiceResult{
           if (result.kind === "not_found") return {ok:false, status:404, error:"Session not found"};
           if (result.kind === "compacted") hookRunner.triggerAsync("after_compact",{sessionId,workspacePath:store.getSession(sessionId)!.cwd});
           return result.kind === "skipped"
             ? {ok:true, compacted:false, reason:result.reason, stats:result.stats}
             : {ok:true, compacted:true, message:result.message, stats:result.stats};
+          }
         },
         submitTurn: (input) => {
           const result = runManager.submit({ ...input, enqueue: input.enqueue === undefined ? !input.steer : input.enqueue });
@@ -338,6 +540,36 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       });
     }
 
+    if(method==="POST"&&pathname==="/api/settings/tool-model/test"){
+      const body=await readObjectBody(req);
+      if(closing)return unavailable();
+      if(!body||Object.keys(body).some(k=>!["toolModel","reasoningEffort"].includes(k)))return json({error:"无效的测试参数"},400);
+      const preferences=settings.getModels();
+      let spec,effort;
+      try{
+        const patch=validateModelsPatch({toolModel:body.toolModel===undefined?preferences.toolModel:body.toolModel,toolModelReasoning:body.reasoningEffort===undefined?preferences.toolModelReasoning:body.reasoningEffort});
+        spec=patch.toolModel!;effort=patch.toolModelReasoning!;
+      }catch(error){if(error instanceof SettingsError)return json({error:error.message},400);throw error}
+      const session=store.latestNonWorkerSession()??{cwd:options.cwd,backendId:settings.resolveDefaultBackendId(hasBackend),model:undefined};
+      const {backendId,model}=spec&&spec!=="auto"?parseNewChatModelSpec(spec):session;
+      const start=Date.now();
+      if(!backendId||!hasBackend(backendId)||publicModelSpec(backendId+(model?"::"+model:""),getRedactionValues(),hasBackend)!==backendId+(model?"::"+model:""))return json({error:"无效的工具模型"},400);
+      try{
+        const sample = await trackTask(runUtilityTurn(spec, session, "仅回复 OK", "测试", req.signal, undefined, effort));
+        if (closing) return unavailable();
+        return json({ok:true,backendId,model,latencyMs:Date.now()-start,sample:sample.slice(0,200)});
+      }catch(error){return closing?unavailable():json({ok:false,latencyMs:Date.now()-start,backendId,model,error:toSafeError(error).message})}
+    }
+    const titleMatch=pathname.match(/^\/api\/sessions\/([^/]+)\/title$/);
+    if(method==="POST"&&titleMatch){
+      const session=store.getSession(decodeSessionId(titleMatch[1])??"");
+      if(!session)return json({error:"Session not found"},404);
+      try {
+        const result = await trackTask(updateTitle(session, req.signal));
+        return result ? json(result) : json({error:"标题已变更"}, 409);
+      }
+      catch(error){return closing?unavailable():json({error:redactText(toSafeError(error).message,getRedactionValues())},502)}
+    }
     if (method === "POST" && pathname === "/api/prompts/optimize") {
       const secrets = new Set(getRedactionValues());
       const body = await readObjectBody(req);
@@ -349,7 +581,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         return json({error:"请输入 1 至 16000 个字符并选择有效的模型"},400);
       const session = store.getSession(body.sessionId);
       if (!session) return json({error:"Session not found"},404);
-      const backendId = body.backendId ?? session.backendId;
+      const models=settings.getModels();
+      const tool=models.toolModel&&models.toolModel!=="auto"&&!body.backendId?parseNewChatModelSpec(models.toolModel):undefined;
+      const backendId = body.backendId ?? tool?.backendId??session.backendId;
       const backend = kernel.getBackend(backendId);
       function refreshSecrets() {
         for (const value of getRedactionValues()) secrets.add(value);
@@ -370,7 +604,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const abort = new AbortController();
       const timeout = AbortSignal.timeout(25000);
       const signal = AbortSignal.any([req.signal, timeout, abort.signal]);
-      const model = body.model ?? (backendId === session.backendId ? session.model : undefined);
+      const model = body.model ?? tool?.model?? (backendId === session.backendId ? session.model : undefined);
       let output = "", failure = "";
       let sawError = false;
       function fail(message: string) {
@@ -379,7 +613,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
       const task = isolatedSideChat.run(true, async () => backend.run({
         sessionId:"optimize:"+crypto.randomUUID(), history:[], cwd:session.cwd, backendId,
-        model:model && safe(model), reasoningEffort:session.reasoningEffort, signal,
+        model:model && safe(model), reasoningEffort:models.toolModelReasoning==="default"?undefined:models.toolModelReasoning, signal,
         systemPrompt:"只改写用户提供的提示词。保留原意与约束，明确目标和交付要求。不要执行任务或调用工具，只输出改写后的提示词。",
         prompt,
       },event=>{
@@ -403,7 +637,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
     if (method === "GET" && pathname === "/api/backends") {
       const backends = await kernel.listBackends();
-      return json({ backends });
+      if(closing)return unavailable();
+      const values=getRedactionValues();
+      return json({ backends:backends.map(b=>({...b,id:publicBackendId(b.id,values,hasBackend),
+        name:redactText(b.name,values),description:redactText(b.description,values),
+        defaultModel:b.defaultModel&&redactText(b.defaultModel,values),models:b.models?.map(m=>redactText(m,values))})) });
     }
 
     if (method === "GET" && pathname === "/api/system/about") {
@@ -425,6 +663,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const missing = () => json({error:"记录不存在"},404);
       try {
         if (method === "GET") {
+          if(!test&&id==="export"){
+            const info={schemaVersion:1,exportedAt:Date.now()};
+            if(section==="hooks")return json({...info,hooks:hookRunner.list().map(publicHook).map(({id,createdAt,updatedAt,...data})=>data)});
+            return json({...info,memories:memory.list({scope:(params.get("scope")??"all") as MemoryListFilter["scope"],workspacePath:params.get("workspacePath")??undefined})});
+          }
           const limit = params.has("limit") ? Number(params.get("limit")) : undefined;
           if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) return json({error:"无效的 limit"},400);
           if (section === "hooks" && id === "logs" && !test) {
@@ -454,6 +697,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
               workspacePath:workspacePath ? resolve(workspacePath) : session?.cwd ?? options.cwd});
             if (closing) return unavailable();
             return result ? json(result) : missing();
+          }
+          if(method==="POST"&&section==="hooks"&&id==="import"){
+            const imported=hookRunner.import(body.hooks).map(publicHook);
+            return json({imported,count:imported.length},201);
+          }
+          if(method==="DELETE"&&!id&&section==="memories"){
+            const scope=params.get("scope");
+            if(scope!=="workspace"&&scope!=="global"&&scope!=="all")return json({error:"缺少有效范围"},400);
+            const path=scope==="workspace"?validateCwdDirectory(params.get("workspacePath")):undefined;
+            if(path&&!path.ok)return json({error:"无效工作区"},400);
+            return json({ok:true,deleted:memory.clear({scope,workspacePath:path?.cwd})});
           }
           if (method === "DELETE" && id) {
             const ok = section === "memories" ? memory.delete(id) : hookRunner.delete(id);
@@ -493,7 +747,72 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({ok:true,id,approved:body.approved});
     }
 
-    const setting = pathname.match(/^\/api\/settings\/(general|chat|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    const probe = pathname.match(/^\/api\/settings\/providers\/([^/]+)\/(test|models\/fetch)$/);
+    if (probe && method === "POST") {
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body || Object.keys(body).length) return json({ error: "无效请求" }, 400);
+      const id = decodeSessionId(probe[1]);
+      const api = settings.apiDescriptors().find((p) => p.id === id);
+      const acp = settings.acpConfigs().find((p) => p.id === id);
+      const test = probe[2] === "test";
+      if (!api && !acp) return json({ error: "未知 Provider" }, 404);
+      if (acp && !test) return json({ error: "ACP 不支持拉取模型" }, 400);
+      const start = Date.now(),
+        values = getRedactionValues();
+      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(15000)]);
+      try {
+        if (acp) {
+          let protocolVersion: number | undefined;
+          const backend = createAcpBackend({
+            ...acp,
+            resolveEnv: () => settings.acpEnv(acp),
+            probe: (v) => (protocolVersion = v),
+          });
+          const handshake = backend.run(
+            {
+              sessionId: "probe",
+              cwd: options.cwd,
+              backendId: acp.id,
+              signal,
+              history: [],
+              systemPrompt: "",
+              prompt: "",
+            },
+            () => {},
+          );
+          await trackTask(handshake);
+          signal.throwIfAborted();
+          return json({ ok: true, latencyMs: Date.now() - start, protocolVersion });
+        }
+        const list = await trackTask(
+          fetchProviderModels(api!, settings.resolveProviderOverride(api!.id) ?? {}, signal),
+        );
+        if (closing) return unavailable();
+        values.push(...getRedactionValues());
+        return json(
+          test
+            ? { ok: true, status: 200, latencyMs: Date.now() - start, modelCount: list.length }
+            : { models: list.map((m) => redactText(m, values)), fetchedAt: Date.now() },
+        );
+      } catch (error) {
+        if (closing) return unavailable();
+        const message = redactText(toSafeError(error).message, [...values, ...getRedactionValues()]).slice(0, 300);
+        return json(
+          test
+            ? {
+                ok: false,
+                latencyMs: Date.now() - start,
+                status: (error as { status?: number }).status,
+                error: message,
+              }
+            : { error: message },
+          test ? 200 : 502,
+        );
+      }
+    }
+
+    const setting = pathname.match(/^\/api\/settings\/(general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -505,17 +824,38 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           kernel.emitEvent("settings:updated", { namespaces, updatedAt: Date.now() });
           return json(data, status);
         }
-        if (method === "PUT" && !id && ["general","chat","ui","security"].includes(section)) {
-          return updated({ [section]: settings.updateNamespace(section, body, hasBackend) });
+        if (method === "PUT" && !id && ["general","chat","ui","security","models","memory"].includes(section)) {
+          const result=settings.updateNamespace(section,body,hasBackend);
+          if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
+          return updated({ [section]: result });
         }
         if (method === "POST" && !id && section === "reset") {
           const reset = settings.resetSettings(body);
+          if(reset.includes("chat"))builtin.syncProviders();
           return updated({ reset, settings: settings.getPublicSnapshot(hasBackend) }, 200, reset);
         }
-        if (method === "PUT" && section === "providers" && id) {
-          const provider = settings.updateProvider(id, body);
-          return updated({ provider, providers: settings.listProviders() });
+        if (section === "providers") {
+          let target = id;
+          if (!target && method === "POST") {
+            const { kind = "api", id: raw, ...patch } = body;
+            if (typeof raw !== "string" || (kind !== "api" && kind !== "acp") || !raw.startsWith(kind + ":"))
+              throw new SettingsError("无效的提供商 ID");
+            if (hasBackend(raw)) throw new SettingsError("Provider 已存在", 409);
+            target = raw;
+            settings.changeProvider(raw, patch, "create");
+          } else if (target && method !== "POST")
+            settings.changeProvider(target, body, method === "DELETE" ? "delete" : "update");
+          else throw new SettingsError("无效操作");
+          builtin.syncProviders(target);
+          const providers = settings.listProviders(),
+            acpProviders = settings.listAcpProviders();
+          const provider = [...providers, ...acpProviders].find((p) => p.id === target);
+          return updated(
+            { provider, providers, acpProviders, ...(method === "DELETE" && { ok: true }) },
+            method === "POST" ? 201 : 200,
+          );
         }
+
         if (section === "prompts") {
           if (method === "POST" && !id) {
             const prompt = settings.createPrompt(body as Parameters<SettingsManager["createPrompt"]>[0]);
@@ -534,10 +874,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           if (method === "PUT") {
             if (typeof body.value !== "string" || Object.keys(body).some(k => k !== "value" && k !== "note")) throw new SettingsError("无效的密钥");
             const secret = settings.setSecret(id, body.value, body.note);
+            builtin.syncProviders();
             return updated({ secret, secrets: settings.listSecrets() });
           }
           if (method === "DELETE") {
             if (!settings.deleteSecret(id)) throw new SettingsError("密钥不存在", 404);
+            builtin.syncProviders();
             return updated({ ok: true, secrets: settings.listSecrets() });
           }
         }
@@ -548,7 +890,25 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
     }
 
-    if (method === "GET" && pathname === "/api/stats") return json(store.getUsageStats());
+    if (method === "GET" && pathname === "/api/stats") {
+      const range = url.searchParams.get("range") ?? "all";
+      if (!["all", "today", "7d", "30d", "week", "month", "year"].includes(range))
+        return json({ error: "无效的统计范围" }, 400);
+      const prices = new Map(
+        settings.listProviders().map((p) => [p.id, new Map(p.models.map((m) => [m.id, m.pricing]))]),
+      );
+      const stats = store.getDetailedUsageStats(
+        { range: range as import("../core/types").UsageRange, model: url.searchParams.get("model") || undefined },
+        (id, name) => prices.get(id)?.get(name),
+      );
+      const values = getRedactionValues();
+      for (const row of [...stats.byBackend, ...stats.byModel, ...stats.unpricedModels])
+        row.backendId = publicBackendId(row.backendId, values, hasBackend);
+      for (const row of [...stats.byModel, ...stats.unpricedModels]) row.model = redactText(row.model, values);
+      stats.availableModels = stats.availableModels.map((m) => redactText(m, values));
+      if (stats.modelFilter) stats.modelFilter = redactText(stats.modelFilter, values);
+      return json(stats);
+    }
 
     const exportMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/export$/);
     if (method === "GET" && exportMatch) {
@@ -572,7 +932,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (!record) return json({error:"Session not found"}, 404);
       const secrets = getRedactionValues();
       const session = publicSession(record,secrets);
-      const messages = store.listMessages(sessionId).map(m=>redactMessage(m,secrets));
+      const messages = store.listMessages(sessionId).map(m=>redactMessage(m,secrets,hasBackend));
       if (format === "json") {
         const payload = formatSessionExportJson(session, messages, {
           includeTrace: values[0] !== "0",
@@ -609,11 +969,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (error) return json({error},400);
       if (closing) return unavailable();
       if (runManager.isRunning(sessionId)) return conflict();
-      const result = store.compactSession(sessionId, {keepRecent, focus});
+      const session=store.getSession(sessionId);
+      if(!session)return json({error:"Session not found"},404);
+      const result = await compact(session, {keepRecent, focus},req.signal).catch(error=>{
+        if(closing||req.signal.aborted)return null;
+        throw error;
+      });
+      if(!result||closing)return unavailable();
       if (result.kind === "not_found") return json({error:"Session not found"},404);
       if (result.kind === "compacted") await hookRunner.trigger("after_compact",{sessionId,workspacePath:store.getSession(sessionId)!.cwd});
-      const {kind, ...details} = result;
-      return json({compacted:kind === "compacted", ...details});
+      if (result.kind === "compacted") {
+        if (closing) return unavailable();
+        return json({compacted:true, stats:result.stats, message:redactMessage(result.message, getRedactionValues())});
+      }
+      return json({compacted:false, stats:result.stats, reason:result.reason});
     }
 
     const workers = pathname.match(/^\/api\/sessions\/([^/]+)\/workers(?:\/([^/]+)\/send)?$/);
@@ -665,10 +1034,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const presetId = url.searchParams.get("presetId");
       const preset = kernel.listPresets().find(p => p.id === presetId && (!p.backendId || p.backendId === session.backendId));
       const values = getRedactionValues();
-      return json(buildSessionContext({
-        sessionId, backendId: session.backendId, messages: store.listMessages(sessionId).map(m=>redactMessage(m,values)),
+      return json(buildSessionContext({keepRecent:settings.getChat().autoCompactKeepRecent,
+        sessionId, backendId: session.backendId, messages: store.listMessages(sessionId).map(m=>redactMessage(m,values,hasBackend)),
         inheritedCount: session.branch?.inheritedCount, systemPrompt: preset?.instructions ?? "",
-        isolated:Boolean(session.isolated), memories:session.isolated ? [] : store.listMemories(),workspacePath:session.cwd,query:url.searchParams.get("q") ?? undefined,
+        isolated:Boolean(session.isolated), ...recall(),workspacePath:session.cwd,query:url.searchParams.get("q") ?? undefined,
         redactionValues:values,hasBeforeRunHooks: kernel.hasBeforeRunHooks || hookRunner.hasActiveBeforeRun(session.cwd),
       }));
     }
@@ -853,7 +1222,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           patch.cwd = directory.cwd;
         }
         if (body.backendId !== undefined) {
-          if (typeof body.backendId !== "string" || redactText(body.backendId,values) !== body.backendId)
+          if (typeof body.backendId !== "string" || publicBackendId(body.backendId,values,hasBackend) !== body.backendId)
             return json({error:"无效的 backendId 或包含密钥"},400);
           patch.backendId = body.backendId;
         }
@@ -862,12 +1231,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           patch.model = redactText(body.model,values);
         }
         const updated = store.updateSession(sessionId, patch);
+        if (updated && patch.title !== undefined) versionsForTitle(sessionId).manualTitleVersion++;
         return json({ session: updated && publicSession(updated,values) });
       }
       if (method === "DELETE") {
         if (runManager.isRunning(sessionId)) return conflict();
         const deleted = store.deleteSession(sessionId);
         if (!deleted) return json({ error: "Session not found" }, 404);
+        titleVersions.delete(sessionId);
         return json({ ok: true });
       }
     }
@@ -878,7 +1249,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const session = store.getSession(sessionId);
       if (!session) return json({ error: "Session not found" }, 404);
       const values = getRedactionValues();
-      return json({ session:publicSession(session,values), messages:store.listMessages(sessionId).map(m=>redactMessage(m,values)) });
+      return json({ session:publicSession(session,values), messages:store.listMessages(sessionId).map(m=>redactMessage(m,values,hasBackend)) });
     }
 
     if (method === "GET" && pathname === "/api/runs") {
@@ -919,11 +1290,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const redact = (text: string) => sensitive.reduce((s, value) => s.replaceAll(value, "[REDACTED]"), text);
       const messages = withContext ? store.listMessages(session.id) : [];
       const snapshot = withContext
-        ? contextHistory(backendId,messages).slice(-contextLimit).map(m=>redactMessage(m,sensitive)) : [];
+        ? contextHistory(backendId,messages).slice(-contextLimit).map(m=>redactMessage(m,sensitive,hasBackend)) : [];
       // An auto-generated title may end in the middle of a key registered after the first turn.
       const first = messages.find(m=>m.role==="user")?.content;
       const title = redactSessionTitle(session.title,sensitive,first);
-      const block = withContext && !session.isolated ? resolveSessionSystemPrompt({systemPrompt:"",memories:store.listMemories(),
+      const block = withContext && !session.isolated ? resolveSessionSystemPrompt({systemPrompt:"",...recall(),
         workspacePath:session.cwd,query:prompt,redactionValues:sensitive}).block : "";
       const systemPrompt = buildSideChatSystemPrompt(withContext ? title : "Side Chat",snapshot,12000,block);
       const ephemeral = history.map(({role,content}, i): MessageRecord =>
@@ -1041,8 +1412,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           case "not_found": return missing();
           case "idle": return new Response(null, { status: 204 });
           case "error": return json({ error: result.error }, result.status);
-          case "steered": return json({ steered:true, queued:true, item:result.item, queue:redactQueue(result.queue,getRedactionValues()), cancelledRunId:result.cancelledRunId }, 202);
-          case "queued": return json({ queued: true, item: result.item, queue: redactQueue(result.queue,getRedactionValues()) }, 202);
+          case "steered": return json({ steered:true, queued:true, item:result.item, queue:redactQueue(result.queue,getRedactionValues(),hasBackend), cancelledRunId:result.cancelledRunId }, 202);
+          case "queued": return json({ queued: true, item: result.item, queue: redactQueue(result.queue,getRedactionValues(),hasBackend) }, 202);
           case "stream":
             return new Response(result.stream, { headers: {
               "Content-Type": "text/event-stream; charset=utf-8",
@@ -1058,7 +1429,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (method === "DELETE" && queueMatch) {
       const result = runManager.removeQueued(decodeURIComponent(queueMatch[1]!), decodeURIComponent(queueMatch[2]!));
       if (result.kind === "not_found") return json({ error: result.error }, 404);
-      return json({ ok: true, removedId: result.removedId, queue: redactQueue(result.queue,getRedactionValues()) });
+      return json({ ok: true, removedId: result.removedId, queue: redactQueue(result.queue,getRedactionValues(),hasBackend) });
     }
 
     if (method === "GET" && pathname === "/api/plugins") {
@@ -1246,7 +1617,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             runManager.on("run:start", (p) => push("run:start", p)),
             runManager.on("run:progress", (p) => push("run:progress", p)),
             runManager.on("run:end", (p) => push("run:end", p)),
-            runManager.on("queue:updated", (p) => push("queue:updated", {...p,queue:redactQueue(p.queue,getRedactionValues())})),
+            runManager.on("queue:updated", (p) => push("queue:updated", {...p,queue:redactQueue(p.queue,getRedactionValues(),hasBackend)})),
           ];
           const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 15000);
           const close = () => {
@@ -1356,13 +1727,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     },
     async close(): Promise<void> {
       closing = true;
+      const idleClosed = builtin.closePool();
+      shutdown.abort();
       for (const finish of pendingApprovals.values()) finish(false);
       const draining = [];
       for (const [task, { abort, shutdownMs }] of sideChatTasks) {
         abort.abort();
         draining.push(waitForSideChat(task, shutdownMs));
       }
-      await Promise.all([pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
+      await Promise.all([idleClosed, pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
+      await Promise.allSettled([...bgTasks]);
       for (const close of eventStreams) close();
       await kernel.disposeAll();
       store.close();

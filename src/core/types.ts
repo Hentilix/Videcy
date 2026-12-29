@@ -22,10 +22,41 @@ export interface UsageInfo {
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  cacheWriteTokens?: number;
   costUsd?: number;
   contextTokens?: number;
   contextWindow?: number;
 }
+
+export type UsageRange = "today" | "7d" | "30d" | "week" | "month" | "year" | "all";
+export interface UsageStatsFilter {
+  range?: UsageRange;
+  model?: string;
+  nowMs?: number;
+}
+export interface ModelUsageStats extends Omit<BackendUsageStats, "backendId"> {
+  backendId: string;
+  model: string;
+  priced: boolean;
+}
+export interface DailyUsageBucket {
+  date: string;
+  replies: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  costUsd: number;
+}
+export interface DetailedUsageStats extends UsageStatsSummary {
+  range: UsageRange;
+  modelFilter: string | null;
+  availableModels: string[];
+  cacheHitRate: number;
+  byModel: ModelUsageStats[];
+  daily: DailyUsageBucket[];
+  unpricedModels: Array<{ backendId: string; model: string }>;
+}
+
 
 export type ImageAttachmentMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
@@ -378,6 +409,7 @@ export interface AgentBackend {
   kind: "cli" | "api" | "local" | "acp";
   description: string;
   defaultModel?: string;
+  models?: string[];
   available(): Promise<boolean> | boolean;
   run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void>;
 }
@@ -520,7 +552,7 @@ export interface RuntimeService {
   getSession(sessionId: string): SessionRecord | null;
   listSessions(): SessionRecord[];
   parseCompactArgs: typeof import("./context").parseCompactArgs;
-  compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult;
+  compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult | Promise<CompactSessionServiceResult>;
   submitTurn(input: {
     attachments?: ImageAttachment[];
     sessionId: string;
@@ -567,7 +599,7 @@ export interface PluginContext {
   readonly kernel: KernelView;
   getConfig<T = Record<string, unknown>>(): T;
   effect(fn: () => Disposable | void): void;
-  registerBackend(backend: AgentBackend): void;
+  registerBackend(backend: AgentBackend): Disposable;
   registerPreset(preset: AgentPreset): void;
   registerCommand(command: SlashCommand): void;
   registerWidget(widget: PluginWidget): void;
@@ -670,7 +702,25 @@ export type DefaultReasoningEffort = "lastUsed" | "default" | ReasoningEffort;
 export type FollowUpBehavior = "queue" | "steer";
 export type SendShortcut = "enter" | "mod+enter";
 export type ToolPermissionMode = "ask" | "auto" | "bypass";
-export type SettingsNamespace = "general" | "chat" | "ui" | "security";
+export type SettingsNamespace = "general" | "chat" | "ui" | "security" | "models" | "memory";
+export type ToolSelectionMode = "all" | "auto" | "none";
+export type ToolModelReasoning = "default" | ReasoningEffort;
+
+export interface ModelsSettings {
+  toolModel: string;
+  toolModelReasoning: ToolModelReasoning;
+  titleInstructions: string;
+  autoUpdateTitle: boolean;
+  visionFallbackModel: string;
+}
+
+export interface MemorySettings {
+  enabled: boolean;
+  autoRetrieve: boolean;
+  maxRetrievedMemories: number;
+  maxChars: number;
+}
+
 
 export interface GeneralSettings {
   defaultBackendId: string;
@@ -693,6 +743,18 @@ export interface ChatSettings {
   autoCollapseReasoning: boolean;
   followUpBehavior: FollowUpBehavior;
   sendShortcut: SendShortcut;
+
+  fallbackModels: string[];
+  defaultToolSelection: ToolSelectionMode;
+  autoSelectWaitSeconds: number;
+  autoCompactEnabled: boolean;
+  autoCompactThreshold: number;
+  autoCompactKeepRecent: number;
+  autoCompactSummaryModel: string;
+  acpIdleSleepEnabled: boolean;
+  acpIdleTimeoutMinutes: number;
+  acpMaxIdleSessions: number;
+  codexEphemeralChats: boolean;
 }
 
 export interface UiSettings {
@@ -715,26 +777,139 @@ export interface ProviderDescriptor {
   defaultModel: string;
 }
 
+export type ApiProviderFormat = "openai" | "anthropic";
+
+export interface ModelCapabilities {
+  vision?: boolean;
+  tools?: boolean;
+  reasoning?: boolean;
+}
+
+export interface ModelPricing {
+  inputPerMillion?: number;
+  outputPerMillion?: number;
+  cacheReadPerMillion?: number;
+  cacheWritePerMillion?: number;
+}
+
+export interface ProviderModelConfig {
+  id: string;
+  name?: string;
+  enabled: boolean;
+  capabilities?: ModelCapabilities;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  pricing?: ModelPricing;
+  extraBody?: Record<string, unknown>;
+}
+
+export interface AzureProviderConfig {
+  apiVersion: string;
+  deployment?: string;
+}
+
+export interface CloudflareGatewayConfig {
+  accountId: string;
+  gatewayId: string;
+  providerSlug: string;
+}
+
 export interface ProviderRuntimeOverride {
+  enabled?: boolean;
+  name?: string;
+  description?: string;
+  icon?: string;
+  format?: ApiProviderFormat;
   baseUrl?: string;
   apiKey?: string;
+  requireApiKey?: boolean;
   defaultModel?: string;
+  useMaxCompletionTokens?: boolean;
+  customHeaders?: Record<string, string>;
+  modelApiKeys?: Record<string, string>;
+  azure?: AzureProviderConfig;
+  cloudflare?: CloudflareGatewayConfig;
+  models?: ProviderModelConfig[];
 }
 
 export interface ProviderConfigPatch {
+  enabled?: boolean;
+  name?: string | null;
+  description?: string | null;
+  icon?: string | null;
+  format?: ApiProviderFormat;
   baseUrl?: string | null;
   apiKey?: string | null;
+  requireApiKey?: boolean;
   defaultModel?: string | null;
+  useMaxCompletionTokens?: boolean;
+  customHeaders?: Record<string, string | null> | null;
+  modelApiKeys?: Record<string, string | null> | null;
+  azure?: AzureProviderConfig | null;
+  cloudflare?: CloudflareGatewayConfig | null;
+  models?: ProviderModelConfig[] | null;
 }
 
 export interface ProviderStatusView extends ProviderDescriptor {
+  builtin: boolean;
+  enabled: boolean;
+  icon?: string;
+  format: ApiProviderFormat;
+  requireApiKey: boolean;
+  useMaxCompletionTokens: boolean;
   baseUrl: string;
   baseUrlSource: "settings" | "env" | "default";
   apiKeyConfigured: boolean;
   apiKeySource: "settings" | "env" | "none";
   apiKeyMask: string | null;
+  customHeaders?: Record<string, string>;
+  sensitiveHeaderNames?: string[];
+  modelApiKeyMasks?: Record<string, string>;
+  azure?: AzureProviderConfig;
+  cloudflare?: CloudflareGatewayConfig;
+  models: ProviderModelConfig[];
   updatedAt?: number;
 }
+
+export interface AcpProviderDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  defaultCommand: string;
+  defaultArgs: string[];
+  defaultModel?: string;
+}
+
+export interface AcpProviderConfigPatch {
+  enabled?: boolean;
+  name?: string | null;
+  description?: string | null;
+  command?: string | null;
+  args?: string[] | null;
+  env?: Record<string, string | null> | null;
+  secretKeys?: string[] | null;
+  defaultModel?: string | null;
+  linkedProviderId?: string | null;
+  modelMapping?: Record<string, string | null> | null;
+}
+
+export interface AcpProviderStatusView {
+  id: string;
+  builtin: boolean;
+  enabled: boolean;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  secretKeys: string[];
+  defaultModel?: string;
+  linkedProviderId?: string;
+  modelMapping: Record<string, string>;
+  available: boolean;
+  updatedAt?: number;
+}
+
 
 export interface PromptTemplate {
   id: string;
@@ -764,7 +939,10 @@ export interface PublicSettingsSnapshot {
   chat: ChatSettings;
   ui: UiSettings;
   security: SecuritySettings;
+  models: ModelsSettings;
+  memory: MemorySettings;
   providers: ProviderStatusView[];
+  acpProviders: AcpProviderStatusView[];
   prompts: PromptTemplate[];
   secrets: SecretMetadata[];
 }
@@ -815,6 +993,8 @@ export interface MemoryListFilter {
   limit?: number;
 }
 export interface MemoryService {
+  isEnabled():boolean;
+  clear(filter:{scope:"all"|MemoryScope;workspacePath?:string}):number;
   isIsolated(sessionId: string): boolean;
   list(filter?: MemoryListFilter): MemoryRecord[];
   create(input: Omit<MemoryInput, "title"> & { title?: string }): MemoryRecord;
@@ -822,10 +1002,11 @@ export interface MemoryService {
   delete(id: string): boolean;
 }
 
-export type HookEvent = "before_run" | "after_run" | "session_created" | "after_compact";
+export type HookEvent = "before_run" | "after_run" | "session_created" | "after_compact" | "tool_before" | "tool_after" | "tool_error";
 export type HookActionType = "inject_prompt" | "command";
 export type HookLogStatus = "ok" | "error" | "timed_out" | "injected";
 export interface LifecycleHookRecord {
+  matcher?:string;
   id: string;
   name: string;
   event: HookEvent;
@@ -839,6 +1020,7 @@ export interface LifecycleHookRecord {
   updatedAt: number;
 }
 export interface LifecycleHookInput {
+  matcher?:string|null;
   name: string;
   event: HookEvent;
   actionType: HookActionType;

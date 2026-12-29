@@ -113,6 +113,7 @@ function errorText(error: unknown) {
 }
 
 interface BackendInfo {
+  models?:string[];
   id: string;
   name: string;
   kind: "cli" | "api" | "local" | "acp";
@@ -887,7 +888,7 @@ export function App() {
 
   function saveResource(section: SettingsResource, method: string, id?: string, body?: object) {
     return enqueueSettingsWrite(section, async () => {
-      await api("/api/" + section + (id ? "/" + id : ""), {
+      await api("/api/" + section + (id ? (id.startsWith("?")?"":"/") + id : ""), {
         method, headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
       });
       setResourceVersions(prev => ({...prev, [section]:prev[section]+1}));
@@ -927,7 +928,7 @@ export function App() {
         method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
       const data = await res.json();
-      setSettings(prev => prev && { ...prev, [section]: data[section] });
+      setSettings(prev => prev && { ...prev, [section]: data[section],...(section==="providers"&&{acpProviders:data.acpProviders}) });
       if (section === "providers") void refreshMetadata();
     }).finally(() => {
       if (providerId) setSavingProviders(prev => prev.filter(id => id !== providerId));
@@ -2626,7 +2627,8 @@ export function App() {
                     const model=new FormData(e.currentTarget).get("model") as string;
                     void patchSession(activeSession!.id,{model:model.trim()});
                   }}>
-                    <input name="model" aria-label="覆盖模型" placeholder="模型名称，留空使用默认" defaultValue={activeSession?.model} disabled={locked}/>
+                    <datalist id="enabled-models">{backends?.find(b=>b.id===activeSession?.backendId)?.models?.map(id=><option key={id} value={id}/>)}</datalist>
+                    <input name="model" list="enabled-models" aria-label="覆盖模型" placeholder="模型名称，留空使用默认" defaultValue={activeSession?.model} disabled={locked}/>
                     <button disabled={locked}>应用</button>
                   </form>
                   <small data-context-count>{isLoadingMessages?"读取历史中":messagesFailed?"历史加载失败":activeSession&&"下一轮历史 "+contextHistory(activeSession.backendId,messages).length+" / "+messages.length}</small>
@@ -2922,7 +2924,7 @@ export function App() {
       <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
         backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
         onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
-      <SettingsModal activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}

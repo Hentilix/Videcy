@@ -212,6 +212,7 @@ export function isMutatingTool(name: string) {
 }
 
 interface KernelOptions {
+  hookRunner?:import("./hooks").HookRunner;
   disposeTimeoutMs?: number;
   getRedactionValues?: () => readonly string[];
   getToolApprovalPolicy?: () => SecuritySettings;
@@ -325,7 +326,39 @@ export class VidecyKernel implements KernelView {
           scope.add(cleanup);
         }
       },
-      registerBackend: backend => register("backend", this.backends, backend.id, backend),
+      registerBackend: (record) => {
+        const id = "backend:" + record.id;
+        if (owned.has(id) || this.backends.has(record.id)) {
+          throw new Error(`Duplicate backend: ${record.id}`);
+        }
+        let active = true;
+        const check = () => {
+          if (!active) return;
+          if (this.backends.has(record.id)) throw new Error(`Duplicate backend: ${record.id}`);
+        };
+        const write = () => {
+          if (!active) return;
+          this.backends.set(record.id, record);
+        };
+        if (stage && !stage.committed) {
+          stage.checks.push(check);
+          stage.writes.push(write);
+        } else {
+          write();
+        }
+        owned.add(id);
+        const dispose: Disposable = () => {
+          if (!active) return;
+          active = false;
+          owned.delete(id);
+          scope.remove(dispose);
+          if (this.backends.get(record.id) === record) {
+            this.backends.delete(record.id);
+          }
+        };
+        scope.add(dispose);
+        return dispose;
+      },
       registerPreset: (preset) => {
         if (!preset.id.trim() || this.presets.has(preset.id)) {
           throw new Error("Invalid or duplicate preset: " + preset.id);
@@ -547,6 +580,7 @@ export class VidecyKernel implements KernelView {
         kind: backend.kind,
         description: backend.description,
         defaultModel: backend.defaultModel,
+        models: backend.models,
         available,
       });
     }
@@ -580,7 +614,8 @@ export class VidecyKernel implements KernelView {
   }
 
   listTools(): ToolMetadata[] {
-    return Array.from(this.tools.values(), ({ execute: _execute, parameters, ...meta }) => ({
+    const enabled=this.getService<MemoryService>("memory")?.isEnabled()!==false;
+    return Array.from(this.tools.values()).filter(t=>enabled||!["memory_search","memory_save","memory_delete"].includes(t.name)).map( ({ execute: _execute, parameters, ...meta }) => ({
       ...meta,
       parameters: structuredClone(parameters),
     }));
@@ -594,10 +629,14 @@ export class VidecyKernel implements KernelView {
     if (ctx.signal.aborted) {
       return { output: `Tool "${name}" aborted`, isError: true };
     }
-    if ((name === "memory_search" || name === "memory_save" || name === "memory_delete") &&
-        this.getService<MemoryService>("memory")?.isIsolated(ctx.sessionId)) {
-      return { output: "隔离上下文禁止访问长期记忆", isError: true };
-    }
+    const memoryDenied = (): ToolExecutionResult | undefined => {
+      if (!["memory_search", "memory_save", "memory_delete"].includes(name)) return;
+      const memory = this.getService<MemoryService>("memory");
+      if (memory?.isEnabled() === false) return {output:"长期记忆已禁用", isError:true};
+      if (memory?.isIsolated(ctx.sessionId)) return {output:"隔离上下文禁止访问长期记忆", isError:true};
+    };
+    const denied = memoryDenied();
+    if (denied) return denied;
     const normalizedArgs = args === undefined ? {} : args;
     if (!isPlainObject(normalizedArgs)) {
       return { output: "Tool arguments must be a JSON object", isError: true };
@@ -618,6 +657,15 @@ export class VidecyKernel implements KernelView {
         return { output: `工具 "${name}" 需要用户批准（当前权限模式：ask）。请在提示条确认或在设置中调整权限模式。`, isError: true };
     }
 
+    const hooks = this.options.hookRunner;
+    const hookContext = { sessionId: ctx.sessionId, workspacePath: ctx.cwd, toolName: name, signal: ctx.signal };
+    if (hooks) {
+      const blocked = await hooks.runToolBefore(hookContext);
+      if (blocked || ctx.signal.aborted || this.tools.get(name) !== record) {
+        await hooks.trigger("tool_error", hookContext);
+        return { output: "工具执行被阻止 " + (blocked?.hookName ?? name), isError: true };
+      }
+    }
     const rawTimeout = ctx.timeoutMs ?? record.timeoutMs ?? 15_000;
     const timeoutMs = Number.isFinite(rawTimeout)
       ? Math.max(100, Math.min(120_000, Math.floor(rawTimeout)))
@@ -644,7 +692,7 @@ export class VidecyKernel implements KernelView {
     });
 
     const execPromise = Promise.resolve().then(() =>
-      record.execute(executionArgs, {
+      memoryDenied() ?? record.execute(executionArgs, {
         sessionId: ctx.sessionId,
         cwd: ctx.cwd,
         signal: controller.signal,
@@ -654,6 +702,7 @@ export class VidecyKernel implements KernelView {
     // Prevent unhandled rejections if timeout or abort wins the race.
     execPromise.catch(() => {});
 
+    let result:ToolExecutionResult;
     try {
       const raced = await Promise.race([
         execPromise.then((value): ToolExecutionResult => {
@@ -671,13 +720,15 @@ export class VidecyKernel implements KernelView {
         abortPromise,
         timeoutPromise,
       ]);
-      return capToolOutput({...raced,output:redactToolOutput(raced.output, this.getRedactionValues())});
+      result=capToolOutput({...raced,output:redactToolOutput(raced.output, this.getRedactionValues())});
     } catch (err) {
-      return capToolOutput({ output: redactText(toSafeError(err).message, this.getRedactionValues()), isError: true });
+      result=capToolOutput({ output: redactText(toSafeError(err).message, this.getRedactionValues()), isError: true });
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
     }
+    if(hooks)await hooks.trigger(result.isError?"tool_error":"tool_after",hookContext);
+    return result;
   }
 
   matchRoute(

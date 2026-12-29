@@ -26,7 +26,7 @@ function useField(id: FieldId) {
   return {
     field,
     value,
-    changed: value !== Reflect.get(SETTINGS_DEFAULTS[namespace], field),
+    changed: Array.isArray(value) ? value.length > 0 : value !== Reflect.get(SETTINGS_DEFAULTS[namespace], field),
     label: SETTINGS_ITEM_REGISTRY.find((item) => item.id === id)!.label,
     save: (next: unknown) => change(namespace, { [field]: next }),
     reset: () => reset({ namespace, field }),
@@ -131,6 +131,32 @@ export function SettingNumber({ id, min, max, step }: RowProps & { min: number; 
     </SettingRow>
   );
 }
+export function SettingText({ id, hint, placeholder }: RowProps & { placeholder?: string }) {
+  const { field, value, save } = useField(id);
+  const initial = Array.isArray(value) ? value.join(", ") : value;
+  return (
+    <SettingRow id={id} hint={hint}>
+      <DraftInput
+        key={initial}
+        name={field}
+        id={"setting-" + field}
+        value={initial}
+        placeholder={placeholder}
+        list={id === "models.titleInstructions" ? undefined : "utility-models"}
+        commit={(text) =>
+          save(
+            Array.isArray(value)
+              ? text
+                  .split(/[,，]/)
+                  .map((v) => v.trim())
+                  .filter(Boolean)
+              : text,
+          )
+        }
+      />
+    </SettingRow>
+  );
+}
 export function ModelInput() {
   const { field, value, save } = useField("chat.newChatModel");
   return (
@@ -150,10 +176,12 @@ export function SendShortcutSelect() {
 }
 export function InlineConfirm({
   message,
+  label = "确认恢复",
   onConfirm,
   onCancel,
 }: {
   message: string;
+  label?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -164,8 +192,19 @@ export function InlineConfirm({
         取消
       </button>
       <button className="btn btn-danger" data-action="confirm-reset" onClick={onConfirm}>
-        确认恢复
+        {label}
       </button>
     </div>
   );
 }
+
+export async function resource<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch("/api/" + path, init);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+export function changedFields<T extends Record<string, string | boolean>>(draft: T, original: T): Partial<T> {
+  return Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== original[key])) as Partial<T>;
+}
+export type Ask = (message: string, action: () => void) => void;

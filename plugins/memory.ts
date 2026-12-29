@@ -68,6 +68,7 @@ const plugin: VidecyPlugin = {
       name: "remember",
       description: usage,
       run(args, { cwd, sessionId }) {
+        if (!service().isEnabled())throw Object.assign(new Error("长期记忆已禁用"),{status:400});
         if (service().isIsolated(sessionId))
           throw Object.assign(new Error("隔离上下文禁止访问长期记忆"), { status: 400 });
         const words = args.trim().split(/\s+/);

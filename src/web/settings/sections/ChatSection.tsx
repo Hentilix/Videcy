@@ -1,6 +1,7 @@
 import type { SettingsModalProps } from "../../SettingsModal";
 import {
   ModelInput,
+  SettingText,
   SettingGroup,
   SettingNumber,
   SettingRow,
@@ -35,6 +36,22 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
         <SettingNumber id="chat.temperature" min={0} max={2} step="any" />
         <SettingNumber id="chat.maxTokens" min={1} max={1000000} step={1} />
         <SettingToggle id="chat.streamResponse" />
+      </SettingGroup>
+      <SettingGroup title="故障切换与工具">
+        <SettingText id="chat.fallbackModels" hint="依次尝试，最多五个，用逗号分隔" />
+        <SettingSelect id="chat.defaultToolSelection" options={{ all: "全部", auto: "自动选择", none: "关闭" }} />
+        <SettingNumber id="chat.autoSelectWaitSeconds" min={1} max={30} step={1} />
+      </SettingGroup>
+      <SettingGroup title="上下文">
+        <SettingToggle id="chat.autoCompactEnabled" />
+        <SettingNumber id="chat.autoCompactThreshold" min={60} max={95} step={1} />
+        <SettingNumber id="chat.autoCompactKeepRecent" min={2} max={20} step={1} />
+        <SettingText id="chat.autoCompactSummaryModel" hint="留空使用工具模型，未配置则本地摘要" />
+      </SettingGroup>
+      <SettingGroup title="ACP 会话">
+        <SettingNumber id="chat.acpIdleTimeoutMinutes" min={1} max={1440} step={1} />
+        <SettingNumber id="chat.acpMaxIdleSessions" min={1} max={32} step={1} />
+        <SettingToggle id="chat.codexEphemeralChats" />
       </SettingGroup>
       <SettingGroup title="显示与交互">
         <SettingToggle id="chat.enableMarkdown" />

@@ -1,6 +1,7 @@
-import { redactText } from "./redaction";
+import { snapshotToolInput, redactText } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
+  AcpProviderConfigPatch,AcpProviderDescriptor,AcpProviderStatusView,CloudflareGatewayConfig,
   ChatSettings,
   GeneralSettings,
   PromptTemplate,
@@ -16,7 +17,7 @@ import type {
 import type { SessionRecord, SettingsNamespace } from "./types";
 import {
   SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS,
-  decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
+  validateModelsPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
   validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
 } from "./settings-schema";
 export { SettingsError, DEFAULT_GENERAL_SETTINGS };
@@ -51,7 +52,7 @@ export function maskApiKey(raw: string): string {
   return raw.length >= 12 ? raw.slice(0, 3) + "••••" + raw.slice(-4) : "••••••";
 }
 
-type ProviderRecord = ProviderRuntimeOverride & { updatedAt: number };
+type ProviderRecord = ProviderRuntimeOverride & { custom?:boolean;updatedAt?:number };
 type SecretRecord = { value: string; note?: string; updatedAt: number };
 type PromptInput = Omit<PromptTemplate, "id" | "updatedAt">;
 type PromptPatch = Partial<Omit<PromptInput, "description"> & { description: string | null }>;
@@ -80,23 +81,219 @@ export function normalizeProviderBaseUrl(raw: string | undefined): string | unde
   return raw.trim().replace(/\/+$/, "");
 }
 
-function providerPatch(current: ProviderRuntimeOverride, patch: ProviderConfigPatch): ProviderRuntimeOverride {
-  const next: ProviderRuntimeOverride = {};
-  for (const field of ["apiKey", "baseUrl", "defaultModel"] as const) {
-    const raw = patch[field] === undefined ? current[field] : patch[field];
-    if (raw == null) continue;
-    if (typeof raw !== "string" || !raw.trim() || /[\r\n\0]/.test(raw)) throw new SettingsError("无效的 Provider 配置");
-    const value = raw.trim();
-    if (field === "apiKey" && raw.length > 512) throw new SettingsError("API Key 过长");
-    if (field === "baseUrl") {
-      const baseUrl = normalizeProviderBaseUrl(raw);
-      if (!baseUrl) throw new SettingsError("请输入不含凭据、查询参数和片段的 HTTP(S) Base URL");
-      next.baseUrl = baseUrl;
-    } else {
-      next[field] = value;
+export const BUILTIN_ACP_PROVIDERS: AcpProviderDescriptor[] = [
+  {
+    id: "acp:agy",
+    name: "Antigravity ACP",
+    description: "Antigravity via agy acp.",
+    defaultCommand: "agy",
+    defaultArgs: ["acp"],
+  },
+  {
+    id: "acp:dsh",
+    name: "DSH ACP",
+    description: "DSH via the ACP profile.",
+    defaultCommand: "dsh",
+    defaultArgs: ["--profile", "acp"],
+  },
+  {
+    id: "acp:codex",
+    name: "Codex ACP",
+    description: "Codex via codex-acp.",
+    defaultCommand: "codex-acp",
+    defaultArgs: [],
+  },
+];
+type AcpRecord = Partial<Omit<AcpProviderStatusView, "available" | "builtin" | "id">> & { custom?: boolean };
+export const SENSITIVE_PROVIDER_HEADER = /auth|key|token|secret|cookie|bearer|pass|credential|sig/i;
+function requireValid(ok: unknown): asserts ok {
+  if (!ok) throw new SettingsError("无效的 Provider 配置");
+}
+function field(value: unknown, max: number): asserts value is string {
+  requireValid(
+    typeof value === "string" && !!value.trim() && value.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(value),
+  );
+}
+function safeObject(value: unknown) {
+  if (value && typeof value === "object")
+    for (const [key, v] of Object.entries(value)) {
+      requireValid(!["__proto__", "constructor", "prototype"].includes(key));
+      safeObject(v);
+    }
+}
+function validateModels(models: unknown) {
+  requireValid(Array.isArray(models) && models.length <= 200);
+  const ids = new Set<string>();
+  for (const m of models) {
+    requireValid(isRecord(m));
+    checkFields(m, [
+      "id",
+      "name",
+      "enabled",
+      "contextWindow",
+      "maxOutputTokens",
+      "capabilities",
+      "pricing",
+      "extraBody",
+    ]);
+    field(m.id, 160);
+    requireValid(m.id === m.id.trim() && !ids.has(m.id) && typeof m.enabled === "boolean");
+    ids.add(m.id);
+    if (m.name !== undefined) field(m.name, 120);
+    for (const [v, min, max] of [
+      [m.contextWindow, 1024, 10000000],
+      [m.maxOutputTokens, 1, 1000000],
+    ] as const)
+      if (v !== undefined) requireValid(typeof v === "number" && Number.isInteger(v) && v >= min && v <= max);
+    if (m.capabilities !== undefined) {
+      requireValid(isRecord(m.capabilities));
+      checkFields(m.capabilities, ["vision", "tools", "reasoning"]);
+      requireValid(Object.values(m.capabilities).every((v) => typeof v === "boolean"));
+    }
+    if (m.pricing !== undefined) {
+      requireValid(isRecord(m.pricing));
+      checkFields(m.pricing, ["inputPerMillion", "outputPerMillion", "cacheReadPerMillion", "cacheWritePerMillion"]);
+      requireValid(Object.values(m.pricing).every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0));
+    }
+    if (m.extraBody !== undefined) {
+      requireValid(isRecord(m.extraBody) && Buffer.byteLength(JSON.stringify(m.extraBody)) <= 8192);
+      safeObject(m.extraBody);
     }
   }
+}
+function mergeFields(current: ProviderRecord | AcpRecord, patch: ProviderConfigPatch | AcpProviderConfigPatch) {
+  const next: Record<string, unknown> = { ...current };
+  for (const [key, v] of Object.entries(patch)) {
+    if (["enabled", "requireApiKey", "useMaxCompletionTokens"].includes(key)) requireValid(typeof v === "boolean");
+    if (key === "format") requireValid(v === "openai" || v === "anthropic");
+    if (v === null) {
+      delete next[key];
+      continue;
+    }
+    if (["customHeaders", "modelApiKeys", "env", "modelMapping"].includes(key)) {
+      requireValid(isRecord(v));
+      safeObject(v);
+      const map: Record<string, string> = { ...(next[key] as Record<string, string>) };
+      for (const [name, val] of Object.entries(v)) {
+        field(name, 160);
+        if (key === "customHeaders") {
+          requireValid(
+            /^[A-Za-z0-9-]+$/.test(name) && !/^(host|content-length|transfer-encoding|connection)$/i.test(name),
+          );
+          for (const old of Object.keys(map)) if (old.toLowerCase() === name.toLowerCase()) delete map[old];
+        }
+        if (key === "env") requireValid(validKey(name) && !name.startsWith("VIDECY_"));
+        if (val === null) delete map[name];
+        else {
+          field(val, key === "env" ? 16384 : key === "modelMapping" ? 160 : 1024);
+          map[name] = key === "modelApiKeys" ? val.trim() : val;
+        }
+      }
+      requireValid(Object.keys(map).length <= (key === "customHeaders" ? 20 : 200));
+      next[key] = map;
+      continue;
+    }
+    if (
+      ["name", "description", "icon", "defaultModel", "apiKey", "command", "baseUrl", "linkedProviderId"].includes(key)
+    ) {
+      field(
+        v,
+        ({ name: 80, description: 240, icon: 8, defaultModel: 160, apiKey: 512 } as Record<string, number>)[key] ??
+          2048,
+      );
+      next[key] = v.trim();
+      continue;
+    }
+    next[key] = v;
+  }
   return next;
+}
+export function buildCloudflareGatewayUrl(c: CloudflareGatewayConfig) {
+  return "https://gateway.ai.cloudflare.com/v1/" + [c.accountId, c.gatewayId, c.providerSlug].join("/");
+}
+function providerPatch(current: ProviderRecord, patch: ProviderConfigPatch): ProviderRecord {
+  checkFields(patch, [
+    "name",
+    "description",
+    "icon",
+    "enabled",
+    "format",
+    "baseUrl",
+    "apiKey",
+    "defaultModel",
+    "requireApiKey",
+    "useMaxCompletionTokens",
+    "customHeaders",
+    "modelApiKeys",
+    "azure",
+    "cloudflare",
+    "models",
+  ]);
+  const next = mergeFields(current, patch) as ProviderRecord;
+  if (next.baseUrl !== undefined) {
+    const url = normalizeProviderBaseUrl(next.baseUrl);
+    requireValid(url);
+    next.baseUrl = url;
+  }
+  if (next.models !== undefined) validateModels(next.models);
+  const { azure, cloudflare } = next;
+  if (azure !== undefined) {
+    requireValid(!cloudflare && next.format !== "anthropic" && isRecord(azure));
+    checkFields(azure, ["apiVersion", "deployment"]);
+    field(azure.apiVersion, 64);
+    requireValid(/^[a-zA-Z0-9._-]+$/.test(azure.apiVersion));
+    if (azure.deployment !== undefined) {
+      field(azure.deployment, 128);
+      requireValid(!/^\.+$/.test(azure.deployment));
+    }
+  }
+  if (cloudflare !== undefined) {
+    requireValid(isRecord(cloudflare));
+    checkFields(cloudflare, ["accountId", "gatewayId", "providerSlug"]);
+    for (const v of [cloudflare.accountId, cloudflare.gatewayId, cloudflare.providerSlug])
+      requireValid(typeof v === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(v));
+  }
+  return next;
+}
+function acpPatch(current: AcpRecord, patch: AcpProviderConfigPatch) {
+  checkFields(patch, [
+    "name",
+    "description",
+    "enabled",
+    "command",
+    "args",
+    "env",
+    "secretKeys",
+    "defaultModel",
+    "linkedProviderId",
+    "modelMapping",
+  ]);
+  const next = mergeFields(current, patch) as AcpRecord;
+  if (next.args !== undefined)
+    requireValid(Array.isArray(next.args) && next.args.every((v) => typeof v === "string" && !v.includes("\0")));
+  if (next.secretKeys !== undefined)
+    requireValid(
+      Array.isArray(next.secretKeys) && next.secretKeys.every((k) => validKey(k) && !k.startsWith("VIDECY_")),
+    );
+  if (next.linkedProviderId) requireValid(/^api:[a-z0-9][a-z0-9_-]{0,47}$/.test(next.linkedProviderId));
+  return next;
+}
+// User-defined map keys are free text. Protocol field names and typed counters are not.
+function publicProviderFields<T>(value: T, values: readonly string[]): T {
+  return JSON.parse(
+    JSON.stringify(value, (field, item) => {
+      if (["modelApiKeyMasks", "customHeaders", "modelMapping", "env", "extraBody"].includes(field))
+        return snapshotToolInput(item, values);
+      return typeof item === "string" ? redactText(item, values) : item;
+    }),
+  );
+}
+export function publicModelSpec(spec: string, values: readonly string[], hasBackend: (id: string) => boolean) {
+  if (spec === "auto") return spec;
+  const { backendId, model } = parseNewChatModelSpec(spec);
+  if (!backendId) return spec;
+  const id = publicBackendId(backendId, values, hasBackend);
+  return model ? id + "::" + redactText(model, values) : id;
 }
 
 function promptFields({ name, title, description, content }: PromptInput): PromptInput {
@@ -163,11 +360,46 @@ export class SettingsManager {
   }
 
   private publicChat(chat: ChatSettings, hasBackend: (id: string) => boolean): ChatSettings {
-    const { backendId, model } = parseNewChatModelSpec(chat.newChatModel);
-    if (!backendId) return chat;
     const values = this.collectRedactionValues();
-    const id = publicBackendId(backendId, values, hasBackend);
-    return { ...chat, newChatModel: model ? id + "::" + redactText(model, values) : id };
+    const show = (v: string) => publicModelSpec(v, values, hasBackend);
+    return {
+      ...chat,
+      newChatModel: show(chat.newChatModel),
+      fallbackModels: chat.fallbackModels.map(show),
+      autoCompactSummaryModel: show(chat.autoCompactSummaryModel),
+    };
+  }
+  getModels() {
+    return this.read("models", SETTINGS_DEFAULTS.models, (v) => ({
+      ...SETTINGS_DEFAULTS.models,
+      ...validateModelsPatch(v),
+    }));
+  }
+  getMemory() {
+    return this.read("memory", SETTINGS_DEFAULTS.memory, (v) => ({
+      ...SETTINGS_DEFAULTS.memory,
+      ...validateMemoryPatch(v),
+    }));
+  }
+  private publicModels(hasBackend: (id: string) => boolean) {
+    const models = this.getModels(),
+      values = this.collectRedactionValues();
+    return {
+      ...models,
+      titleInstructions: redactText(models.titleInstructions, values),
+      toolModel: publicModelSpec(models.toolModel, values, hasBackend),
+      visionFallbackModel: publicModelSpec(models.visionFallbackModel, values, hasBackend),
+    };
+  }
+  private checkSpecs(specs: (string | undefined)[], hasBackend: (id: string) => boolean) {
+    const values = this.collectRedactionValues();
+    for (const spec of specs)
+      if (spec && spec !== "auto") {
+        const { backendId, model } = parseNewChatModelSpec(spec);
+        if (backendId && !hasBackend(backendId)) throw new SettingsError("后端未注册");
+        if (backendId && values.some((v) => backendId === v || model?.includes(v)))
+          throw new SettingsError("模型规格含有密钥");
+      }
   }
 
   getPublicSnapshot(hasBackend: (id: string) => boolean): PublicSettingsSnapshot {
@@ -176,6 +408,7 @@ export class SettingsManager {
       chat: this.publicChat(this.getChat(), hasBackend),
       ui: this.getUi(),
       security: this.getSecurity(),
+      models:this.publicModels(hasBackend),memory:this.getMemory(),acpProviders:this.listAcpProviders(),
       providers: this.listProviders(),
       prompts: this.listPrompts(),
       secrets: this.listSecrets(),
@@ -207,12 +440,7 @@ export class SettingsManager {
 
   updateChat(input: unknown, hasBackend: (id: string) => boolean) {
     const patch = validateChatPatch(input);
-    if (patch.newChatModel) {
-      const { backendId, model } = parseNewChatModelSpec(patch.newChatModel);
-      if (backendId && !hasBackend(backendId)) throw new SettingsError("后端未注册");
-      if (backendId && this.collectRedactionValues().some(value => backendId === value || model?.includes(value)))
-        throw new SettingsError("模型规格含有密钥");
-    }
+    this.checkSpecs([patch.newChatModel,patch.autoCompactSummaryModel,...patch.fallbackModels??[]],hasBackend);
     const next = { ...this.getChat(), ...patch };
     this.store.setSetting("settings:chat", next);
     return next;
@@ -230,13 +458,29 @@ export class SettingsManager {
     return next;
   }
 
-  updateNamespace(ns: string, patch: Record<string,unknown>, hasBackend: (id: string) => boolean) {
+  updateNamespace(ns: string, patch: Record<string, unknown>, hasBackend: (id: string) => boolean) {
     switch (ns) {
-      case "general": return this.publicGeneral(this.updateGeneral(patch, hasBackend), hasBackend);
-      case "chat": return this.publicChat(this.updateChat(patch, hasBackend), hasBackend);
-      case "ui": return this.updateUi(patch);
-      case "security": return this.updateSecurity(patch);
-      default: throw new SettingsError("未知设置分区");
+      case "models": {
+        const fields = validateModelsPatch(patch);
+        this.checkSpecs([fields.toolModel, fields.visionFallbackModel], hasBackend);
+        this.store.setSetting("settings:models", { ...this.getModels(), ...fields });
+        return this.publicModels(hasBackend);
+      }
+      case "memory": {
+        const next = { ...this.getMemory(), ...validateMemoryPatch(patch) };
+        this.store.setSetting("settings:memory", next);
+        return next;
+      }
+      case "general":
+        return this.publicGeneral(this.updateGeneral(patch, hasBackend), hasBackend);
+      case "chat":
+        return this.publicChat(this.updateChat(patch, hasBackend), hasBackend);
+      case "ui":
+        return this.updateUi(patch);
+      case "security":
+        return this.updateSecurity(patch);
+      default:
+        throw new SettingsError("未知设置分区");
     }
   }
 
@@ -252,7 +496,7 @@ export class SettingsManager {
       if (!Array.isArray(req.targets) || !req.targets.length) throw new SettingsError("缺少重置目标");
       targets = req.targets;
     }
-    const current = { general:this.getGeneral(), chat:this.getChat(), security:this.getSecurity(), ui:this.getUi() };
+    const current = { models:this.getModels(),memory:this.getMemory(),general:this.getGeneral(), chat:this.getChat(), security:this.getSecurity(), ui:this.getUi() };
     const reset = new Set<SettingsNamespace>();
     for (const target of targets) {
       if (!isRecord(target) || typeof target.namespace !== "string" || !Object.hasOwn(SETTINGS_DEFAULTS,target.namespace))
@@ -284,57 +528,191 @@ export class SettingsManager {
     };
   }
 
-  private readProviders(): Record<string, ProviderRecord> {
-    return this.read("providers", {}, (value) => {
+  private readProviders() {
+    return this.read<Record<string, ProviderRecord>>("providers", {}, (value) => {
       const result: Record<string, ProviderRecord> = {};
-      if (!isRecord(value)) return result;
-      for (const { id } of this.providers) {
-        const row = value[id];
-        if (isRecord(row) && typeof row.updatedAt === "number") {
-          result[id] = { ...providerPatch({}, row), updatedAt: row.updatedAt };
+      if (isRecord(value))
+        for (const [id, row] of Object.entries(value)) {
+          if (!isRecord(row) || typeof row.updatedAt !== "number" || !/^api:[a-z0-9][a-z0-9_-]{0,47}$/.test(id))
+            continue;
+          const { custom, updatedAt, ...rest } = row;
+          if (custom === true || this.providers.some((p) => p.id === id))
+            result[id] = providerPatch({ custom: custom === true, updatedAt }, rest);
         }
-      }
       return result;
     });
   }
-
+  private readAcp() {
+    return this.read<Record<string, AcpRecord>>("acp_providers", {}, (value) => {
+      const result: Record<string, AcpRecord> = {};
+      if (isRecord(value))
+        for (const [id, row] of Object.entries(value)) {
+          if (!isRecord(row) || typeof row.updatedAt !== "number" || !/^acp:[a-z0-9][a-z0-9_-]{0,47}$/.test(id))
+            continue;
+          const { custom, updatedAt, ...rest } = row;
+          if (custom === true || BUILTIN_ACP_PROVIDERS.some((p) => p.id === id))
+            result[id] = acpPatch({ custom: custom === true, updatedAt }, rest);
+        }
+      return result;
+    });
+  }
+  apiDescriptors(): ProviderDescriptor[] {
+    return [
+      ...this.providers,
+      ...Object.entries(this.readProviders())
+        .filter(([, r]) => r.custom)
+        .map(([id]) => ({
+          id,
+          name: id,
+          description: "",
+          defaultBaseUrl: "",
+          defaultModel: "",
+          apiKeyEnv: "",
+          baseUrlEnv: "",
+        })),
+    ];
+  }
   listProviders(): ProviderStatusView[] {
-    const records = this.readProviders();
-    const secrets = this.collectRedactionValues();
-    return this.providers.map((provider) => {
-      const row = records[provider.id];
-      const envUrl = normalizeProviderBaseUrl(process.env[provider.baseUrlEnv]);
-      const apiKey = row?.apiKey || process.env[provider.apiKeyEnv]?.trim();
+    const records = this.readProviders(),
+      values = this.collectRedactionValues();
+    return this.apiDescriptors().map((p) => {
+      const row = records[p.id] ?? {};
+      const { apiKey, modelApiKeys, customHeaders, custom, ...rest } = row;
+      const envUrl = normalizeProviderBaseUrl(process.env[p.baseUrlEnv]);
+      const key = apiKey || process.env[p.apiKeyEnv]?.trim();
+      const headers = Object.entries(customHeaders ?? {});
+      const view = {
+        ...p,
+        ...rest,
+        builtin: !custom,
+        enabled: row.enabled ?? true,
+        models: row.models ?? [],
+        requireApiKey: row.requireApiKey ?? true,
+        useMaxCompletionTokens: row.useMaxCompletionTokens ?? false,
+        baseUrl: row.cloudflare
+          ? buildCloudflareGatewayUrl(row.cloudflare)
+          : row.baseUrl || envUrl || p.defaultBaseUrl,
+        customHeaders: Object.fromEntries(
+          headers.map(([k, v]) => [k, SENSITIVE_PROVIDER_HEADER.test(k) ? maskApiKey(v) : v]),
+        ),
+        sensitiveHeaderNames: headers.map(([k]) => k).filter((k) => SENSITIVE_PROVIDER_HEADER.test(k)),
+        modelApiKeyMasks: Object.fromEntries(
+          Object.entries(modelApiKeys ?? {}).map(([k, v]) => [k, maskApiKey(v)]),
+        ),
+      };
       return {
-        ...provider,
-        baseUrl: redactText((row?.baseUrl || envUrl || provider.defaultBaseUrl).replace(/\/+$/, ""), secrets),
-        defaultModel: redactText(row?.defaultModel || provider.defaultModel, secrets),
-        baseUrlSource: row?.baseUrl ? "settings" : envUrl ? "env" : "default",
-        apiKeyConfigured: Boolean(apiKey),
-        apiKeySource: row?.apiKey ? "settings" : apiKey ? "env" : "none",
-        apiKeyMask: apiKey ? maskApiKey(apiKey) : null,
-        updatedAt: row?.updatedAt,
+        ...publicProviderFields(view, values),
+        id: publicBackendId(p.id, values, () => true),
+        format: row.format ?? "openai",
+        baseUrlSource: row.baseUrl || row.cloudflare ? "settings" : envUrl ? "env" : "default",
+        apiKeyConfigured: !!key,
+        apiKeySource: apiKey ? "settings" : key ? "env" : "none",
+        apiKeyMask: key ? maskApiKey(key) : null,
       };
     });
   }
-
-  resolveProviderOverride(providerId: string): ProviderRuntimeOverride | undefined {
-    const records = this.readProviders();
-    if (!Object.hasOwn(records, providerId)) return undefined;
-    const row = records[providerId];
-    const { updatedAt, ...override } = row;
-    return override;
+  resolveProviderOverride(id: string): ProviderRuntimeOverride | undefined {
+    const row = this.readProviders()[id];
+    if (!row) return;
+    const { updatedAt, custom, ...rest } = row;
+    return rest;
   }
-
-  updateProvider(providerId: string, patch: ProviderConfigPatch): ProviderStatusView {
-    if (!this.providers.some((p) => p.id === providerId)) throw new SettingsError("未知 Provider", 404);
-    checkFields(patch, ["baseUrl", "apiKey", "defaultModel"]);
-    const records = this.readProviders();
-    const next = providerPatch(records[providerId] ?? {}, patch);
-    if (Object.keys(next).length) records[providerId] = { ...next, updatedAt: Date.now() };
-    else delete records[providerId];
-    this.store.setSetting("settings:providers", records);
-    return this.listProviders().find((p) => p.id === providerId)!;
+  acpConfigs(): AcpProviderStatusView[] {
+    const records = this.readAcp();
+    const items: AcpProviderDescriptor[] = [
+      ...BUILTIN_ACP_PROVIDERS,
+      ...Object.entries(records)
+        .filter(([, r]) => r.custom)
+        .map(([id]) => ({ id, name: id, description: "", defaultArgs: [], defaultCommand: "" })),
+    ];
+    return items.map((p) => {
+      const row = records[p.id] ?? {};
+      const command = row.command ?? p.defaultCommand,
+        enabled = row.enabled ?? true;
+      return {
+        id: p.id,
+        name: row.name ?? p.name,
+        description: row.description ?? p.description,
+        builtin: !row.custom,
+        command,
+        args: row.args ?? p.defaultArgs,
+        env: row.env ?? {},
+        secretKeys: row.secretKeys ?? [],
+        modelMapping: row.modelMapping ?? {},
+        enabled,
+        linkedProviderId: row.linkedProviderId,
+        defaultModel: row.defaultModel ?? p.defaultModel,
+        updatedAt: row.updatedAt,
+        available: enabled && !!Bun.which(command),
+      };
+    });
+  }
+  listAcpProviders() {
+    const values = this.collectRedactionValues();
+    return this.acpConfigs().map((p) => ({
+      ...publicProviderFields(p, values),
+      id: publicBackendId(p.id, values, () => true),
+    }));
+  }
+  acpEnv(p: AcpProviderStatusView) {
+    const privateKeys = this.collectPrivateEnvKeys();
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env))
+      if (v && !privateKeys.has(k.toUpperCase()) && !SENSITIVE_PROVIDER_HEADER.test(k)) env[k] = v;
+    const secrets = this.readSecrets();
+    for (const k of p.secretKeys) {
+      const value = secrets[k]?.value ?? process.env[k];
+      if (!value) throw new SettingsError("指定的 ACP 密钥不存在");
+      env[k] = value;
+    }
+    if (p.linkedProviderId) {
+      const descriptor = this.apiDescriptors().find((a) => a.id === p.linkedProviderId);
+      if (!descriptor) throw new SettingsError("关联提供商不存在");
+      const config = this.resolveProviderOverride(descriptor.id);
+      if (config?.enabled === false) throw new SettingsError("关联提供商已停用");
+      const key = config?.apiKey || process.env[descriptor.apiKeyEnv];
+      const prefix = config?.format === "anthropic" ? "ANTHROPIC" : "OPENAI";
+      if (key) env[prefix + "_API_KEY"] = key;
+      env[prefix + "_BASE_URL"] = config?.cloudflare
+        ? buildCloudflareGatewayUrl(config.cloudflare)
+        : config?.baseUrl || process.env[descriptor.baseUrlEnv] || descriptor.defaultBaseUrl;
+    }
+    return { ...env, ...p.env };
+  }
+  updateProvider(id: string, patch: ProviderConfigPatch) {
+    this.changeProvider(id, patch, "update");
+    return this.listProviders().find((p) => p.id === id)!;
+  }
+  changeProvider(
+    id: string,
+    patch: ProviderConfigPatch | AcpProviderConfigPatch,
+    action: "create" | "update" | "delete",
+  ) {
+    const acp = id.startsWith("acp:");
+    const records = acp ? this.readAcp() : this.readProviders();
+    const builtin = (acp ? BUILTIN_ACP_PROVIDERS : this.providers).some((p) => p.id === id);
+    const exists = builtin || Object.hasOwn(records, id);
+    if (action === "create") {
+      requireValid(/^(api|acp):[a-z0-9][a-z0-9_-]{0,47}$/.test(id));
+      if (exists) throw new SettingsError("Provider 已存在", 409);
+      requireValid(Object.values(records).filter((r) => r.custom).length < (acp ? 30 : 50));
+    } else if (!exists) throw new SettingsError("未知 Provider", 404);
+    if (action === "delete") {
+      if (builtin) throw new SettingsError("内置提供商不可删除");
+      delete records[id];
+    } else {
+      const current = { ...records[id], custom: !builtin, updatedAt: Date.now() };
+      if (acp) {
+        const next = acpPatch(current as AcpRecord, patch);
+        requireValid(builtin || next.command);
+        records[id] = next;
+      } else {
+        const next = providerPatch(current as ProviderRecord, patch);
+        requireValid(builtin || next.baseUrl || next.cloudflare);
+        records[id] = next;
+      }
+    }
+    this.store.setSetting(acp ? "settings:acp_providers" : "settings:providers", records);
   }
 
   private publicPrompt(prompt: PromptTemplate, secrets: string[]): PromptTemplate {
@@ -428,30 +806,40 @@ export class SettingsManager {
   }
 
   collectPrivateEnvKeys(): Set<string> {
-    return new Set([...PRIVATE_PROVIDER_ENV_KEYS, ...this.providers.map(p => p.apiKeyEnv),
-      ...Object.keys(this.readSecrets())].map(key => key.toUpperCase()));
-  }
-
-  private secretValues(): Set<string> {
-    const values = new Set<string>();
-    for (const {value} of Object.values(this.readSecrets())) {
-      values.add(value);
-      if (value.trim()) values.add(value.trim());
-    }
-    return values;
+    return new Set(
+      [
+        ...PRIVATE_PROVIDER_ENV_KEYS,
+        ...this.providers.map((p) => p.apiKeyEnv),
+        ...Object.keys(this.readSecrets()),
+        ...Object.values(this.readAcp()).flatMap((p) => p.secretKeys ?? []),
+      ].map((key) => key.toUpperCase()),
+    );
   }
 
   collectRedactionValues(): string[] {
-    const values = this.secretValues();
-    for (const {apiKey} of Object.values(this.readProviders())) if (apiKey) values.add(apiKey);
-    const keys = this.collectPrivateEnvKeys();
-    for (const [key, value] of Object.entries(process.env)) {
-      if (value && keys.has(key.toUpperCase())) {
-        values.add(value);
-        if (value.trim()) values.add(value.trim());
+    const values = new Set<string>();
+    function add(value: string | undefined) {
+      if (!value) return;
+      values.add(value);
+      const trimmed = value.trim();
+      if (trimmed) values.add(trimmed);
+    }
+    for (const { value } of Object.values(this.readSecrets())) add(value);
+    for (const { apiKey, modelApiKeys, customHeaders } of Object.values(this.readProviders())) {
+      add(apiKey);
+      for (const value of Object.values(modelApiKeys ?? {})) add(value);
+      for (const [name, value] of Object.entries(customHeaders ?? {})) {
+        if (!SENSITIVE_PROVIDER_HEADER.test(name)) continue;
+        add(value);
+        if (/^\s*Bearer\s+/i.test(value)) add(value.replace(/^\s*Bearer\s+/i, ""));
       }
     }
-    return [...values].sort((a,b) => b.length - a.length);
+    for (const p of Object.values(this.readAcp()))
+      for (const [name, value] of Object.entries(p.env ?? {})) if (SENSITIVE_PROVIDER_HEADER.test(name)) add(value);
+    // Includes ACP secretKeys alongside built-in and settings-managed credentials.
+    const keys = this.collectPrivateEnvKeys();
+    for (const [key, value] of Object.entries(process.env)) if (keys.has(key.toUpperCase())) add(value);
+    return [...values].sort((a, b) => b.length - a.length);
   }
 
   listSecrets(): SecretMetadata[] {

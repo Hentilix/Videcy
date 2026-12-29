@@ -1,5 +1,6 @@
-import { contextHistory } from "../core/context";
-import { normalizeProviderBaseUrl } from "../core/settings";
+import { resolveToolsForRequest,contextHistory } from "../core/context";
+import { anthropicBody,anthropicDecoder } from "./api-anthropic";
+import { SENSITIVE_PROVIDER_HEADER,buildCloudflareGatewayUrl,normalizeProviderBaseUrl } from "../core/settings";
 import { createDeltaRedactor, omitImageData, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
 import type { ChatSettings, AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
@@ -9,6 +10,7 @@ export interface OpenAiCompatConfig extends ProviderDescriptor {
   kernel?: KernelView;
   getRedactionValues?: () => readonly string[];
   maxToolRounds?: number;
+  selectTools?:(req:RunRequest,prompt:string,signal:AbortSignal)=>Promise<string|undefined>;
 }
 
 type UserPart = {type:"text"; text:string} | {type:"image_url"; image_url:{url:string}};
@@ -20,7 +22,7 @@ function userMessage(text: string, attachments?: RunRequest["attachments"]): Ope
   return {role:"user",content};
 }
 
-type OpenAiMessage =
+export type OpenAiMessage =
   | { role: "system"; content: string }
   | { role: "user"; content: string | UserPart[] }
   | {
@@ -33,9 +35,9 @@ type OpenAiMessage =
         function: { name: string; arguments: string };
       }>;
     }
-  | { role: "tool"; tool_call_id: string; content: string };
+  | { role: "tool"; tool_call_id: string; content: string; isError?:boolean };
 
-interface StreamChunk {
+export interface StreamChunk {
   choices?: Array<{
     delta?: {
       content?: string;
@@ -50,6 +52,7 @@ interface StreamChunk {
     finish_reason?: string | null;
   }>;
   usage?: {
+    cache_write_tokens?:number;
     prompt_tokens?: number;
     completion_tokens?: number;
     prompt_tokens_details?: { cached_tokens?: number };
@@ -57,16 +60,100 @@ interface StreamChunk {
   };
 }
 
-export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBackend {
-  const resolveApiKey = (override?: ProviderRuntimeOverride) =>
-    override?.apiKey?.trim() || process.env[config.apiKeyEnv]?.trim() || "";
-  const resolveBaseUrl = (override?: ProviderRuntimeOverride) => {
-    const raw = override?.baseUrl || process.env[config.baseUrlEnv];
-    if (!raw?.trim()) return config.defaultBaseUrl.replace(/\/+$/, "");
-    const url = normalizeProviderBaseUrl(raw);
-    if (!url) throw new Error(`Invalid Base URL. Check Settings or ${config.baseUrlEnv}.`);
-    return url;
+export function apiTransport(
+  config: ProviderDescriptor,
+  override: ProviderRuntimeOverride = {},
+  model = override.defaultModel || config.defaultModel,
+) {
+  const anthropic = override.format === "anthropic";
+  const key =
+    override.modelApiKeys && Object.hasOwn(override.modelApiKeys, model)
+      ? override.modelApiKeys[model]
+      : override.apiKey || process.env[config.apiKeyEnv]?.trim() || "";
+  if (override.enabled === false) throw new Error("Provider disabled");
+  if (override.requireApiKey !== false && !key)
+    throw new Error(
+      "Configure " +
+        config.id +
+        " in Settings → Providers" +
+        (config.apiKeyEnv ? " or set " + config.apiKeyEnv : "") +
+        ".",
+    );
+  const raw = override.cloudflare
+    ? buildCloudflareGatewayUrl(override.cloudflare)
+    : override.baseUrl || process.env[config.baseUrlEnv] || config.defaultBaseUrl;
+  const url = normalizeProviderBaseUrl(raw);
+  if (!url) throw new Error("Invalid Base URL. Check Settings or " + config.baseUrlEnv + ".");
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...override.customHeaders };
+  const { azure } = override;
+  if (anthropic) headers["anthropic-version"] = "2023-06-01";
+  if (key) {
+    if (azure) headers["api-key"] = key;
+    else if (anthropic) headers["x-api-key"] = key;
+    else headers.Authorization = "Bearer " + key;
+  }
+  const root = azure
+    ? url.replace(/\/(openai|v1)$/, "") + "/openai"
+    : anthropic && !url.endsWith("/v1")
+      ? url + "/v1"
+      : url;
+  const query = azure ? "?api-version=" + azure.apiVersion : "";
+  const chat = azure
+    ? "/deployments/" + encodeURIComponent(azure.deployment || model) + "/chat/completions"
+    : anthropic
+      ? "/messages"
+      : "/chat/completions";
+  return {
+    key,
+    headers,
+    anthropic,
+    chatUrl: root + chat + query,
+    modelsUrl: root + "/models" + query,
+    tagsUrl: url.replace(/\/v1$/, "") + "/api/tags",
   };
+}
+
+export async function fetchProviderModels(
+  provider: ProviderDescriptor,
+  config: ProviderRuntimeOverride,
+  signal: AbortSignal,
+) {
+  const { headers, modelsUrl, tagsUrl } = apiTransport(provider, config);
+  const request = (url: string) => fetch(url, { headers, signal, redirect: "error" });
+  let res = await request(modelsUrl);
+  if (res.status === 404 && config.requireApiKey === false) {
+    await res.body?.cancel();
+    res = await request(tagsUrl);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("HTTP " + res.status);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > 2097152) {
+      await reader.cancel();
+      throw new Error("模型列表超过 2 MiB");
+    }
+    chunks.push(value);
+  }
+  const text = Buffer.concat(chunks).toString();
+  if (!res.ok) throw Object.assign(new Error("HTTP " + res.status + ": " + text), { status: res.status });
+  const data = JSON.parse(text);
+  const list: unknown[] = data.data ?? data.models;
+  if (!Array.isArray(list)) throw new Error("无效的模型列表");
+  return [
+    ...new Set(
+      list
+        .map((item: any) => item?.id ?? item?.name ?? item?.model)
+        .filter((v): v is string => typeof v === "string" && !!v.trim() && v.length <= 160 && !/[\x00-\x1f]/.test(v)),
+    ),
+  ];
+}
+
+export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBackend {
   const maxToolRounds =
     typeof config.maxToolRounds === "number" && Number.isFinite(config.maxToolRounds) && config.maxToolRounds >= 0
       ? Math.floor(config.maxToolRounds)
@@ -80,20 +167,28 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
     get defaultModel() {
       return config.resolveOverride?.()?.defaultModel?.trim() || config.defaultModel;
     },
+    get models(){return config.resolveOverride?.()?.models?.filter(m=>m.enabled).map(m=>m.id)},
     available() {
-      return resolveApiKey(config.resolveOverride?.()).length > 0;
+      const o=config.resolveOverride?.();
+      return o?.enabled!==false&&(o?.requireApiKey===false||!!(o?.apiKey||process.env[config.apiKeyEnv]?.trim()||Object.keys(o?.modelApiKeys??{}).length));
     },
     async run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void> {
       const override = config.resolveOverride?.();
-      const apiKey = resolveApiKey(override);
-      if (!apiKey) {
-        throw new Error(`Configure ${config.name} in Settings → Providers or set ${config.apiKeyEnv}.`);
-      }
-
+      const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
+      const options = override?.models?.find((m) => m.id === model);
+      if (options?.enabled === false) throw new Error("Model disabled");
+      const { key: apiKey, headers, chatUrl, anthropic } = apiTransport(config, override, model);
       const tokenCount = (value: unknown) =>
-        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && String(value) !== apiKey
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && !secrets.has(String(value))
           ? value : undefined;
-      const secrets = new Set([apiKey]);
+      const secrets = new Set(apiKey ? [apiKey] : []);
+      for (const key of [override?.apiKey, ...Object.values(override?.modelApiKeys ?? {})]) if (key) secrets.add(key);
+      for (const [name, value] of Object.entries(override?.customHeaders ?? {}))
+        if (SENSITIVE_PROVIDER_HEADER.test(name)) {
+          secrets.add(value);
+          const token = value.replace(/^Bearer\s+/i, "").trim();
+          if (token) secrets.add(token);
+        }
       const refresh = () => {
         const values = config.getRedactionValues?.() ??
           config.kernel?.getService<SecretsService>("secrets")?.getRedactionValues() ?? [];
@@ -117,8 +212,6 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           throw error;
         }
       };
-      const baseUrl = resolveBaseUrl(override);
-      const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const messages: OpenAiMessage[] = [
         ...(req.systemPrompt.trim() ? [{ role: "system" as const, content: req.systemPrompt.trim() }] : []),
         ...contextHistory(req.backendId, req.history).map((m): OpenAiMessage =>
@@ -126,6 +219,23 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         userMessage(req.prompt,req.attachments),
       ];
 
+      const utility = req.sessionId.startsWith("utility:");
+      const optimizing = req.sessionId.startsWith("optimize:") || utility;
+      const prefs = config.resolveChatSettings?.();
+      const chat = optimizing ? undefined : prefs;
+      const stream = (utility ? prefs : chat)?.streamResponse ?? true;
+      const allowTools = !optimizing && options?.capabilities?.tools !== false;
+      // In all mode a tool may install more tools during this very turn.
+      const selected = !allowTools
+        ? []
+        : !chat || chat.defaultToolSelection === "all"
+          ? undefined
+          : await resolveToolsForRequest(
+              config.kernel?.listTools() ?? [],
+              chat,
+              req,
+              config.selectTools ? (prompt, signal) => config.selectTools!(req, prompt, signal) : undefined,
+            );
       for (let round = 0; ; round++) {
         if (req.signal.aborted) {
           emit({ type: "done", finishReason: "aborted" });
@@ -148,17 +258,27 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           }
         }
 
-        const optimizing = req.sessionId.startsWith("optimize:");
-        const chat = optimizing ? undefined : config.resolveChatSettings?.();
-        const stream = chat?.streamResponse ?? true;
-        const availableTools = optimizing ? [] : config.kernel?.listTools() ?? [];
+        const availableTools = selected ?? config.kernel?.listTools() ?? [];
+        const extra = { ...options?.extraBody };
+        for (const k of [
+          "tools",
+          "tool_choice",
+          "max_tokens",
+          "max_completion_tokens",
+          "reasoning_effort",
+          "system",
+          "thinking",
+          "output_config",
+        ])
+          delete extra[k];
+        const max = options?.maxOutputTokens ?? chat?.maxTokens;
         const requestBody: Record<string, unknown> = {
-          model,
+          ...extra,model,
           messages,
           stream,
           ...(chat?.temperature != null && { temperature: chat.temperature }),
-          ...(chat?.maxTokens != null && { max_tokens: chat.maxTokens }),
-          ...(req.reasoningEffort && { reasoning_effort: req.reasoningEffort }),
+          ...(max != null && { [override?.useMaxCompletionTokens?"max_completion_tokens":"max_tokens"]: max }),
+          ...(options?.capabilities?.reasoning!==false && req.reasoningEffort && { reasoning_effort: req.reasoningEffort }),
         };
         if (availableTools.length > 0) {
           requestBody.tools = availableTools.map((t) => ({
@@ -182,13 +302,11 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
 
         let response: Response;
         try {
-          response = await fetch(`${baseUrl}/chat/completions`, {
+          response = await fetch(chatUrl, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify(requestBody),
+            headers,
+            redirect: "error",
+            body: JSON.stringify(anthropic ? anthropicBody(requestBody, messages) : requestBody),
             signal: req.signal,
           });
         } catch (err) {
@@ -200,7 +318,8 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         }
 
         if (!response.ok || !response.body) {
-          const errBody = await response.text().catch(() => "");
+          const errBody = await response.text();
+          refresh();
           throw new Error(`HTTP ${response.status}: ${redact(omitImageData(errBody)).slice(0, 300)}`);
         }
 
@@ -245,20 +364,38 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             finishReason = choice.finish_reason;
           }
           if (chunk?.usage) {
-            const inputTokens = tokenCount(chunk.usage.prompt_tokens);
+            const rawInput = tokenCount(chunk.usage.prompt_tokens);
+            const cacheWriteTokens=tokenCount(chunk.usage.cache_write_tokens);
             const outputTokens = tokenCount(chunk.usage.completion_tokens);
             const cachedInputTokens = tokenCount(chunk.usage.prompt_tokens_details?.cached_tokens)
               ?? tokenCount(chunk.usage.prompt_cache_hit_tokens);
-            if (inputTokens !== undefined || outputTokens !== undefined || cachedInputTokens !== undefined) {
-              emit({ type: "usage", inputTokens, outputTokens, cachedInputTokens, contextTokens: inputTokens });
+            const inputTokens =
+              anthropic && rawInput !== undefined ? tokenCount(rawInput + (cachedInputTokens ?? 0)) : rawInput;
+            if (
+              cacheWriteTokens !== undefined ||
+              inputTokens !== undefined ||
+              outputTokens !== undefined ||
+              cachedInputTokens !== undefined
+            ) {
+              emit({
+                type: "usage",
+                inputTokens,
+                outputTokens,
+                cachedInputTokens,
+                ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
+                ...(options?.contextWindow && { contextWindow: options.contextWindow }),
+                contextTokens: inputTokens,
+              });
             }
           }
         };
 
+        const decode=anthropicDecoder(processChunk);
         const processLine = (rawLine: string): boolean => {
           const line = rawLine.trim();
           if (!line.startsWith("data:")) return false;
           const payload = line.slice(5).trim();
+          if (!payload) return false;
           if (payload === "[DONE]") {
             sawDone = true;
             return true;
@@ -270,6 +407,10 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             if (err instanceof SyntaxError) return false; // Ignore non-JSON keep-alives.
             throw err;
           }
+          if (anthropic) {
+            sawDone = decode(chunk);
+            return sawDone;
+          }
           processChunk(chunk);
           return false;
         };
@@ -277,10 +418,13 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         try {
           if (!stream) {
             const result = await response.json();
+            if(anthropic)decode(result,true);
+            else {
             const choice = result?.choices?.[0];
             if (!choice?.message || typeof choice.message !== "object" || Array.isArray(choice.message))
               throw new Error("Invalid chat completion message");
             processChunk({choices:[{delta:choice.message, finish_reason:choice.finish_reason}], usage:result.usage});
+            }
           }
           while (reader && !sawDone) {
             const { done, value } = await reader.read();
@@ -301,6 +445,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
               if (processLine(line)) break;
             }
           }
+          if(anthropic&&stream&&!sawDone)throw new Error("Incomplete Messages stream");
         } catch (err) {
           if (req.signal.aborted) {
             emit({ type: "done", finishReason: "aborted" });
@@ -308,9 +453,9 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           }
           throw safeError(err);
         } finally {
-          if (reader && sawDone) {
-            await reader.cancel().catch(() => {});
-          }
+          // An error frame may terminate decoding while the upstream connection stays open.
+          // Cleanup failures must not replace the protocol error.
+          if (reader) await reader.cancel().catch(() => {});
           reader?.releaseLock();
         }
 
@@ -338,6 +483,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         }
 
         if (optimizing) throw new Error("提示词优化不能调用工具");
+        if((chat?.defaultToolSelection==="none"||options?.capabilities?.tools===false||chat?.defaultToolSelection==="auto"||anthropic)&&pendingToolCalls.some(tc=>!availableTools.some(t=>t.name===tc.name)))throw new Error("Tool not selected");
         if (round >= maxToolRounds) {
           emit({ type: "error", message: `Exceeded max tool rounds (${maxToolRounds})` });
           emit({ type: "done", finishReason: "max_tool_rounds" });
@@ -400,7 +546,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             output,
             isError: result.isError === true,
           });
-          messages.push({ role: "tool", tool_call_id: tc.id, content: output });
+          messages.push({ role: "tool", tool_call_id: tc.id, content: output,...(anthropic&&{isError:result.isError}) });
 
           if (req.signal.aborted) {
             emit({ type: "done", finishReason: "aborted" });

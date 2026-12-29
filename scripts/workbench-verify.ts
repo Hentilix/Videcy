@@ -2775,6 +2775,30 @@ try {
     get('[data-settings-tab="' + name + '"]').click();
     await wait(() => document.querySelector('.settings-body[data-section="' + name + '"]'), "settings " + name);
   };
+  const singleDialog=()=>assert.equal(all('[role="dialog"][aria-modal="true"]').length,1);
+  async function drill(id="api:deepseek"){
+    const selector='[data-open-provider="'+id+'"]';
+    await wait(()=>document.querySelector(selector),"provider list");
+    get(selector).click();
+    await wait(()=>document.querySelector('[data-provider="'+id+'"]'),"drill "+id);
+    singleDialog();
+  }
+  async function backLevel(){
+    key(modal,"Escape");
+    await wait(()=>!document.querySelector("[data-breadcrumb]"),"back to list");
+    singleDialog();
+  }
+  async function confirmAction(name:string){
+    action(name);
+    await wait(()=>document.querySelector(".inline-confirm"),"confirm "+name);
+    singleDialog();
+    get('.inline-confirm [data-action="confirm-reset"]').click();
+  }
+  async function addHook(){
+    action("add-hook");
+    await wait(()=>document.querySelector('.settings-body [name="promptText"]'),"hook editor");
+    singleDialog();
+  }
   const saved = () => !document.querySelector('.settings-body[aria-busy="true"]');
   const action = (name: string) => get('.settings-body [data-action="' + name + '"]').click();
   let root = mount();
@@ -2788,7 +2812,7 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 10);
+    assert.equal(all("[data-settings-tab]").length, 11);
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
     await fill(search,"温度");
@@ -2869,6 +2893,17 @@ try {
     console.log("PASS · R19 settings entry points, modal order, keybindings, appearance race and default backend");
 
     await tab("providers");
+    await fill('[data-action="provider-search"]',"deepseek");
+    assert.ok(!document.querySelector('[data-open-provider="api:openai"]'));
+    await fill('[data-action="provider-search"]',"");
+    assert.ok(document.querySelector('[data-open-provider="api:openai"]'));
+    for(const kind of ["api","acp"]){
+      action("new-"+kind);
+      await wait(()=>document.querySelector('[data-provider="new-'+kind+'"]'),"new provider");
+      singleDialog();
+      await backLevel();
+    }
+    await drill();
     const deepseek = '[data-provider="api:deepseek"] ';
     const keyField = deepseek + 'input[name="apiKey"]';
     const available = () => get('#backend-select option[value="api:deepseek"]').textContent?.startsWith("●");
@@ -2888,8 +2923,15 @@ try {
       () => get<HTMLInputElement>(deepseek + 'input[name="baseUrl"]').value !== view.baseUrl && saved(),
       "reset URL",
     );
+    const defaultUrl = initial.providers.find((p: { id: string }) => p.id === "api:deepseek").baseUrl;
+    assert.equal(get<HTMLInputElement>(deepseek + 'input[name="baseUrl"]').value, defaultUrl);
+    await fill(deepseek + 'input[name="defaultModel"]', "r19-after-reset");
+    action("save-provider");
+    const storedProvider = () => settingsApp.store.getSetting<any>("settings:providers")["api:deepseek"];
+    await wait(() => saved() && storedProvider().defaultModel === "r19-after-reset", "save after URL reset");
+    assert.equal(storedProvider().baseUrl, undefined);
     assert.ok(available());
-    action("clear-key");
+    await confirmAction("clear-key");
     await wait(() => saved() && !available(), "provider cleared");
 
     await tab("secrets");
@@ -2935,16 +2977,17 @@ try {
       action("pin-memory");
       await wait(() => saved() && settingsApp.store.getMemory(memory.id)?.pinned === pinned,"toggle memory pin");
     }
-    action("delete-memory");
+    await confirmAction("delete-memory");
     await wait(() => saved() && !document.querySelector("[data-memory]") && settingsApp.store.countMemories()===0,"delete memory");
 
     await tab("hooks");
+    await addHook();
     await fill(field("name"),"R21 prompt");
     await fill(field("promptText"),"readonly test");
     action("save-hook");
     await wait(() => saved() && document.querySelector("[data-hook]"),"create hook");
     action("edit-hook");
-    await wait(() => get<HTMLInputElement>(field("name")).value==="R21 prompt","edit hook");
+    await wait(() => document.querySelector<HTMLInputElement>(field("name"))?.value==="R21 prompt","edit hook");
     await fill(field("name"),"Edited prompt");
     action("save-hook");
     await wait(() => saved() && get("[data-hook]").textContent?.includes("Edited prompt"),"update hook");
@@ -2954,8 +2997,9 @@ try {
     }
     action("test-hook");
     await wait(() => saved() && get("[data-hook-logs]").textContent?.includes("readonly test"),"test disabled injection");
-    action("delete-hook");
+    await confirmAction("delete-hook");
     await wait(() => saved() && !document.querySelector("[data-hook]"),"delete injection");
+    await addHook();
     await fill(field("name"),"R21 command");
     choose(field("event"),"after_run");
     await wait(() => document.querySelector(field("command")),"switch to command");
@@ -2964,7 +3008,7 @@ try {
     action("save-hook");
     await wait(() => saved() && document.querySelector("[data-hook]"),"create command");
     action("edit-hook");
-    await wait(() => get<HTMLInputElement>(field("name")).value === "R21 command","edit command");
+    await wait(() => document.querySelector<HTMLInputElement>(field("name"))?.value === "R21 command","edit command");
     assert.ok(get<HTMLTextAreaElement>(field("command")).value.includes("[REDACTED]"));
     await fill(field("name"),"Renamed command");
     action("save-hook");
@@ -2974,7 +3018,7 @@ try {
     await wait(() => saved() && get("[data-hook-logs]").textContent?.includes("[REDACTED]"),"redacted test log");
     assert.ok(!get(".settings-body").textContent?.includes(credentials[1]!));
     assert.equal(settingsApp.store.listHookLogs()[0]?.status,"ok");
-    action("delete-hook");
+    await confirmAction("delete-hook");
     await wait(() => saved() && !document.querySelector("[data-hook]") && !settingsApp.store.countHooks(),"delete command");
     console.log("PASS · R21 Memory CRUD, search, pin, Hooks editing, toggling, testing and redacted logs");
     await tab("secrets");
@@ -3134,11 +3178,13 @@ try {
     console.log("PASS · R19 shortcut and modal serialize theme PUTs before SQLite writes");
 
     async function reopen(section: string) {
+      if(document.querySelector("[data-breadcrumb]"))await backLevel();
       key(modal, "Escape");
       await wait(() => !document.querySelector(modal), "close during " + section);
       get(".settings-toggle").click();
       await wait(() => document.querySelector(modal), "reopen during " + section);
       await tab(section);
+      if(section==="providers")await drill();
     }
 
     const font = '.settings-body select[name="fontSize"]';
@@ -3193,6 +3239,7 @@ try {
     console.log("PASS · R19 failed optimistic shortcut restores the previous successful theme");
 
     await tab("providers");
+    await drill();
     const baseField = deepseek + 'input[name="baseUrl"]';
     const saveButton = deepseek + '[data-action="save-provider"]';
     const address = "https://new-address.invalid/v1";
@@ -3227,6 +3274,7 @@ try {
       intercept = settingsFetch;
       await tab(section);
       if (section === "providers") {
+        await drill();
         await fill(keyField, credentials[0]!);
         action("save-provider");
         await wait(() => saved() && available(), "configure before delayed clear");
@@ -3247,14 +3295,18 @@ try {
       let issued = 0;
       for (const name of ["older", "newer"]) {
         if (section === "providers") {
-          if (name === "older") action("clear-key");
+          if (name === "older") await confirmAction("clear-key");
           else {
             for (const actionName of ["save-provider", "reset-url", "clear-key"]) {
               const button = get<HTMLButtonElement>(deepseek + '[data-action="' + actionName + '"]');
               assert.ok(button.disabled, "pending provider " + actionName + " must stay locked after reopening");
               button.click();
             }
+            await backLevel();
+            await drill("api:openai");
             assert.ok(!get<HTMLButtonElement>('[data-provider="api:openai"] [data-action="save-provider"]').disabled);
+            await backLevel();
+            await drill();
             issued = writes;
             release.resolve();
             await wait(() => !get<HTMLButtonElement>(deepseek + '[data-action="save-provider"]').disabled,
@@ -3321,6 +3373,7 @@ try {
       };
       await tab(section);
       await wait(saved, "load " + section);
+      if(!memory)await addHook();
       await fill(field(memory ? "title" : "name"),"Delayed R21");
       await fill(field(memory ? "content" : "promptText"),"new data");
       action(memory ? "save-memory" : "save-hook");
@@ -3346,17 +3399,17 @@ try {
       await wait(() => all(card).length === 1, "read previous toggle state");
       action(memory ? "edit-memory" : "edit-hook");
       const label = memory ? "title" : "name";
-      await wait(() => get<HTMLInputElement>(field(label)).value === "Delayed R21", "start editing stale record");
+      await wait(() => document.querySelector<HTMLInputElement>(field(label))?.value === "Delayed R21", "start editing stale record");
       await fill(field(label), "Renamed R21");
       releaseToggle.resolve();
-      await wait(() => saved() && get(card).textContent?.includes(memory ? "取消置顶" : "启用"), "confirm toggle");
+      await wait(() => saved() && get(card).textContent?.includes(memory ? "取消置顶" : "当前状态 · 未启用"), "confirm toggle");
       action(memory ? "save-memory" : "save-hook");
       await wait(() => saved() && get(card).textContent?.includes("Renamed R21"), "save edited field only");
       assert.deepEqual(patches[1], {[label]:"Renamed R21"});
       if (memory) assert.equal(settingsApp.store.listMemories()[0]!.pinned, true);
       else assert.equal(settingsApp.store.listHooks()[0]!.enabled, false);
       console.log("PASS · R21 " + section + " edits preserve a toggle from the previous dialog");
-      action(memory ? "delete-memory" : "delete-hook");
+      await confirmAction(memory ? "delete-memory" : "delete-hook");
       await wait(() => saved() && !document.querySelector(card),"clean up delayed " + section);
       console.log("PASS · R21 " + section + " write refreshes reopened settings");
     }
@@ -3386,6 +3439,122 @@ try {
       assert.equal(get<HTMLSelectElement>('.settings-body select[name="fontSize"]').value, "lg");
     }
     console.log("PASS · R19 failed settings load retries on open and supports explicit retry after 503");
+    await tab("providers");
+    await drill();
+    for(const name of ["p2-alpha","p2-beta"]){
+      await fill(field("manualModel"),name);
+      action("add-model");
+      await wait(()=>document.querySelector('[data-model="'+name+'"]'),"add model");
+    }
+    await fill(field("modelSearch"),"beta");
+    assert.equal(all("[data-model]").length,1);
+    const selected=()=>get<HTMLInputElement>('[data-model="p2-beta"] input').checked;
+    action("invert-models");
+    await wait(()=>!selected(),"invert filtered models");
+    action("select-models");
+    await wait(selected,"select all filtered models");
+    const check=get<HTMLInputElement>('[data-model="p2-beta"] input');
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"checked")!.set!.call(check,false);
+    check.dispatchEvent(new window.Event("click",{bubbles:true}));
+    await wait(()=>!selected(),"toggle single model");
+    await fill(field("modelSearch"),"");
+    action("save-models");
+    await wait(()=>saved()&&settingsApp.kernel.getBackend("api:deepseek")?.models?.length===1,"save enabled models");
+    assert.deepEqual(settingsApp.kernel.getBackend("api:deepseek")?.models,["p2-alpha"]);
+    action("model-options");
+    await wait(()=>document.querySelector("[data-model-options]"),"third level");
+    singleDialog();
+    key(modal,"Escape");
+    await wait(()=>document.querySelector(deepseek.trim()),"back to provider");
+    singleDialog();
+    await backLevel();
+    const usageSession=settingsApp.store.createSession({cwd:process.cwd(),backendId:"api:deepseek"});
+    settingsApp.store.appendMessage({sessionId:usageSession.id,role:"assistant",content:"usage",backendId:"api:deepseek",model:"p2-alpha",meta:{usage:{inputTokens:1000}}});
+    await tab("usage");
+    await wait(()=>all(".usage-panel svg").length===2,"usage charts");
+    assert.ok(document.querySelector(".usage-panel svg rect"));
+    action("price-model");
+    await wait(()=>document.querySelector('[data-model-options="p2-alpha"]'),"pricing link");
+    singleDialog();
+    const pricing = {inputPerMillion: 2, outputPerMillion: 8, cacheReadPerMillion: 0.5, cacheWritePerMillion: 3};
+    for (const [name, rate] of Object.entries(pricing)) await fill(field(name), String(rate));
+    action("save-model");
+    await wait(()=>saved()&&document.querySelector(deepseek.trim()),"model saved");
+    assert.deepEqual(storedProvider().models.find((m: {id: string}) => m.id === "p2-alpha").pricing, pricing);
+    action("select-models");
+    await wait(selected, "re-enable second model after pricing");
+    action("save-models");
+    await wait(() => saved() && settingsApp.kernel.getBackend("api:deepseek")?.models?.length === 2, "resave model list");
+    assert.deepEqual(storedProvider().models.map((m: {id: string}) => m.id), ["p2-alpha", "p2-beta"]);
+    assert.deepEqual(storedProvider().models[0].pricing, pricing);
+    assert.ok(available());
+    const catalog = Array.from({length:201}, (_, i) => ({id:(i < 197 ? "batch-" : "remote-")+i}));
+    intercept = (url, init) => url.endsWith("/models")
+      ? Promise.resolve(Response.json({data:catalog})) : settingsFetch(url,init);
+    action("fetch-models");
+    await wait(() => saved() && !!document.querySelector('[data-model="remote-200"]'), "large catalog");
+    await fill(field("modelSearch"), "remote-200");
+    action("select-models");
+    await wait(() => get<HTMLInputElement>('[data-model="remote-200"] input').checked, "select last remote model");
+    action("save-models");
+    await wait(() => saved() && (storedProvider().models.length === 3 || !!document.querySelector('.settings-body [role="alert"]')), "save selection");
+    assert.deepEqual(storedProvider().models.map((m: {id:string}) => m.id), ["p2-alpha","p2-beta","remote-200"]);
+    assert.deepEqual(storedProvider().models[0].pricing, pricing);
+    console.log("PASS · Phase 2 large catalog persists only selected candidates, preserving configured models");
+    action("fetch-models");
+    await wait(() => saved() && !!document.querySelector('[data-model="batch-196"]'), "refetch catalog");
+    await fill(field("modelSearch"), "batch-");
+    assert.equal(all("[data-model]").length, 197);
+    action("select-models");
+    await wait(() => get<HTMLInputElement>('[data-model="batch-196"] input').checked, "select batch");
+    action("save-models");
+    await wait(() => saved() && storedProvider().models.length === 200, "fill model capacity");
+    const fullModels = storedProvider().models;
+    action("fetch-models");
+    await wait(() => saved() && !!document.querySelector('[data-model="remote-199"]'), "fetch at capacity");
+    await fill(field("modelSearch"), "p2-beta");
+    action("invert-models");
+    await wait(() => !selected(), "disable configured model");
+    await fill(field("modelSearch"), "remote-199");
+    action("select-models");
+    await wait(() => get<HTMLInputElement>('[data-model="remote-199"] input').checked, "choose replacement");
+    action("save-models");
+    await wait(() => saved() && !!document.querySelector('.settings-body [role="alert"]')?.textContent?.includes("200"),
+      "disabled configurations still consume capacity");
+    assert.deepEqual(storedProvider().models, fullModels);
+    await fill(field("modelSearch"), "p2-beta");
+    const removeModel = '[data-model="p2-beta"] [data-action="remove-model"]';
+    get(removeModel).click();
+    await wait(() => !!document.querySelector(".inline-confirm"), "confirm model removal");
+    singleDialog();
+    key(modal, "Escape");
+    await wait(() => !document.querySelector(".inline-confirm"), "cancel model removal");
+    assert.equal(selected(), false);
+    await confirmAction("remove-model");
+    await wait(() => !document.querySelector('[data-model="p2-beta"]'), "remove from draft");
+    assert.deepEqual(storedProvider().models, fullModels);
+    action("save-models");
+    await wait(() => saved() && storedProvider().models.at(-1)?.id === "remote-199", "replace at capacity");
+    assert.deepEqual(storedProvider().models, [
+      ...fullModels.filter((m: {id:string}) => m.id !== "p2-beta"), {id:"remote-199",enabled:true},
+    ]);
+    assert.equal(storedProvider().models.length, 200);
+    assert.deepEqual(storedProvider().models[0].pricing, pricing);
+    intercept = settingsFetch;
+    console.log("PASS · Phase 2 replace a configured model at capacity without losing metadata or pricing");
+    await tab("usage");
+    await wait(()=>document.querySelector(".usage-panel")?.textContent?.includes("$0.002"),"historical pricing");
+    await tab("memory");
+    action("clear-memories");
+    await wait(()=>document.querySelector(".inline-confirm"),"clear scope confirmation");
+    singleDialog();
+    key(modal,"Escape");
+    await wait(()=>!document.querySelector(".inline-confirm"),"cancel scope clear");
+    singleDialog();
+    await tab("providers");
+    action("open-plugins");
+    await wait(()=>!document.querySelector(modal)&&document.querySelector(".plugin-card"),"Plugin Studio from settings");
+    console.log("PASS · Phase 2 provider filtering, bulk model controls, single dialog drill-down, pricing and usage SVG, Plugin Studio");
   } finally {
     gate.resolve();
     root.unmount();

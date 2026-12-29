@@ -1,3 +1,8 @@
+import {publicBackendId} from "./settings";
+import {parseNewChatModelSpec} from "./settings-schema";
+import {buildSessionContext,estimateTokens} from "./context";
+import type {SessionRecord,CompactSessionOptions,UnifiedEvent} from "./types";
+import type {SettingsManager} from "./settings";
 import { createDeltaRedactor, omitImageData, redactText, redactToolFields, snapshotToolInput } from "./redaction";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { HookRunner } from "./hooks";
@@ -32,7 +37,23 @@ export type SubmitRunResult =
   | { kind: "steered"; item: QueuedTurn; queue: QueuedTurn[]; cancelledRunId: string | null }
   | SubmitError;
 
+async function checkAvailability(probe: boolean | Promise<boolean> | undefined, signal: AbortSignal) {
+  const stop = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const interrupted = Promise.withResolvers<false>();
+  const finish = () => interrupted.resolve(false);
+  if (stop.aborted) finish();
+  else stop.addEventListener("abort", finish, {once:true});
+  try {
+    const available = await Promise.race([probe, interrupted.promise]);
+    signal.throwIfAborted();
+    return available;
+  } finally {
+    stop.removeEventListener("abort", finish);
+  }
+}
+
 interface ActiveRun {
+  hasBackend: (id: string) => boolean;
   summary: ActiveRunSummary;
   abortController: AbortController;
   events: RunStreamEvent[];
@@ -55,7 +76,7 @@ function broadcast(run: ActiveRun, event: RunStreamEvent) {
   if (event.type === "error" || event.type === "status") event = {...event,message:omitImageData(event.message)};
   if (event.type === "status") run.summary.statusLine = event.message;
   if (event.type === "source") {
-    event = {...event,backendId:redactText(event.backendId,run.secrets),
+    event = {...event,backendId:publicBackendId(event.backendId, [...run.secrets], run.hasBackend),
       model:event.model && redactText(event.model,run.secrets)};
     run.summary.backendId = event.backendId;
     run.summary.model = event.model;
@@ -69,9 +90,9 @@ function broadcast(run: ActiveRun, event: RunStreamEvent) {
   for (const subscriber of run.subscribers) subscriber.send(event);
 }
 
-export function redactQueue(queue: QueuedTurn[], values: readonly string[]) {
+export function redactQueue(queue: QueuedTurn[], values: readonly string[], hasBackend: (id: string) => boolean) {
   return queue.map(item => !values.length && !item.attachments ? {...item} : ({
-    ...item, backendId:redactText(item.backendId,values), prompt:redactText(item.prompt,values),
+    ...item, backendId:publicBackendId(item.backendId, values, hasBackend), prompt:redactText(item.prompt,values),
     model:item.model && redactText(item.model,values),
     ...(item.attachments && {attachments:item.attachments.map(({id,name,mimeType,size}) => ({
       id:redactText(id,values), name:redactText(name,values), mimeType, size,
@@ -80,7 +101,7 @@ export function redactQueue(queue: QueuedTurn[], values: readonly string[]) {
 }
 
 // Replay and live deltas share a buffer per subscriber. A secret may span their boundary.
-function subscriberOutput(secrets: Set<string>, send: (data: Uint8Array) => void) {
+function subscriberOutput({secrets, hasBackend}: ActiveRun, send: (data: Uint8Array) => void) {
   const deltas = createDeltaRedactor(secrets,(type,text)=>send(encode({type,text})));
   function write(event: RunStreamEvent) {
     if (!secrets.size) return send(encode(event));
@@ -88,7 +109,7 @@ function subscriberOutput(secrets: Set<string>, send: (data: Uint8Array) => void
     switch (event.type) {
       case "user_message":
       case "assistant_message":
-        send(encode({...event,message:redactMessage(event.message,values)}));
+        send(encode({...event,message:redactMessage(event.message,values,hasBackend)}));
         break;
       case "text_delta":
       case "thinking_delta":
@@ -103,7 +124,7 @@ function subscriberOutput(secrets: Set<string>, send: (data: Uint8Array) => void
         send(encode(redactToolFields(event,values)));
         break;
       case "source":
-        send(encode({...event,backendId:redactText(event.backendId,values),
+        send(encode({...event,backendId:publicBackendId(event.backendId, values, hasBackend),
           model:event.model && redactText(event.model,values)}));
         break;
       case "done":
@@ -122,7 +143,7 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
   let detach: () => void;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const output = subscriberOutput(run.secrets,data=>controller.enqueue(data));
+      const output = subscriberOutput(run,data=>controller.enqueue(data));
       const subscriber = {
         send: output.write,
         close: () => {
@@ -146,13 +167,14 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
 }
 
 export class RunManager {
-  private readonly turnContext = new AsyncLocalStorage<{sessionId: string; userMessageId: string; active: boolean}>();
+  private readonly turnContext = new AsyncLocalStorage<{sessionId: string; userMessageId: string; active: boolean;signal:AbortSignal}>();
 
   getActiveTurnContext() {
     const turn = this.turnContext.getStore();
     return turn?.active ? turn : undefined;
   }
 
+  private readonly hasBackend = (id: string) => !!this.kernel.getBackend(id);
   private readonly activeRuns = new Map<string, ActiveRun>();
   // The FIFO also reserves the session between turns, without retaining a finished run.
   private readonly queues = new Map<string, PendingTurn[]>();
@@ -166,6 +188,10 @@ export class RunManager {
   constructor(private readonly kernel: VidecyKernel, private readonly store: SessionStore,
     private readonly options: {
       getRedactionValues?: () => readonly string[];
+      settings?:SettingsManager;
+      updateTitle?:(session:SessionRecord)=>void;
+      runUtilityTurn?:(spec:string,session:SessionRecord,system:string,prompt:string,signal:AbortSignal,attachments?:ImageAttachment[])=>Promise<string>;
+      compact?:(session:SessionRecord,opts:CompactSessionOptions,signal:AbortSignal,automatic:boolean)=>Promise<ReturnType<SessionStore["compactSession"]>>;
       hookRunner?: Pick<HookRunner,"runBeforeRun"|"trigger"|"waitForSession">;
     } = {}) {}
 
@@ -200,12 +226,12 @@ export class RunManager {
     const values = this.options.getRedactionValues?.() ?? [];
     const activeRun = run ? { ...run.summary } : null;
     if (activeRun && values.length) {
-      activeRun.backendId = redactText(activeRun.backendId,values);
+      activeRun.backendId = publicBackendId(activeRun.backendId, values, this.hasBackend);
       activeRun.statusLine = redactText(activeRun.statusLine,values);
       if (activeRun.model) activeRun.model = redactText(activeRun.model,values);
     }
     const queue = this.queues.get(sessionId) ?? [];
-    return {sessionId, running:!!run, activeRun, queue:redactQueue(queue,values)};
+    return {sessionId, running:!!run, activeRun, queue:redactQueue(queue,values,this.hasBackend)};
   }
 
   private validate(input: RunSubmitInput) {
@@ -243,7 +269,7 @@ export class RunManager {
       return { status: 400, error: "Invalid model" } as const;
     }
     const backendId = input.backendId === undefined ? session.backendId : input.backendId;
-    if (typeof backendId !== "string" || redactText(backendId,values) !== backendId)
+    if (typeof backendId !== "string" || publicBackendId(backendId,values,this.hasBackend) !== backendId)
       return {status:400,error:"无效的 backendId 或包含密钥"} as const;
     if (!this.kernel.getBackend(backendId)) return { status: 400, error: "后端已卸载" } as const;
     const preset = this.kernel.listPresets().find(p => p.id === input.presetId);
@@ -302,7 +328,7 @@ export class RunManager {
   }
 
   private queueUpdated(sessionId: string, items: QueuedTurn[]) {
-    const queue = redactQueue(items,this.options.getRedactionValues?.() ?? []);
+    const queue = redactQueue(items,this.options.getRedactionValues?.() ?? [],this.hasBackend);
     this.emit("queue:updated", { sessionId, queue });
     return queue;
   }
@@ -336,6 +362,7 @@ export class RunManager {
     const start = { runId: crypto.randomUUID(), sessionId, backendId, model, presetId, startedAt: Date.now() };
     const done = Promise.withResolvers<void>();
     const run: ActiveRun = {
+      hasBackend: this.hasBackend,
       summary: { ...start, cancelling: false, statusLine: "" },
       abortController: new AbortController(), events: [], subscribers: new Set(),
       secrets:new Set(), getRedactionValues:this.options.getRedactionValues,
@@ -352,6 +379,7 @@ export class RunManager {
     const { signal } = run.abortController;
     let error: string | undefined;
     let finishReason: string | undefined;
+    let autoCompactedThisTurn=false;
     try {
       for (let round = 0; round <= MAX_KEEP_WORKING_ROUNDS; round++) {
         const validated = this.validate(item);
@@ -366,6 +394,32 @@ export class RunManager {
         if (backendId !== session.backendId || model !== session.model) {
           this.store.updateSession(sessionId, { backendId, model });
         }
+        const { settings, compact, runUtilityTurn } = this.options;
+        const chat = settings?.getChat(),
+          models = settings?.getModels();
+        const primaryModel = preset?.model ?? model ?? this.kernel.getBackend(backendId)?.defaultModel;
+        const modelConfig = settings?.resolveProviderOverride(backendId)?.models?.find((m) => m.id === primaryModel);
+        if (chat?.autoCompactEnabled && !autoCompactedThisTurn && compact && !/^\/compact\b/.test(prompt)) {
+          const snapshot = buildSessionContext({
+            messages: this.store.listMessages(sessionId),
+            sessionId,
+            backendId,
+            systemPrompt: preset?.instructions ?? "",
+            hasBeforeRunHooks: false,
+          });
+          const anchor = snapshot.lastContextAnchor;
+          const limit = modelConfig?.contextWindow ?? anchor?.contextWindow;
+          const projected =
+            (anchor?.projectedContextTokens ?? snapshot.estimatedTokens) +
+            estimateTokens(prompt) +
+            256 * (attachments?.length ?? 0);
+          if (limit && limit > 0 && (100 * projected) / limit >= chat.autoCompactThreshold) {
+            autoCompactedThisTurn = true;
+            const result = await compact(session, {}, signal, true);
+            if (result.kind === "compacted")
+              await this.options.hookRunner?.trigger("after_compact", { sessionId, workspacePath: session.cwd });
+          }
+        }
         const history = resolveCompactedHistory(this.store.listMessages(sessionId));
         refreshSecrets(run);
         const effectiveModel = preset?.model ?? model;
@@ -379,41 +433,145 @@ export class RunManager {
         }
         if (message) broadcast(run, { type: "user_message", message });
         const {hookRunner,getRedactionValues} = this.options;
-        const ctx = {sessionId,workspacePath:session.cwd};
+        const ctx = {sessionId,workspacePath:session.cwd,prompt};
         const extra = hookRunner && await hookRunner.runBeforeRun({...ctx,signal});
         if (signal.aborted) {
           finishReason = "aborted";
           broadcast(run, {type:"done",finishReason});
           return;
         }
-        const memories = session.isolated ? [] : this.store.listMemories();
+        const memory=settings?.getMemory();
+        const memories = session.isolated||memory&&(!memory.enabled||!memory.autoRetrieve) ? [] : this.store.listMemories();
         const values = getRedactionValues?.() ?? [];
-        const safeHistory = values.length ? history.map(m=>redactMessage(m,values)) : history;
-        const {systemPrompt} = resolveSessionSystemPrompt({systemPrompt:preset?.instructions ?? "",query:prompt,
-          workspacePath:session.cwd,isolated:session.isolated,memories,redactionValues:values});
-        const injected = extra && redactText(extra.injectedPrompt,values);
+        let safeHistory = values.length ? history.map((m) => redactMessage(m, values)) : history;
+        let input = prompt,
+          images = attachments;
+        if (modelConfig?.capabilities?.vision === false && models?.visionFallbackModel && runUtilityTurn) {
+          safeHistory = safeHistory.map((m) =>
+            m.meta?.attachments ? { ...m, meta: { ...m.meta, attachments: undefined } } : m,
+          );
+          if (attachments?.length) {
+            const description = await runUtilityTurn(
+              models.visionFallbackModel,
+              session,
+              "描述所附图片，保留文字与细节。",
+              prompt,
+              signal,
+              attachments,
+            );
+            input += "\n<image_descriptions>\n" + description + "\n</image_descriptions>";
+            images = undefined;
+          }
+        }
+        const { systemPrompt } = resolveSessionSystemPrompt({
+          systemPrompt: preset?.instructions ?? "",
+          query: prompt,
+          workspacePath: session.cwd,
+          isolated: session.isolated,
+          memories,
+          memoryMaxItems: memory?.maxRetrievedMemories,
+          memoryBudgetChars: memory?.maxChars,
+          redactionValues: values,
+        });
+        const injected = extra && redactText(extra.injectedPrompt, values);
         let sawError = false;
         let doneReason: string | undefined;
-        const result = await this.kernel.runTurn({
-          sessionId, prompt, attachments, reasoningEffort:item.reasoningEffort, history:safeHistory, branch: session.branch, presetId: preset?.id,
-          systemPrompt: [systemPrompt,injected,session.keepWorking && "若已全部完成，请在回复最后单独一行写 DONE。"].filter(Boolean).join("\n\n"), cwd: session.cwd,
-          backendId, model: effectiveModel && redactText(effectiveModel,values), signal,
-        }, event => {
-          if (event.type === "error") sawError = true;
-          if (event.type === "done") {
-            doneReason = event.finishReason;
-            if (session.keepWorking) return;
+        const backups = [...(chat?.fallbackModels ?? [])];
+        let target = backendId,
+          chosen = effectiveModel;
+        let result: Awaited<ReturnType<VidecyKernel["runTurn"]>>;
+        let fallbackFrom: string | undefined;
+        const switchBackend = () => {
+          signal.throwIfAborted();
+          const next = parseNewChatModelSpec(backups.shift()!);
+          fallbackFrom = backendId;
+          target = next.backendId!;
+          chosen = next.model;
+          broadcast(run, { type: "status", message: "切换至备用模型 " + target + (chosen ? " · " + chosen : "") });
+        };
+        for (;;) {
+          signal.throwIfAborted();
+          if (
+            chat?.fallbackModels.length &&
+            !prompt.startsWith("/") &&
+            !(await checkAvailability(this.kernel.getBackend(target)?.available(), signal))
+          ) {
+            if (!backups.length) throw new Error("后端不可用 " + target);
+            switchBackend();
+            continue;
           }
-          broadcast(run, event);
-        }, message && /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
-          const turn = {sessionId, userMessageId: message.id, active: true};
-          try {
-            await this.turnContext.run(turn, invoke);
-          } finally {
-            // Callbacks spawned by a hook inherit ALS even after the hook has returned.
-            turn.active = false;
+          signal.throwIfAborted();
+          let visible = false;
+          const pending: UnifiedEvent[] = [];
+          result = await this.kernel.runTurn(
+            {
+              sessionId,
+              prompt: input,
+              attachments: images,
+              reasoningEffort: item.reasoningEffort,
+              history: safeHistory,
+              branch: session.branch,
+              presetId: preset?.id,
+              systemPrompt: [
+                systemPrompt,
+                injected,
+                session.keepWorking && "若已全部完成，请在回复最后单独一行写 DONE。",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              cwd: session.cwd,
+              backendId: target,
+              model: chosen && redactText(chosen, values),
+              signal,
+            },
+            (event) => {
+              if (["text_delta", "thinking_delta", "tool_call", "tool_result"].includes(event.type)) visible = true;
+              if (backups.length && !visible && (event.type === "error" || event.type === "done")) {
+                pending.push(event);
+                return;
+              }
+              if (event.type === "error") sawError = true;
+              if (event.type === "done") {
+                doneReason = event.finishReason;
+                if (session.keepWorking) return;
+              }
+              broadcast(run, event);
+            },
+            message && /^\/compact(?:\s|$)/i.test(prompt)
+              ? async (invoke) => {
+                  const turn = { sessionId, userMessageId: message.id, active: true, signal };
+                  try {
+                    await this.turnContext.run(turn, invoke);
+                  } finally {
+                    // Callbacks spawned by a hook inherit ALS even after the hook has returned.
+                    turn.active = false;
+                  }
+                }
+              : undefined,
+          );
+          const status = result.error?.match(/^HTTP (\d{3})\b/i)?.[1];
+          const retry = status
+            ? status === "429" || status.startsWith("5")
+            : result.error &&
+              /unavailable|not registered|disabled|^Configure |network|fetch failed|unable to connect|ECONN|ETIMEDOUT|ENOTFOUND|socket|不可用/i.test(
+                result.error,
+              );
+          if (!backups.length || visible || !retry || signal.aborted || result.finishReason === "aborted") {
+            if (signal.aborted && pending.length) broadcast(run, { type: "done", finishReason: "aborted" });
+            else
+              for (const event of pending) {
+                if (event.type === "error") sawError = true;
+                if (event.type === "done") {
+                  doneReason = event.finishReason;
+                  if (session.keepWorking) continue;
+                }
+                broadcast(run, event);
+              }
+            break;
           }
-        } : undefined);
+          switchBackend();
+        }
+
         // A hook or a tool may have registered a secret since the source event.
         refreshSecrets(run);
         const latest = [...run.secrets];
@@ -425,10 +583,13 @@ export class RunManager {
         const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
         if (assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
           const reply = this.store.appendMessage({
-            sessionId, role: "assistant", content: assistantText, backendId: redactText(result.backendId,latest),
-            model: result.model && redactText(result.model,latest), meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
+            sessionId, role: "assistant", content: assistantText, backendId: publicBackendId(result.backendId, latest, this.hasBackend),
+            model: result.model && redactText(result.model,latest), meta: {
+              ...(fallbackFrom && {fallbackFrom:publicBackendId(fallbackFrom, latest, this.hasBackend)}),
+              presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
           });
           broadcast(run, { type: "assistant_message", message: reply });
+          if(models?.autoUpdateTitle&&!error&&!signal.aborted&&round===0&&history.some(m=>m.role==="assistant"))this.options.updateTitle?.(session);
         }
         if (hookRunner) {
           await hookRunner.waitForSession(sessionId);
@@ -446,6 +607,7 @@ export class RunManager {
       }
 
     } catch (cause) {
+      if(signal.aborted){finishReason="aborted";broadcast(run,{type:"done",finishReason});return}
       error = redactText(omitImageData(cause instanceof Error ? cause.message : String(cause)),run.secrets);
       finishReason = "error";
       broadcast(run, { type: "error", message: error });
@@ -457,7 +619,7 @@ export class RunManager {
       if (!queue.length) this.queues.delete(sessionId);
       for (const subscriber of run.subscribers) subscriber.close();
       this.emit("run:end", {
-        sessionId, runId, backendId: run.summary.backendId, durationMs: Date.now() - startedAt,
+        sessionId, runId, backendId: publicBackendId(run.summary.backendId, [...run.secrets], this.hasBackend), durationMs: Date.now() - startedAt,
         error, finishReason, aborted: signal.aborted,
       });
       if (this.queues.get(sessionId) === queue) {
