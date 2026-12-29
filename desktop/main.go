@@ -11,6 +11,36 @@ import (
 	"github.com/egoist/mygo"
 )
 
+const desktopPreloadScript = `(() => {
+  const w = window.mygo && window.mygo.window;
+  if (!w || window.__VIDECY_DESKTOP__) return;
+  Object.defineProperty(window, "__VIDECY_DESKTOP__", {
+    value: Object.freeze({
+      minimize: () => w.minimize(),
+      toggleMaximize: () => w.toggleMaximize(),
+      close: () => w.close(),
+    }),
+    configurable: true,
+  });
+})();`
+
+func desktopWindowOptions(url string) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title:             "Videcy",
+		URL:               url,
+		Width:             1360,
+		Height:            860,
+		MinWidth:          960,
+		MinHeight:         640,
+		TitleBarStyle:     mygo.TitleBarHidden,
+		HideWindowButtons: true,
+		Page: mygo.PageOptions{
+			TrustedOrigins: []string{url},
+			PreloadScript:  desktopPreloadScript,
+		},
+	}
+}
+
 func fatalStartup(msg string) {
 	log.Printf("videcy-desktop: %s", msg)
 	showErrorDialog("Videcy 启动失败", msg)
@@ -61,14 +91,7 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "Videcy",
-			URL:       daemon.URL(),
-			Width:     1360,
-			Height:    860,
-			MinWidth:  960,
-			MinHeight: 640,
-		})
+		win := mygo.NewWindow(desktopWindowOptions(daemon.URL()))
 
 		menu := mygo.NewMenu([]*mygo.MenuItem{
 			{

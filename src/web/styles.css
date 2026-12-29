@@ -1626,6 +1626,8 @@ svg { flex:none; }
 :where(.topbar,.sidebar,.composer,.outline-panel,.git-editor) button:not(.btn):hover:enabled { background:var(--surface-hover);color:var(--text); }
 .sidebar { display:flex;flex-direction:column;background:var(--surface-sidebar);padding:0 10px;min-height:0;overflow:hidden; }
 .sidebar-tools,.topbar,.sidebar footer { display:flex;align-items:center;color:var(--muted);height:44px;flex:none;gap:3px; }
+.topbar,.sidebar-tools { --app-region:drag;user-select:none; }
+.topbar :is(button,.toolbar,.floating-menu),.sidebar-tools button { --app-region:no-drag; }
 .sidebar-tools [data-action="search"],.sidebar footer .board-toggle { margin-left:auto; }
 .sidebar footer { height:48px; }
 .sidebar .device { white-space:nowrap;min-height:34px;margin:8px 2px 16px;padding:6px 9px;gap:8px;background:var(--surface-hover);color:var(--text); }
@@ -1661,8 +1663,8 @@ svg { flex:none; }
 .breadcrumb { flex:1;display:flex;gap:8px;min-width:0;font-size:13px;align-items:center;overflow:hidden; }
 .breadcrumb strong { color:var(--text);font-weight:550; }
 .breadcrumb span { max-width:45%; }
-.toolbar,.toolbar>div,.toolbar span { display:flex;align-items:center;flex:none; }
-.toolbar button { width:28px;height:28px; }
+.toolbar,.toolbar>div,.toolbar span,.topbar>[data-toolbar-item="window-controls"] { display:flex;align-items:center;flex:none; }
+.toolbar button,.topbar>[data-toolbar-item="window-controls"] button { width:28px;height:28px; }
 .toolbar span { font-size:12px;padding:0 6px;height:28px;gap:4px; }
 .toolbar>div+div { margin-left:12px; }
 .toolbar>div:first-child::after { content:"";height:16px;width:1px;background:var(--border-strong);margin-left:12px; }

@@ -140,6 +140,27 @@ export function TopBar({
     else if (document.fullscreenElement) await document.exitFullscreen();
     else await document.documentElement.requestFullscreen();
   }
+  const windowControls = (
+    <div data-toolbar-item="window-controls">
+      <button
+        disabled={!desktop}
+        title={desktop ? "最小化" : "由系统窗口栏控制"}
+        onClick={() => void Promise.resolve(desktop?.minimize()).catch(reportError)}
+      >
+        <Icon name="min" />
+      </button>
+      <button title={desktop ? "最大化或还原" : "切换全屏"} onClick={() => void maximize().catch(reportError)}>
+        <Icon name="max" />
+      </button>
+      <button
+        disabled={!desktop}
+        title={desktop ? "关闭" : "由系统窗口栏控制"}
+        onClick={() => void Promise.resolve(desktop?.close()).catch(reportError)}
+      >
+        <Icon name="close" />
+      </button>
+    </div>
+  );
   return (
     <header ref={ref} className="topbar">
       {collapsed && (
@@ -152,9 +173,12 @@ export function TopBar({
         <strong title={s?.title}>{s?.title ?? "新建聊天"}</strong>
       </div>
       {hidden ? (
-        <button data-action="restore-toolbar" onClick={() => visibility(false)}>
-          显示工具栏
-        </button>
+        <>
+          <button data-action="restore-toolbar" onClick={() => visibility(false)}>
+            显示工具栏
+          </button>
+          {desktop && windowControls}
+        </>
       ) : (
         <div className="toolbar">
           <div>{items.filter((k) => Object.keys(labels).indexOf(k) < 5).map((k) => itemButton(k))}</div>
@@ -164,25 +188,7 @@ export function TopBar({
               <Icon name="more" />
             </button>
           </div>
-          <div data-toolbar-item="window-controls">
-            <button
-              disabled={!desktop}
-              title={desktop ? "最小化" : "由系统窗口栏控制"}
-              onClick={() => desktop?.minimize()}
-            >
-              <Icon name="min" />
-            </button>
-            <button title={desktop ? "最大化或还原" : "切换全屏"} onClick={() => void maximize().catch(reportError)}>
-              <Icon name="max" />
-            </button>
-            <button
-              disabled={!desktop}
-              title={desktop ? "关闭" : "由系统窗口栏控制"}
-              onClick={() => desktop?.close()}
-            >
-              <Icon name="close" />
-            </button>
-          </div>
+          {windowControls}
         </div>
       )}
       <div

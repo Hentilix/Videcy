@@ -3993,3 +3993,42 @@ try {
     intercept=undefined;
   }
 }
+
+// Desktop window controls must remain usable with the toolbar hidden.
+{
+  const { TopBar } = await import("../src/web/TopBar");
+  const errors: unknown[] = [];
+  const controls = '[data-toolbar-item="window-controls"]';
+  const root = createRoot(document.getElementById("root")!);
+  window.__VIDECY_DESKTOP__ = {
+    minimize: async () => { throw new Error("minimize"); },
+    toggleMaximize: async () => { throw new Error("toggleMaximize"); },
+    close: async () => { throw new Error("close"); },
+  };
+  try {
+    root.render(createElement(TopBar, {
+      session: null, count: 0, locked: false, collapsed: false, panel: "none",
+      toggleSidebar() {}, setPanel() {}, patch() {}, actions: null, extras: null,
+      reportError: error => errors.push(error),
+    }));
+    await wait(() => document.querySelector(".toolbar > " + controls), "desktop toolbar");
+    buttons("隐藏工具栏")[0].click();
+    await wait(() => document.querySelector("[data-action=restore-toolbar]"), "desktop hide");
+    assert.equal(document.querySelector(".toolbar"), null);
+    const actions = all(".topbar > [data-action=restore-toolbar] + " + controls + " button");
+    assert.equal(actions.length, 3);
+    for (const [index, button] of actions.entries()) {
+      button.click();
+      await wait(() => errors.length === index + 1, "desktop bridge error: " + button.title);
+    }
+    assert.deepEqual(errors.map(e => (e as Error).message), ["minimize", "toggleMaximize", "close"]);
+    get("[data-action=restore-toolbar]").click();
+    await wait(() => document.querySelector(".toolbar > " + controls), "desktop restore");
+    assert.equal(all(controls).length, 1);
+    console.log("PASS · desktop window controls persist and report bridge failures");
+  } finally {
+    root.unmount();
+    delete window.__VIDECY_DESKTOP__;
+    persistent.delete("videcy:toolbar-hidden");
+  }
+}
