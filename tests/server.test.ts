@@ -2229,3 +2229,234 @@ test("runtime compaction exemption cannot escape the /compact beforeRun hook", a
     expect(app.store.listMessages(id).map(m=>m.role)).toEqual(["user","assistant","user","assistant"]);
   } finally { await app.close(); }
 });
+
+test("workbench options, bounded continuation and ephemeral optimization", async () => {
+  const {app,calls} = await fixture();
+  try {
+    expect((await (await app.fetch(new Request("http://localhost/api/health"))).json() as any).hostname).toBe(require("node:os").hostname());
+    const {id} = app.store.createSession({cwd:process.cwd(), backendId:"test:a"});
+    const patch = (body:unknown) => api(app,id,body,"PATCH");
+    for (const body of [{isolated:1},{keepWorking:null},{reasoningEffort:"max"}]) expect((await patch(body)).status).toBe(400);
+    const options = {isolated:true,keepWorking:true,reasoningEffort:"high"};
+    expect((await patch(options)).status).toBe(200);
+    expect(app.store.getSession(id)).toMatchObject(options);
+    const optimize = (prompt:string,backendId?:string)=>pluginRequest(app,"prompts/optimize",{sessionId:id,prompt,backendId},"POST");
+    for (const p of [" ","x".repeat(16001)]) expect((await optimize(p)).status).toBe(400);
+    expect(await (await optimize("draft","local:harness")).json()).toMatchObject({mode:"local-heuristic",optimized:expect.stringContaining("draft")});
+    expect(await (await optimize("draft")).json()).toMatchObject({mode:"model",optimized:expect.stringContaining("draft")});
+    expect(app.store.listMessages(id)).toEqual([]);
+    calls.length=0;
+    const remaining: number[] = [];
+    const starts: string[] = [];
+    const offStart = app.runManager.on("run:start", event => starts.push(event.runId));
+    const offProgress = app.runManager.on("run:progress", event => {
+      if (event.sessionId === id && event.runId === starts[0]) remaining.push(event.remainingRounds);
+    });
+    const stream=await (await api(app,id+"/run",{prompt:"go"})).text();
+    offProgress();
+    offStart();
+    expect(starts).toHaveLength(1);
+    expect(remaining).toEqual([3, 2, 1, 0]);
+    expect(stream.match(/"type":"done"/g)).toHaveLength(1);
+    expect(stream.match(/"type":"user_message"/g)).toHaveLength(1);
+    expect([...stream.matchAll(/"remainingRounds":(\d)/g)].map(m=>m[1])).toEqual(["3","2","1","0"]);
+    expect(calls.length).toBe(4);
+    expect(calls.every(c=>c.reasoningEffort==="high")).toBe(true);
+    await patch({reasoningEffort:null});
+    // test:a prefixes the prompt with "reply ", so put the marker on its own line.
+    await (await api(app,id+"/run",{prompt:"finished\nDONE"})).text();
+    expect(calls.length).toBe(5);
+    expect(calls.at(-1)?.reasoningEffort).toBeUndefined();
+  } finally { await app.close(); }
+});
+
+test("only disabling continuation can patch a busy session",async()=>{
+  const {app,id,run,started,release}=await controlledRuns();
+  try {
+    await api(app,id,{keepWorking:true},"PATCH");
+    const stream=await run("work");
+    await started;
+    expect((await api(app,id,{keepWorking:false,title:"x"},"PATCH")).status).toBe(409);
+    expect((await api(app,id,{keepWorking:false},"PATCH")).status).toBe(200);
+    release.resolve();
+    await stream.text();
+    expect(app.store.listMessages(id)).toHaveLength(2);
+  } finally {release.resolve();await app.close();}
+});
+
+test("optimization respects cancellation and redacts input, output and errors without history",async()=>{
+  const {app,calls}=await fixture();
+  const secret=crypto.randomUUID();
+  const started=Promise.withResolvers<AbortSignal>();
+  try {
+    const {id}=app.store.createSession({cwd:process.cwd(),backendId:"test:a"});
+    expect((await pluginRequest(app,"settings/secrets/OPTIMIZER",{value:secret})).status).toBe(200);
+    await app.kernel.mountPlugin({name:"test:optimizer",setup(ctx){
+      ctx.registerBackend({id:"test:optimize",kind:"local",description:"",name:"Test",available:()=>true,
+        async run(req,emit){
+          if(req.prompt==="abort"){
+            started.resolve(req.signal);
+            await new Promise<void>(resolve=>req.signal.addEventListener("abort",()=>resolve(),{once:true}));
+          }else if(req.prompt==="fail")throw Error("error "+secret);
+          else{
+            emit({type:"text_delta",text:"rewrite "+secret.slice(0,9)});
+            emit({type:"text_delta",text:secret.slice(9)});
+          }
+        }});
+    }});
+    const optimize=(prompt:string,signal?:AbortSignal,backendId="test:optimize")=>app.fetch(new Request("http://localhost/api/prompts/optimize",{
+      method:"POST",body:JSON.stringify({sessionId:id,prompt,backendId}),signal,
+    }));
+    const echo=await optimize("prompt "+secret,undefined,"test:a");
+    expect(echo.status).toBe(200);
+    expect(calls[0].history).toEqual([]);
+    expect(calls[0].prompt).not.toContain(secret);
+    for(const prompt of ["output","fail"]){
+      const response=await optimize(prompt);
+      expect(response.status).toBe(prompt==="fail"?502:200);
+      expect(await response.text()).not.toContain(secret);
+    }
+    const cancel=new AbortController();
+    const response=optimize("abort",cancel.signal);
+    const signal=await started.promise;
+    cancel.abort();
+    expect((await response).status).toBe(499);
+    expect(signal.aborted).toBe(true);
+    expect(app.store.listMessages(id)).toHaveLength(0);
+  }finally{await app.close()}
+});
+
+test("continuation stops on provider error and explicit abort",async()=>{
+  const {app,id,started,run,release}=await controlledRuns();
+  try {
+    await api(app,id,{keepWorking:true},"PATCH");
+    const stream=await run("stop");
+    await started;
+    app.runManager.cancel(id);
+    await stream.text();
+    expect(app.store.listMessages(id).filter(m=>m.role==="user")).toHaveLength(1);
+    let attempts=0;
+    await app.kernel.mountPlugin({name:"test:error",setup(ctx){
+      ctx.registerBackend({id:"test:error",kind:"local",description:"",name:"Test",available:()=>true,
+        async run(req,emit){
+          attempts++;
+          emit({type:"text_delta",text:"partial"});
+          emit({type:"error",message:"failed"});
+          emit({type:"done",finishReason:"error"});
+        }});
+    }});
+    await (await run("failed",{backendId:"test:error"})).text();
+    expect(attempts).toBe(1);
+  }finally{release.resolve();await app.close()}
+});
+
+for (const message of ["", "backend failed"]) {
+  test(`continuation stops after a partial reply and Error(${JSON.stringify(message)})`, async () => {
+    const { app } = await fixture();
+    let attempts = 0;
+    try {
+      await app.kernel.mountPlugin({ name: "test:throw", setup(ctx) {
+        ctx.registerBackend({
+          id: "test:throw", kind: "local", description: "", name: "Throw", available: () => true,
+          async run(_req, emit) {
+            attempts++;
+            emit({ type: "text_delta", text: "partial" });
+            throw message ? new Error(message) : new Error();
+          },
+        });
+      }});
+      const { id } = app.store.createSession({ cwd: process.cwd(), backendId: "test:throw" });
+      expect((await api(app, id, { keepWorking: true }, "PATCH")).status).toBe(200);
+      const events = frames(await (await api(app, id + "/run", { prompt: "go" })).text());
+      expect(attempts).toBe(1);
+      expect(events.filter(e => e.type === "error")).toEqual([{ type: "error", message }]);
+      expect(events.filter(e => e.type === "done")).toEqual([{ type: "done", finishReason: "error" }]);
+      expect(events.at(-1)?.type).toBe("done");
+      expect(app.store.listMessages(id).at(-1)).toMatchObject({ content: "partial", meta: { finishReason: "error" } });
+    } finally {
+      await app.close();
+    }
+  });
+}
+
+test("continuation ignores DONE in prose and stops on a standalone final DONE line", async () => {
+  const { app } = await fixture();
+  const replies = ["尚未完成，下一步会输出 DONE 标记。", "DONE\n还需检查", "检查完毕。\r\n  DONE！  \n"];
+  let attempts = 0;
+  try {
+    await app.kernel.mountPlugin({ name: "test:marker", setup(ctx) {
+      ctx.registerBackend({
+        id: "test:marker", kind: "local", description: "", name: "Marker", available: () => true,
+        async run(_req, emit) {
+          emit({ type: "text_delta", text: replies[attempts++] });
+          emit({ type: "done", finishReason: "stop" });
+        },
+      });
+    }});
+    const { id } = app.store.createSession({ cwd: process.cwd(), backendId: "test:marker" });
+    expect((await api(app, id, { keepWorking: true }, "PATCH")).status).toBe(200);
+    const events = frames(await (await api(app, id + "/run", { prompt: "go" })).text());
+    expect(attempts).toBe(3);
+    expect(app.store.listMessages(id).slice(1).map(m => m.content)).toEqual(replies);
+    expect(events.filter(e => e.type === "done")).toEqual([{ type: "done", finishReason: "stop" }]);
+  } finally {
+    await app.close();
+  }
+});
+
+for (const mode of ["output", "error", "throw"]) {
+  test(`optimization masks transient secrets across rotation (${mode})`, async () => {
+    const { app } = await fixture();
+    const backendId = "test:opt-rotation";
+    const transient = crypto.randomUUID();
+    const final = crypto.randomUUID();
+    const rotate = (value: string) => pluginRequest(app, "settings/secrets/OPT_ROTATION", { value });
+    try {
+      await app.kernel.mountPlugin({ name: backendId, setup(ctx) {
+        ctx.registerBackend({ id: backendId, kind: "local", description: "", name: "Rotation", available: () => true,
+          async run(_req, emit) {
+            expect((await rotate(transient)).status).toBe(200);
+            if (mode === "error") emit({ type: "error", message: "failed " + transient });
+            else emit({ type: "text_delta", text: "rewrite " + transient.slice(0, 9) });
+            expect((await rotate(final)).status).toBe(200);
+            if (mode === "throw") throw new Error("failed " + transient);
+            if (mode === "output") emit({ type: "text_delta", text: transient.slice(9) + " " + final });
+            emit({ type: "done", finishReason: "stop" });
+          },
+        });
+      }});
+      const { id } = app.store.createSession({ cwd: process.cwd(), backendId });
+      const response = await pluginRequest(app, "prompts/optimize", { sessionId: id, prompt: "draft" }, "POST");
+      expect(response.status).toBe(mode === "output" ? 200 : 502);
+      const raw = await response.text();
+      expect(raw.includes(transient) || raw.includes(final)).toBe(false);
+      expect(JSON.parse(raw)).toMatchObject(mode === "output"
+        ? { optimized: "rewrite [REDACTED] [REDACTED]" } : { error: "failed [REDACTED]" });
+      expect(app.store.listMessages(id)).toEqual([]);
+    } finally { await app.close(); }
+  });
+}
+
+for (const mode of ["throw", "event"]) {
+  test(`optimization rejects partial text after an empty error (${mode})`, async () => {
+    const { app } = await fixture();
+    const backendId = "test:opt-empty";
+    try {
+      await app.kernel.mountPlugin({ name: backendId, setup(ctx) {
+        ctx.registerBackend({ id: backendId, kind: "local", description: "", name: "Empty", available: () => true,
+          async run(_req, emit) {
+            emit({ type: "text_delta", text: "partial" });
+            if (mode === "throw") throw new Error();
+            emit({ type: "error", message: "" });
+            emit({ type: "done", finishReason: "stop" });
+          },
+        });
+      }});
+      const { id } = app.store.createSession({ cwd: process.cwd(), backendId });
+      const response = await pluginRequest(app, "prompts/optimize", { sessionId: id, prompt: "draft" }, "POST");
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({ error: "提示词优化失败" });
+      expect(app.store.listMessages(id)).toEqual([]);
+    } finally { await app.close(); }
+  });
+}

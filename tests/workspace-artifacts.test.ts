@@ -338,6 +338,8 @@ describe("workspace-artifacts plugin", () => {
     expect(data.ok).toBe(true);
     expect(data.pluginName).toBe("workspace-artifacts");
     expect(data.capabilities.routes).toEqual([
+      "POST /api/ext/workspace-artifacts/stage",
+      "POST /api/ext/workspace-artifacts/commit",
       "GET /api/ext/workspace-artifacts/tree",
       "GET /api/ext/workspace-artifacts/file",
       "GET /api/ext/workspace-artifacts/changes",
@@ -403,3 +405,194 @@ describe("workspace-artifacts plugin", () => {
     expect(rLoopChanges.status).toBe(400);
   });
 });
+
+test("stage and commit operate on literal paths in a disposable workspace only",async()=>{
+  const root=await makeTempDir("videcy-write-");
+  const app=await createTestApp(root);
+  const post=(route:string,body:object)=>app.fetch(new Request("http://localhost/api/ext/workspace-artifacts/"+route,{method:"POST",body:JSON.stringify(body)}));
+  expect((await post("commit",{message:"empty"})).status).toBe(400);
+  await git(root,"init","-q");
+  await git(root,"config","user.name","fixture");
+  await git(root,"config","user.email","test@example.invalid");
+  await writeFile(join(root,"-file"),"text");
+  await symlink(tmpdir(),join(root,"outside"));
+  for(const path of ["../escape","outside","outside/missing"]) expect((await post("stage",{paths:[path]})).status).toBe(403);
+  for(const message of [" ","a\0","a".repeat(4001),"empty"]) expect((await post("commit",{message})).status).toBe(400);
+  const paths=["-file"];
+  expect((await post("stage?sessionId=%20",{cwd:tmpdir(),paths})).status).toBe(403);
+  expect((await post("stage",{paths})).status).toBe(200);
+  expect((await post("stage",{paths,unstage:true})).status).toBe(200);
+  expect((await post("commit",{message:"empty before initial commit"})).status).toBe(400);
+  expect((await post("stage",{paths})).status).toBe(200);
+  expect(await (await post("commit",{message:"literal $(echo foo)"})).json()).toMatchObject({ok:true,hash:expect.stringMatching(/^[a-f0-9]{40,64}$/)});
+  await writeFile(join(root,"-file"),"updated");
+  expect((await post("stage",{paths})).status).toBe(200);
+  expect((await post("stage",{paths,unstage:true})).status).toBe(200);
+  expect((await post("commit",{message:"empty"})).status).toBe(400);
+  await rm(join(root,"outside"));
+  expect((await post("commit",{message:"include changes",stageAll:true})).status).toBe(200);
+});
+
+for (const [oldPath, newPath] of [["old", "new"], ["旧文件 -> old", "新文件 -> new"]]) {
+  test(`unstaging a rename clears both sides of the cached diff (${oldPath})`, async () => {
+    const root = await makeTempDir("videcy-rename-");
+    const app = await createTestApp(root);
+    const url = "http://localhost/api/ext/workspace-artifacts/";
+    await git(root, "init", "-q");
+    await git(root, "config", "user.name", "fixture");
+    await git(root, "config", "user.email", "test@example.invalid");
+    await writeFile(join(root, oldPath), "unchanged\n");
+    const initial = await app.fetch(new Request(url + "commit", {
+      method: "POST", body: JSON.stringify({ message: "initial", stageAll: true }),
+    }));
+    expect(initial.status).toBe(200);
+    await git(root, "mv", "--", oldPath, newPath);
+    const changes = await app.fetch(new Request(url + "changes"));
+    expect(changes.status).toBe(200);
+    const { files } = await changes.json() as { files: { path: string; previousPath?: string }[] };
+    expect(files).toHaveLength(1);
+    const result = await app.fetch(new Request(url + "stage", {
+      method: "POST", body: JSON.stringify({ paths: [files[0].path], unstage: true }),
+    }));
+    expect(result.status).toBe(200);
+    const diff = Bun.spawnSync(["git", "diff", "--cached", "--name-status"], { cwd: root });
+    expect(diff.exitCode).toBe(0);
+    expect(diff.stdout.toString()).toBe("");
+    expect(files[0]).toMatchObject({ path: newPath, previousPath: oldPath, staged: true });
+    expect(await readFile(join(root, newPath), "utf8")).toBe("unchanged\n");
+  });
+}
+
+async function gitWorkspace() {
+  const root = await makeTempDir("videcy-index-");
+  await git(root, "init", "-q");
+  await git(root, "config", "user.name", "fixture");
+  await git(root, "config", "user.email", "test@example.invalid");
+  const app = await createTestApp(root);
+  const api = (route: string, body?: object) => app.fetch(new Request(
+    "http://localhost/api/ext/workspace-artifacts/" + route,
+    body && { method: "POST", body: JSON.stringify(body) },
+  ));
+  return { root, api };
+}
+
+test("unstage before HEAD preserves edits made after staging", async () => {
+  const { root, api } = await gitWorkspace();
+  const paths = ["draft"];
+  await writeFile(join(root, "draft"), "first");
+  expect((await api("stage", { paths })).status).toBe(200);
+  await writeFile(join(root, "draft"), "second");
+  expect((await api("stage", { paths, unstage: true })).status).toBe(200);
+  const index = Bun.spawnSync(["git", "ls-files"], { cwd: root });
+  expect(index.exitCode).toBe(0);
+  expect(index.stdout.toString()).toBe("");
+  expect(await readFile(join(root, "draft"), "utf8")).toBe("second");
+});
+
+for (const length of [201, 186]) {
+  test(`bulk commit checks file list completeness and reports real HEAD (${length} byte names)`, async () => {
+    const { root, api } = await gitWorkspace();
+    // Both batches exceed 200 KB in verbose commit output. Only the first exceeds it in status -z.
+    const names = Array.from({ length: 1001 }, (_, i) => String(i).padStart(length, "x"));
+    for (const name of names) await writeFile(join(root, name), "content\n");
+    if (length === 201) {
+      // With only untracked files the diff is empty, so only status can cause truncation.
+      const untracked = await api("changes");
+      expect(untracked.status).toBe(200);
+      expect(await untracked.json()).toMatchObject({ diff: "", truncated: true, filesTruncated: true });
+      const all = await api("commit", { message: "blind", stageAll: true });
+      expect(all.status).toBe(409);
+      const index = Bun.spawnSync(["git", "ls-files"], { cwd: root });
+      expect(index.exitCode).toBe(0);
+      expect(index.stdout.length).toBe(0);
+    }
+    const staged = await api("stage", { paths: ["."] });
+    expect(staged.status).toBe(200);
+    expect(await staged.json()).toMatchObject({ filesTruncated: length === 201 });
+    const changes = await api("changes");
+    expect(changes.status).toBe(200);
+    const data = await changes.json() as { files: { path: string }[]; truncated: boolean; filesTruncated: boolean };
+    expect(data.truncated).toBe(true);
+    if (length === 201) {
+      expect(data.filesTruncated).toBe(true);
+      expect(data.files.length).toBeGreaterThan(0);
+      expect(data.files.length).toBeLessThan(names.length);
+      expect(data.files.every(file => file.path.length === length)).toBe(true);
+      const blocked = await api("commit", { message: "blind" });
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({ error: expect.stringMatching(/文件列表.*截断/) });
+      expect(Bun.spawnSync(["git", "rev-parse", "--verify", "HEAD"], { cwd: root }).exitCode).not.toBe(0);
+      return;
+    }
+    expect(data.files).toHaveLength(names.length);
+    const result = await api("commit", { message: "bulk subject\n\nbody" });
+    expect(result.status).toBe(200);
+    const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root });
+    expect(head.exitCode).toBe(0);
+    expect(await result.json()).toMatchObject({
+      ok: true, hash: head.stdout.toString().trim(), summary: expect.stringContaining("bulk subject"),
+    });
+    expect(data.filesTruncated).toBe(false);
+    const tree = Bun.spawnSync(["git", "ls-tree", "-r", "--name-only", "HEAD"], { cwd: root });
+    expect(tree.exitCode).toBe(0);
+    expect(tree.stdout.toString().trim().split("\n").sort()).toEqual(names.sort());
+  }, 15000);
+}
+
+test("commit drains noisy hooks and returns the subject actually recorded by Git", async () => {
+  const { root, api } = await gitWorkspace();
+  await writeFile(join(root, "draft"), "content");
+  await writeFile(join(root, ".git", "hooks", "commit-msg"), [
+    "#!/bin/sh",
+    "set -e",
+    "printf '%0250000d' 0",
+    "printf '%0250000d' 0 >&2",
+    'echo "reviewed subject" > "$1"',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const response = await api("commit", { stageAll: true, message: "draft subject" });
+  expect(response.status).toBe(200);
+  const head = Bun.spawnSync(["git", "log", "-1", "--format=%H%n%s"], { cwd: root });
+  expect(head.exitCode).toBe(0);
+  const [hash, subject] = head.stdout.toString().trim().split("\n");
+  expect(subject).toBe("reviewed subject");
+  expect(await response.json()).toMatchObject({ hash, summary: expect.stringContaining(subject) });
+});
+
+for (const next of ["commit", "stage"]) {
+  test(`concurrent Git writes bind each hash to its own commit before the next ${next}`, async () => {
+    const { root, api } = await gitWorkspace();
+    const marker = join(root, ".git", "first-hook");
+    const alias = join(root, ".git", "repo-alias");
+    await symlink(root, alias, "dir");
+    await writeFile(join(root, ".git", "hooks", "post-commit"), [
+      "#!/bin/sh",
+      "if [ ! -f .git/first-hook ]; then",
+      "  touch .git/first-hook",
+      "  sleep 0.7",
+      "fi",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    await writeFile(join(root, "draft"), "first");
+    const first = api("commit", { message: "first", stageAll: true });
+    // Wait until HEAD moved but the first commit command is still inside post-commit.
+    for (let i = 0; i < 200 && !await Bun.file(marker).exists(); i++) await Bun.sleep(10);
+    expect(await Bun.file(marker).exists()).toBe(true);
+    await writeFile(join(root, "draft"), "second");
+    const second = next === "commit" ? api("commit", { cwd: alias, message: "second", stageAll: true })
+      : api("stage", { cwd: alias, paths: ["draft"] });
+    const winner = await Promise.race([first, second]);
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const last = next === "commit" ? b : await api("commit", { message: "second" });
+    expect(last.status).toBe(200);
+    const history = Bun.spawnSync(["git", "log", "--reverse", "--format=%H"], { cwd: root });
+    expect(history.exitCode).toBe(0);
+    const hashes = history.stdout.toString().trim().split("\n");
+    expect(hashes).toHaveLength(2);
+    expect(await a.json()).toMatchObject({ hash: hashes[0], summary: expect.stringContaining("first") });
+    expect(await last.json()).toMatchObject({ hash: hashes[1], summary: expect.stringContaining("second") });
+    expect(winner === a).toBe(true);
+  });
+}

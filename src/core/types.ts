@@ -1,6 +1,6 @@
 export type UnifiedEvent =
   | { type: "source"; backendId: string; model?: string }
-  | { type: "status"; message: string }
+  | { type: "status"; message: string; remainingRounds?: number }
   | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string }
   | { type: "tool_call"; id: string; name: string; input: unknown }
@@ -197,7 +197,12 @@ export interface SessionSearchHit {
   matchedAt: number;
 }
 
+export type ReasoningEffort = "low" | "medium" | "high";
+
 export interface SessionUpdatePatch {
+  reasoningEffort?: ReasoningEffort | null;
+  keepWorking?: boolean;
+  isolated?: boolean;
   title?: string;
   backendId?: string;
   model?: string;
@@ -209,6 +214,8 @@ export interface SessionUpdatePatch {
 }
 
 export interface SessionRecord {
+  reasoningEffort?: ReasoningEffort;
+  keepWorking?: boolean;
   parentSessionId?: string;
   workerRole?: string;
   isolated?: boolean;
@@ -337,6 +344,7 @@ export interface AgentPreset {
 }
 
 export interface RunRequest {
+  reasoningEffort?: ReasoningEffort;
   attachments?: ImageAttachment[];
   presetId?: string;
   branch?: BranchOrigin;
@@ -582,6 +590,7 @@ export type RunStreamEvent =
   | { type: "assistant_message"; message: MessageRecord };
 
 export interface QueuedTurn {
+  reasoningEffort?: ReasoningEffort;
   attachments?: ImageAttachmentMeta[];
   id: string;
   sessionId: string;
@@ -593,6 +602,7 @@ export interface QueuedTurn {
 }
 
 export interface ActiveRunSummary {
+  remainingRounds?: number;
   runId: string;
   sessionId: string;
   backendId: string;
@@ -632,6 +642,7 @@ export interface SessionImportResult {
 
 export interface RunManagerEventMap {
   "run:start": Omit<ActiveRunSummary, "statusLine" | "cancelling">;
+  "run:progress": { sessionId: string; runId: string; remainingRounds: number };
   "run:end": {
     runId: string;
     sessionId: string;

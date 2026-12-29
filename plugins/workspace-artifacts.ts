@@ -1,5 +1,5 @@
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { isPathInside, terminateProcessTree } from "../src/core/process";
 import type { PluginRouteContext, VidecyPlugin } from "../src/core/types";
 
@@ -31,6 +31,7 @@ interface TreeEntry {
 
 interface GitFileChange {
   path: string;
+  previousPath?: string;
   status: string;
   staged: boolean;
   unstaged: boolean;
@@ -222,7 +223,8 @@ async function readBoundedStream(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value || value.byteLength === 0) continue;
+      // Bound the retained bytes, but keep draining both pipes until EOF.
+      if (truncated || !value || value.byteLength === 0) continue;
       if (total + value.byteLength > maxBytes) {
         const remaining = maxBytes - total;
         if (remaining > 0) {
@@ -231,14 +233,11 @@ async function readBoundedStream(
         }
         truncated = true;
         onLimit?.();
-        await reader.cancel().catch(() => {});
-        break;
+        continue;
       }
       chunks.push(value);
       total += value.byteLength;
     }
-  } catch {
-    // Stream aborted when process is terminated on limit or timeout
   } finally {
     reader.releaseLock();
   }
@@ -282,7 +281,7 @@ async function runGit(
 
   try {
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readBoundedStream(proc.stdout, maxStdoutBytes, () => killTree(true)),
+      readBoundedStream(proc.stdout, maxStdoutBytes, args[0] === "diff" ? () => killTree(true) : undefined),
       readBoundedStream(proc.stderr, maxStderrBytes),
       proc.exited,
     ]);
@@ -301,45 +300,139 @@ async function runGit(
   }
 }
 
-function unquoteGitPath(raw: string): string {
-  if (raw.startsWith('"') && raw.endsWith('"')) {
-    try {
-      return JSON.parse(raw) as string;
-    } catch {
-      return raw.slice(1, -1);
-    }
-  }
-  return raw;
-}
-
+// Porcelain v1 -z gives the destination first, then the source in its own NUL-delimited field.
 function parsePorcelainStatus(stdout: string): GitFileChange[] {
   const files: GitFileChange[] = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    const x = line[0]!;
-    const y = line[1]!;
-    const status = `${x}${y}`;
-    let filePath = line.slice(3);
-    const arrowIdx = filePath.indexOf(" -> ");
-    if (arrowIdx >= 0 && (x === "R" || x === "C" || y === "R" || y === "C")) {
-      filePath = filePath.slice(arrowIdx + 4);
-    }
+  const fields = stdout.split("\0");
+  for (let i = 0; i < fields.length - 1; i++) {
+    const entry = fields[i];
+    const status = entry.slice(0, 2);
+    const paired = /[RC]/.test(status);
+    if (paired && i + 1 >= fields.length - 1) break; // The source path was truncated.
+    const source = paired ? fields[++i] : undefined;
     const untracked = status === "??";
     files.push({
-      path: unquoteGitPath(filePath),
+      path: entry.slice(3),
+      ...(status.includes("R") && { previousPath: source }),
       status,
-      staged: !untracked && x !== " ",
-      unstaged: !untracked && y !== " ",
+      staged: !untracked && status[0] !== " ",
+      unstaged: !untracked && status[1] !== " ",
       untracked,
     });
   }
   return files;
 }
 
+const gitWrites = new Map<string, Promise<void>>();
+
+async function writeGit(ctx: PluginRouteContext, commit: boolean) {
+  const body = await ctx.req.json().catch((error) => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }) as Record<string,unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json({error:"无效的请求"},400);
+  const url = new URL(ctx.url);
+  for (const field of ["sessionId","cwd"]) {
+    const value = body[field];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.trim() || value.includes("\0") || (url.searchParams.has(field) && url.searchParams.get(field)!==value))
+      return json({error:"无效的工作区"},400);
+    url.searchParams.set(field,value);
+  }
+  const root = await resolveWorkspaceRoot({...ctx,url});
+  if (!root.ok) return root.response;
+  const cwd = root.realRoot;
+  if (!url.searchParams.get("sessionId")?.trim() && !isPathInside(await realpath(ctx.cwd),cwd))
+    return json({error:"工作区路径越界"},403);
+  // Queue completion signals only. Each caller receives its own result or exception.
+  const previous = gitWrites.get(cwd);
+  const gate = Promise.withResolvers<void>();
+  gitWrites.set(cwd, gate.promise);
+  await previous;
+  try {
+    return await writeGitLocked(cwd, body, commit);
+  } finally {
+    gate.resolve();
+    if (gitWrites.get(cwd) === gate.promise) gitWrites.delete(cwd);
+  }
+}
+
+async function writeGitLocked(cwd: string, body: Record<string, unknown>, commit: boolean) {
+  const top = await runGit(["rev-parse","--show-toplevel"],cwd);
+  if (top.exitCode) return json({error:"当前目录不是 Git 仓库"},400);
+  // A commit consumes the whole index, including paths outside a nested workspace.
+  if (await realpath(top.stdout.trim()) !== cwd) return json({error:"请将仓库根目录设为工作区"},403);
+  const git = (args:string[]) => runGit(["--literal-pathspecs",...args],cwd);
+  if (commit) {
+    const {message,stageAll} = body;
+    if (typeof message !== "string" || !message.trim() || message.length>4000 || message.includes("\0") ||
+        (stageAll!==undefined && typeof stageAll!=="boolean")) return json({error:"提交信息无效"},400);
+    const status = await git(["status", "--porcelain=v1", "-z", "-uall"]);
+    if (status.exitCode) return json({error:status.stderr},500);
+    if (status.stdoutTruncated) {
+      return json({error:"文件列表已截断，无法安全提交。请在终端核对全部变更后提交。", truncated:true, filesTruncated:true},409);
+    }
+    if (stageAll) {
+      const add = await git(["add","-A","--","."]);
+      if (add.exitCode) return json({error:add.stderr},400);
+    }
+    const diff = await git(["diff","--cached","--quiet","--"]);
+    if (diff.exitCode!==1) return json({error:diff.stderr || "没有已暂存的变更"},400);
+    const result = await git(["commit","--quiet","-m",message.trim()]);
+    if (result.exitCode) return json({error:result.stderr || result.stdout},400);
+    const head = await git(["log","-1","--no-show-signature","--format=%H%n%h %s","HEAD"]);
+    if (head.exitCode) return json({error:head.stderr},500);
+    const [hash, summary] = head.stdout.trim().split("\n");
+    return json({ok:true,hash,summary});
+  }
+  const {paths,unstage} = body;
+  if (!Array.isArray(paths) || !paths.length || (unstage!==undefined && typeof unstage!=="boolean"))
+    return json({error:"请选择文件"},400);
+  const selected = new Set(paths);
+  if (unstage) {
+    // Older clients only send the destination. Reset both sides in one index operation.
+    const status = await git(["status", "--porcelain=v1", "-z", "-uno"]);
+    if (status.exitCode || status.stdoutTruncated) return json({error:status.stderr || "无法完整读取 Git 状态"}, 500);
+    for (const change of parsePorcelainStatus(status.stdout)) {
+      if (change.status[0] === "R" && selected.has(change.path)) selected.add(change.previousPath!);
+    }
+  }
+  const files:string[] = [];
+  for (const path of selected) {
+    if (typeof path !== "string" || !path || path.includes("\0")) return json({error:"无效路径"},400);
+    const target = resolve(cwd,path);
+    if (!isPathInside(cwd,target)) return json({error:"路径越界"},403);
+    // Deleted files can have missing parents. Check the nearest existing ancestor.
+    let existing = target;
+    while (existing !== cwd) {
+      try {
+        await lstat(existing);
+        break;
+      } catch(error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        existing = dirname(existing);
+      }
+    }
+    const physical = await realpath(existing).catch(error=>{
+      if (["ENOENT","ELOOP"].includes(error.code)) return null;
+      throw error;
+    });
+    if (!physical || !isPathInside(cwd,physical)) return json({error:"链接越界"},403);
+    files.push(relative(cwd,target) || ".");
+  }
+  const result = await git([unstage ? "reset" : "add", "--", ...files]);
+  if (result.exitCode) return json({error:result.stderr},400);
+  const status = await git(["status","--porcelain=v1","-z","-uall"]);
+  if (status.exitCode) return json({error:status.stderr},500);
+  return json({ok:true,files:parsePorcelainStatus(status.stdout),truncated:status.stdoutTruncated,filesTruncated:status.stdoutTruncated});
+}
+
 const workspaceArtifactsPlugin: VidecyPlugin = {
   name: "workspace-artifacts",
-  description: "Provides read-only workspace file tree, file preview, and Git diff routes for the Artifact sidebar.",
+  description: "Provides workspace file tree, file preview, Git diff, staging and commit routes for the Artifact sidebar.",
   setup(ctx) {
+    ctx.registerRoute({method:"POST", path:"/stage", handler:route=>writeGit(route,false)});
+    ctx.registerRoute({method:"POST", path:"/commit", handler:route=>writeGit(route,true)});
     ctx.registerRoute({
       method: "GET",
       path: "/tree",
@@ -489,6 +582,7 @@ const workspaceArtifactsPlugin: VidecyPlugin = {
               files: [],
               diff: "",
               truncated: false,
+              filesTruncated: false,
             });
           }
           return json(
@@ -512,7 +606,7 @@ const workspaceArtifactsPlugin: VidecyPlugin = {
           );
         }
 
-        const statusRes = await runGit(["status", "--porcelain=v1", "-uall"], rootRes.realRoot);
+        const statusRes = await runGit(["status", "--porcelain=v1", "-z", "-uall"], rootRes.realRoot);
         if (statusRes.exitCode !== 0) {
           return json(
             { error: statusRes.stderr.trim() || "Failed to read Git status" },
@@ -565,7 +659,8 @@ const workspaceArtifactsPlugin: VidecyPlugin = {
           branch,
           files,
           diff,
-          truncated,
+          truncated: truncated || statusRes.stdoutTruncated,
+          filesTruncated: statusRes.stdoutTruncated,
         });
       },
     });

@@ -58,6 +58,8 @@ export function createCodexBackend(): AgentBackend {
       if (req.model) {
         args.push("-m", req.model);
       }
+      if (req.sessionId.startsWith("optimize:")) args.push("--sandbox", "read-only");
+      if (req.reasoningEffort) args.push("-c", `model_reasoning_effort="${req.reasoningEffort}"`);
       args.push(fullPrompt);
 
       emit({ type: "status", message: "Spawning official Codex CLI..." });

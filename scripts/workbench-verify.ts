@@ -105,7 +105,7 @@ function get<T extends HTMLElement = HTMLElement>(s: string): T {
   return element;
 }
 const area = () => get<HTMLTextAreaElement>(".composer textarea");
-const row = (id: string) => all(".session-item")[app.store.listSessions().findIndex(s => s.id === id)]!;
+const row = (id: string) => get(`[data-session-id="${id}"]`);
 async function wait(check: () => unknown, label: string) {
   for (let i = 0; i < 200; i++) {
     if (check()) return;
@@ -129,12 +129,12 @@ function choose(selector: string, value: string) {
   select.dispatchEvent(new window.Event("change", { bubbles: true }));
 }
 async function changeBackend(id: string, backendId: string) {
-  choose("#backend-select", backendId);
+  choose("#model-picker #backend-select", backendId);
   await wait(() => app.store.getSession(id)?.backendId === backendId && !area().disabled &&
-    get(".session-item.active .session-sub").textContent === backendId, "subscription " + backendId);
+    get(".session-item.active").getAttribute("data-backend") === backendId, "subscription " + backendId);
 }
 
-const preset = () => get<HTMLSelectElement>("#preset-select").value;
+const preset = () => get<HTMLSelectElement>("#model-picker #preset-select").value;
 const lastReply = () => all(".msg-assistant").at(-1)!;
 function assertHistory(id: string) {
   const messages = app.store.listMessages(id);
@@ -156,7 +156,7 @@ function assertHistory(id: string) {
     assert.equal(body.querySelectorAll("blockquote code").length, 5);
   });
 }
-const deleteButton = (id: string) => row(id).querySelector<HTMLButtonElement>("button")!;
+const deleteButton = (id: string) => row(id).querySelector<HTMLButtonElement>('[data-action="delete"]')!;
 async function send(prompt: string) {
   await type(prompt);
   const count = runs.length;
@@ -256,16 +256,38 @@ let root = mount();
 try {
   const scratchReady = () => document.querySelector(`.session-item.active[data-session-id="${scratch.id}"]`) && !area().disabled;
   await wait(scratchReady, "R18 bootstrap");
+  // Chromium 161 returns a promise here. React effects must never return that promise as cleanup.
+  const originalScroll = window.HTMLElement.prototype.scrollIntoView;
+  let sideScrolled = false;
+  window.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+    if (this.closest(".sidechat-turns")) sideScrolled = true;
+    return Promise.resolve();
+  };
+  try {
+    const composer = area();
+    await type("旁聊关闭后保留草稿");
+    get(".sidechat-toggle").click();
+    await wait(() => sideScrolled && document.querySelector(".sidechat-panel"), "side chat scroll effect");
+    get(".sidechat-toggle").click();
+    await wait(() => !document.querySelector(".sidechat-panel"), "close side chat via toolbar");
+    await Bun.sleep(20);
+    assert.equal(area(), composer);
+    assert.equal(composer.value, "旁聊关闭后保留草稿");
+    await type("");
+    console.log("PASS · Promise-returning scrollIntoView preserves the app and draft on side chat unmount");
+  } finally {
+    window.HTMLElement.prototype.scrollIntoView = originalScroll;
+  }
   const theme = () => get(".theme-toggle").getAttribute("data-theme");
-  assert.equal(theme(), "dark");
+  assert.equal(theme(), "light");
   assert.ok(press(".composer textarea", "Å", { metaKey: true, altKey: true, shiftKey: true, code: "" }).defaultPrevented);
-  await wait(() => theme() === "light", "macOS theme shortcut without code");
+  await wait(() => theme() === "dark", "macOS theme shortcut without code");
   assert.ok(press(".composer textarea", "Unidentified", { metaKey: true, altKey: true, shiftKey: true, code: "KeyA" }).defaultPrevented);
-  await wait(() => theme() === "dark", "theme shortcut by physical KeyA");
+  await wait(() => theme() === "light", "theme shortcut by physical KeyA");
   assert.ok(press(".composer textarea", "Å", { metaKey: true, altKey: true, shiftKey: true, code: "KeyA" }).defaultPrevented);
-  await wait(() => theme() === "light", "macOS theme shortcut");
+  await wait(() => theme() === "dark", "macOS theme shortcut");
   press(".composer textarea", "A", { ctrlKey: true, altKey: true, shiftKey: true });
-  await wait(() => theme() === "dark", "theme shortcut by key");
+  await wait(() => theme() === "light", "theme shortcut by key");
   console.log("PASS · theme shortcut accepts macOS Å/KeyA and plain A");
 
   const patchGate = Promise.withResolvers<void>();
@@ -293,7 +315,7 @@ try {
   const setItem = localStorage.setItem;
   localStorage.setItem = () => { throw new DOMException("stash quota exceeded", "QuotaExceededError"); };
   try {
-    get(".stash-btn").click();
+    get("#more-tabs .stash-btn").click();
     await wait(() => document.querySelector(".chat-error") || area().value === "", "failed stash write");
     assert.equal(area().value, "persistent draft");
     assert.equal(JSON.parse(sessionStorage.getItem("videcy:drafts")!)[scratch.id], "persistent draft");
@@ -304,7 +326,7 @@ try {
   }
   // A second window writes before its storage event reaches this window.
   localStorage.setItem(bKey, "other window");
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "", "stash draft");
   assert.equal(localStorage.getItem(scratchKey), "persistent draft");
   assert.equal(localStorage.getItem(bKey), "other window");
@@ -312,7 +334,7 @@ try {
   const removeItem = localStorage.removeItem;
   localStorage.removeItem = () => { throw new Error("stash removal denied"); };
   try {
-    get(".stash-btn").click();
+    get("#more-tabs .stash-btn").click();
     await expectError("stash removal denied");
     assert.equal(area().value, "");
     assert.equal(sessionStorage.getItem("videcy:drafts"), null);
@@ -328,7 +350,7 @@ try {
     const save = sessionStorage.setItem;
     sessionStorage.setItem = () => { throw new DOMException("draft quota exceeded", "QuotaExceededError"); };
     try {
-      get(".stash-btn").click();
+      get("#more-tabs .stash-btn").click();
       await wait(() => document.querySelector(".chat-error") || area().value !== draft, "draft write failed");
       assert.equal(localStorage.getItem(scratchKey), "persistent draft");
       assert.equal(area().value, draft);
@@ -346,7 +368,7 @@ try {
   await wait(scratchReady, "R18 new window");
   assert.equal(area().value, "");
   assert.equal(buttons("恢复暂存").length, 1);
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "persistent draft", "restore after closing window");
   assert.equal(localStorage.getItem(scratchKey), null);
   console.log("PASS · stash survives a fresh window while ordinary drafts expire");
@@ -362,16 +384,16 @@ try {
   otherWindowStash("remote draft");
   await wait(() => buttons("恢复暂存").length, "remote stash appears");
   otherWindowStash(null);
-  await wait(() => !document.querySelector(".stash-btn"), "remote removal hides restore");
+  await wait(() => !document.querySelector("#more-tabs .stash-btn"), "remote removal hides restore");
   otherWindowStash("remote draft");
   await wait(() => buttons("恢复暂存").length, "remote stash returns");
   otherWindowStash("persistent draft");
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "persistent draft", "restore latest remote edit");
   assert.equal(localStorage.getItem(bKey), null);
   console.log("PASS · per-session writes preserve other windows' edits and storage events sync add, update and delete");
 
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "", "stash before delete");
   assert.equal(localStorage.getItem(scratchKey), "persistent draft");
 
@@ -395,7 +417,7 @@ try {
   await wait(() => scratchReady() && app.store.getSession(scratch.id)?.pinnedAt, "pin before New");
   intercept = (url, init) => url === "/api/sessions" && !init?.method ? request("/api/list-failed") : undefined;
   try {
-    get(".brand button").click();
+    get("[data-action=new-session]").click();
     await expectError("list-failed");
     assert.deepEqual(all(".session-item").map(el => el.getAttribute("data-session-id")),
       app.store.listSessions().map(session => session.id));
@@ -413,6 +435,8 @@ try {
   app.store.updateSession(b.id, { favorite: true });
   get('.session-item.active [data-action="favorite"]').click();
   await wait(() => scratchReady() && app.store.getSession(scratch.id)?.favorite, "two favorites");
+  get("[data-action=search]").click();
+  await wait(()=>document.querySelector(".session-search"),"expand filters");
   const favorites = () => get('[data-filter="favorite"]');
   favorites().click();
   await wait(() => all(".session-item").length === 2 && scratchReady(), "favorites only");
@@ -436,7 +460,7 @@ try {
 
   localStorage.removeItem(scratchKey); // Another window removed it before this window received the event.
   await type("keep B");
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "", "stash B");
   assert.equal(localStorage.getItem(scratchKey), null, "stashing B must not resurrect a remote deletion");
   otherWindowStash("remote draft to delete");
@@ -445,7 +469,7 @@ try {
   assert.equal(app.store.getSession(scratch.id), null);
   assert.equal(localStorage.getItem(scratchKey), null);
   assert.equal(localStorage.getItem(bKey), "keep B");
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "keep B", "restore surviving stash");
   assert.equal(localStorage.getItem(bKey), null);
   assert.equal(localStorage.getItem("videcy:stash"), null);
@@ -488,12 +512,12 @@ try {
   assert.equal(get(".msg-body").textContent, "B 1");
   assert.ok(get<HTMLButtonElement>(".composer .btn-primary").disabled);
   assert.ok(get<HTMLButtonElement>(".cmd-pill").disabled);
-  assert.ok(!get(".context-range").textContent!.includes("0 / 0"));
+  assert.ok(!get("[data-context-count]").textContent!.includes("0 / 0"));
   assert.equal(area().value, "draft B");
   intercept = undefined;
   buttons("重试")[0]!.click();
   await wait(() => readyB() && !document.querySelector(".chat-error"), "retry same session");
-  assert.ok(get(".context-range").textContent!.includes("12 / 12"));
+  assert.ok(get("[data-context-count]").textContent!.includes("12 / 12"));
   assert.ok(!get<HTMLButtonElement>(".composer .btn-primary").disabled);
   console.log("PASS · same-session refresh failure · 12 messages retained · send locked until retry");
 
@@ -506,7 +530,7 @@ try {
     choose(".branch-panel select", backend);
     await wait(() => get(".branch-panel").textContent?.includes(range), "branch " + backend);
     await changeBackend(b.id, backend);
-    assert.ok(get(".context-range").textContent!.includes(range), backend);
+    assert.ok(get("[data-context-count]").textContent!.includes(range), backend);
   }
   assert.equal(runs.length, 0);
   console.log("PASS · branch and composer history · CLI 10/12 · local/API 12/12");
@@ -531,14 +555,14 @@ try {
   assert.equal(presetPlugin.status, "loaded", presetPlugin.error);
   const restricted = '#preset-select option[value="only-b"]';
   await wait(() => document.querySelector(restricted), "plugin loaded via SSE");
-  choose("#preset-select", "only-b");
+  choose("#model-picker #preset-select", "only-b");
   await wait(() => preset() === "only-b", "compatible selection");
   await changeBackend(child.id, "local:harness");
   assert.equal(preset(), "");
   assert.ok(get<HTMLOptionElement>(restricted).disabled);
   assert.ok(get(restricted).textContent!.includes("[仅限 test:b]"));
   const before = patches;
-  choose("#preset-select", "local-mode");
+  choose("#model-picker #preset-select", "local-mode");
   await send("preset request");
   assert.equal(patches, before);
   assert.equal(app.store.getSession(child.id)!.backendId, "local:harness");
@@ -591,10 +615,10 @@ try {
   await wait(() => buttons("创建分支").length, "open branch before run");
   await stopBeforeSave();
   assert.equal(cancelPaths.at(-1), "/api/sessions/" + child.id + "/cancel");
-  assert.ok(!area().disabled && !get<HTMLButtonElement>(".brand button").disabled);
+  assert.ok(!area().disabled && !get<HTMLButtonElement>("[data-action=new-session]").disabled);
   assert.ok(deleteButton(child.id).disabled && !deleteButton(b.id).disabled);
   assert.ok(!get<HTMLButtonElement>(".cmd-pill").disabled);
-  for (const selector of ["#backend-select", "#preset-select", ".branch-panel select"]) {
+  for (const selector of ["#model-picker #backend-select", "#model-picker #preset-select", ".branch-panel select"]) {
     assert.ok(get<HTMLSelectElement>(selector).disabled, selector);
   }
   for (const label of ["从这里分支", "创建分支"]) {
@@ -646,7 +670,7 @@ try {
   const path = "/api/sessions/" + child.id;
   const retry = "keep this draft";
   await type("separate stash");
-  get(".stash-btn").click();
+  get("#more-tabs .stash-btn").click();
   await wait(() => area().value === "", "stash before delayed POST");
   const pendingSend = Promise.withResolvers<void>();
   intercept = (url, init) => url === path + "/run"
@@ -655,7 +679,7 @@ try {
     await type(retry);
     get(".composer .btn-primary").click();
     await wait(() => area().value === "" && document.querySelector(".msg-streaming"), "POST pending");
-    assert.ok(get<HTMLButtonElement>(".stash-btn").disabled);
+    assert.ok(get<HTMLButtonElement>("#more-tabs .stash-btn").disabled);
     press(".composer textarea", "s", { ctrlKey: true });
     assert.equal(localStorage.getItem("videcy:stash:" + child.id), "separate stash");
     press(".composer textarea", "s", { metaKey: true });
@@ -671,7 +695,7 @@ try {
   }
   await expectError("404");
   assert.equal(area().value, retry);
-  assert.equal(get<HTMLButtonElement>(".stash-btn").disabled, false);
+  assert.equal(get<HTMLButtonElement>("#more-tabs .stash-btn").disabled, false);
   assert.equal(localStorage.getItem("videcy:stash:" + child.id), "separate stash");
   await type("");
   press(".composer textarea", "s", { metaKey: true });
@@ -705,9 +729,9 @@ try {
     await send(retry);
     await expectError("会话正在运行 (409)");
     assert.equal(area().value, retry);
-    choose("#backend-select", "test:b");
+    choose("#model-picker #backend-select", "test:b");
     await expectError("409");
-    assert.equal(get<HTMLSelectElement>("#backend-select").value, "local:harness");
+    assert.equal(get<HTMLSelectElement>("#model-picker #backend-select").value, "local:harness");
     buttons("从这里分支")[0]!.click();
     await wait(() => buttons("创建分支").length, "409 branch");
     buttons("创建分支")[0]!.click();
@@ -731,10 +755,10 @@ try {
   assert.equal(area().value, "draft A");
   assert.equal(all(".msg").length, 0);
   assert.ok(area().disabled && get<HTMLButtonElement>(".composer .btn-primary").disabled);
-  assert.ok(get<HTMLButtonElement>(".stash-btn").disabled);
+  assert.ok(get<HTMLButtonElement>("#more-tabs .stash-btn").disabled);
   press(".composer textarea", "s", { ctrlKey: true });
   assert.equal(localStorage.getItem("videcy:stash:" + a.id), null);
-  assert.ok(!get(".context-range").textContent!.includes("0 / 0"));
+  assert.ok(!get("[data-context-count]").textContent!.includes("0 / 0"));
   assert.equal(all(".empty-state").length, 0);
   get(".chat-error button").click();
   await wait(() => !document.querySelector(".chat-error"), "dismiss history error");
@@ -771,12 +795,12 @@ try {
   console.log("PASS · stream disconnected after user_message · exact draft restored · history synchronized");
 
   intercept = url => url === "/api/sessions" ? request("/api/sessions-list-unavailable") : undefined;
-  choose("#backend-select", "test:b");
+  choose("#model-picker #backend-select", "test:b");
   await expectError("sessions-list-unavailable");
   intercept = undefined;
   assert.equal(app.store.getSession(a.id)!.backendId, "test:b");
-  assert.equal(get<HTMLSelectElement>("#backend-select").value, "test:b");
-  assert.equal(get(".session-item.active .session-sub").textContent, "test:b");
+  assert.equal(get<HTMLSelectElement>("#model-picker #backend-select").value, "test:b");
+  assert.equal(get(".session-item.active").getAttribute("data-backend"), "test:b");
   await send("keep confirmed backend");
   assert.equal(runs.at(-1)!.backendId, "test:b");
   assert.equal(app.store.getSession(a.id)!.backendId, "test:b");
@@ -910,20 +934,20 @@ try {
     for (const id of ["agent-a", "agent-b"]) ctx.registerPreset({ id, name: id, instructions: id });
   } });
   await wait(() => document.querySelector('#preset-select option[value="agent-a"]'), "shared presets");
-  choose("#preset-select", "agent-a");
+  choose("#model-picker #preset-select", "agent-a");
   const previousStops = cancelPaths.length;
   const startCount = runs.length;
   await type("background");
   get(".composer .btn-primary").click();
   const inBackground = () => document.querySelector(".msg-streaming .msg-body")?.textContent === "response background";
   await wait(() => inBackground() && row(a.id).querySelector(".session-run-dot"), "A running");
-  get(".brand button").click();
+  get("[data-action=new-session]").click();
   await wait(() => !area().disabled && all(".msg").length === 0 && all(".session-item").length === 3, "New during A");
   const parallel = app.store.listSessions()[0]!;
   assert.equal(parallel.backendId, "local:harness");
   await changeBackend(parallel.id, "test:b");
   assert.equal(preset(), "");
-  choose("#preset-select", "agent-b");
+  choose("#model-picker #preset-select", "agent-b");
   await send("parallel B");
   assert.equal(runs.at(-1)!.presetId, "agent-b");
   assert.equal(lastReply().querySelector(".msg-body")!.textContent, "response parallel B");
@@ -1154,8 +1178,8 @@ try {
   row(a.id).click();
   await wait(() => !document.querySelector(".branch-origin") && !area().disabled &&
     lastReply().querySelector(".msg-body")?.textContent?.includes("background backend change"), "return to changed A");
-  assert.equal(get<HTMLSelectElement>("#backend-select").value, "local:harness");
-  assert.equal(get(".session-item.active .session-sub").textContent, "local:harness");
+  assert.equal(get<HTMLSelectElement>("#model-picker #backend-select").value, "local:harness");
+  assert.equal(get(".session-item.active").getAttribute("data-backend"), "local:harness");
   await send("use current model");
   assert.equal(runs.at(-1)!.backendId, "local:harness");
   assert.equal(runs.at(-1)!.model, "queued-model");
@@ -1183,7 +1207,7 @@ try {
   assert.ok(document.querySelector(".branch-origin"));
   assert.equal(all(".msg").length, createdBranch.branch!.inheritedCount);
   assert.equal(createRequests, 1);
-  get(".brand button").click();
+  get("[data-action=new-session]").click();
   await expectError("session-list-failed");
   const createdSession = app.store.listSessions()[0]!;
   assert.equal(createdSession.branch, undefined);
@@ -1202,7 +1226,7 @@ try {
     if (!url.startsWith("/api/plugins/file/")) return;
     return init?.method === "DELETE" ? request("/api/unknown", init) : request("/api/plugins/file/missing.ts");
   };
-  get(".tabs button:last-child").click();
+  get(".studio-toggle").click();
   await wait(() => document.querySelector(".notice-err")?.textContent?.includes("404"), "file load failure");
   assert.equal(get<HTMLTextAreaElement>(".code-editor").value, "");
   intercept = (url, init) => init?.method === "DELETE" ? request("/api/unknown", init) : undefined;
@@ -1251,10 +1275,21 @@ try {
   row(traceId).click();
   await wait(() => liveTrace() && streamPaths.length > streamsBeforeTrace, "trace replay");
   assert.equal(all(".msg-streaming .trace-tool").length, 1);
+  const readingPane=get(".messages");
+  Object.defineProperties(readingPane,{
+    scrollHeight:{value:1600,configurable:true},clientHeight:{value:400,configurable:true},
+    scrollTop:{value:240,writable:true,configurable:true},
+  });
+  readingPane.dispatchEvent(new window.Event("scroll"));
+  await wait(()=>document.querySelector("[data-action=scroll-to-bottom]"),"history scroll lock");
   traceResult.resolve();
   await wait(() => document.querySelector('.msg-streaming details[data-status="error"]'), "live tool results");
   assert.match(get('.msg-streaming details[data-status="ok"]').textContent!, /success/);
   assert.match(get(".msg-streaming .msg-usage").textContent!, /90/);
+  assert.equal(readingPane.scrollTop,240,"live delta must not take over history");
+  get("[data-action=scroll-to-bottom]").click();
+  await wait(()=>readingPane.scrollTop===1600&&!document.querySelector("[data-action=scroll-to-bottom]"),"resume following");
+  console.log("PASS · scroll lock survives live chunks and resumes on explicit request");
   traceEnd.resolve();
   await wait(() => !document.querySelector(".msg-streaming") && lastReply()?.querySelector(".msg-duration") && !area().disabled, "saved trace");
   assert.equal(lastReply().querySelectorAll("details summary").length, 3);
@@ -1279,7 +1314,7 @@ try {
   Reflect.deleteProperty(navigator, "clipboard");
   assert.equal(inspections, 0);
   assert.equal(document.querySelector(".inspector-panel"), null);
-  assert.equal(document.querySelector(".tabs .inspector-toggle"), null);
+  assert.equal(document.querySelector(".sidebar .inspector-toggle"), null);
   const toggle = () => get(".topbar .inspector-toggle").click();
   toggle();
   await wait(() => document.querySelector(".inspector-anchor")?.textContent?.includes("50 / 100"), "context anchor");
@@ -1358,7 +1393,7 @@ try {
   const oldBackend = '#backend-select option[value="test:b"]';
   await wait(() => document.querySelector<HTMLOptionElement>(oldBackend)?.disabled, "unmounted backend option");
   assert.equal(get(oldBackend).textContent, "✗ test:b (已卸载)");
-  assert.equal(get<HTMLSelectElement>("#backend-select").value, "test:b");
+  assert.equal(get<HTMLSelectElement>("#model-picker #backend-select").value, "test:b");
   assert.equal(patches, patchesBeforeUnload);
   assert.ok(get<HTMLButtonElement>(".composer .btn-primary").disabled);
   assert.equal(area().value, "draft during unload");
@@ -1395,6 +1430,8 @@ try {
 
   const sessionRow = `.session-item[data-session-id="${legacy.id}"]`;
   const action = (name: string) => get<HTMLButtonElement>(sessionRow + ` [data-action="${name}"]`);
+  get("[data-action=search]").click();
+  await wait(()=>document.querySelector(".session-search"),"expand filters");
   const filterTab = (name: string) => get<HTMLButtonElement>(`.session-filter-tab[data-filter="${name}"]`);
   async function input(selector: string, value: string) {
     const field = get<HTMLInputElement>(selector);
@@ -1416,14 +1453,15 @@ try {
     press(field,key);
     await wait(() => !document.querySelector(field) && !action(name).disabled, "close " + name);
   }
-  assert.equal(get(sessionRow).querySelector("button"), action("delete"));
+  assert.deepEqual(all(sessionRow+" .session-actions button").map(b=>b.getAttribute("data-action")),
+    ["favorite","pin","rename","group","archive","delete"]);
   await editRow("rename","discard","Escape");
   assert.equal(app.store.getSession(legacy.id)?.title,"Legacy traces");
   await editRow("rename","Studio_75%");
   await editRow("group"," Team 甲 ");
   assert.equal(get(sessionRow+" .session-title").textContent,"Studio_75%");
-  assert.equal(get(sessionRow+" .session-sub").textContent,"local:harness");
-  assert.equal(get(sessionRow+" .session-group-tag").textContent,"Team 甲");
+  assert.equal(get(sessionRow).getAttribute("data-backend"),"local:harness");
+  assert.equal(get(sessionRow).getAttribute("data-group"),"Team 甲");
   choose(".session-group-filter","Team 甲");
   await wait(() => all(".session-item").length === 1, "exact group");
   // Domino cannot match an empty value attribute with [value=""].
@@ -1434,7 +1472,7 @@ try {
   await wait(() => all(".session-item").length > 1, "all groups");
   await editRow("group","");
   assert.equal(app.store.getSession(legacy.id)?.groupName,undefined);
-  assert.equal(document.querySelector(".session-group-tag"),null);
+  assert.equal(get(sessionRow).getAttribute("data-group"),null);
   console.log("PASS · rename and Escape · set, filter and clear group · row DOM contract");
 
   const beforeSearch = app.store.listSessions({archived:"all"}).length;
@@ -1468,10 +1506,16 @@ try {
   await wait(() => document.querySelector(sessionRow+".active") && !area().disabled, "back to active");
   console.log("PASS · empty search creates nothing · literal search · archive and restore");
 
-  const workspaceButton = () => get<HTMLButtonElement>(".workspace-bar button");
-  assert.equal(get(".workspace-cwd").textContent,process.cwd());
+  const workspaceButton = () => get<HTMLButtonElement>("[data-composer-action=select-cwd]");
+  assert.equal(workspaceButton().title,process.cwd());
   workspaceButton().click();
   await wait(() => document.querySelector(".workspace-cwd-input"), "open cwd");
+  await input(".workspace-cwd-input","cancelled");
+  buttons("取消编辑")[0]!.click();
+  await wait(() => !document.querySelector(".workspace-cwd-input"), "cancel cwd");
+  workspaceButton().click();
+  await wait(() => document.querySelector(".workspace-cwd-input"), "one click reopens cancelled cwd");
+  assert.equal(get<HTMLInputElement>(".workspace-cwd-input").value, process.cwd());
   await input(".workspace-cwd-input","package.json");
   buttons("保存目录")[0]!.click();
   await wait(() => document.querySelector(".chat-error")?.textContent?.includes("400") && !area().disabled, "file rejected");
@@ -1502,10 +1546,16 @@ try {
   }
   await input(".workspace-cwd-input"," ./tests ");
   buttons("保存目录")[0]!.click();
-  await wait(() => document.querySelector(".workspace-cwd")?.textContent === resolve("tests") && !workspaceButton().disabled, "switch cwd");
+  await wait(() => workspaceButton().title === resolve("tests") && !workspaceButton().disabled, "switch cwd");
   assert.equal(document.querySelector(".workspace-cwd-input"),null);
   assert.equal(document.querySelector(".chat-error"),null);
   assert.equal(app.store.getSession(legacy.id)?.cwd,resolve("tests"));
+  workspaceButton().click();
+  await wait(() => document.querySelector(".workspace-cwd-input"), "one click reopens saved cwd");
+  assert.equal(get<HTMLInputElement>(".workspace-cwd-input").value, resolve("tests"));
+  buttons("取消编辑")[0]!.click();
+  await wait(() => !document.querySelector(".workspace-cwd-input"), "close saved cwd");
+  console.log("PASS · one click reopens cwd after cancellation and successful save");
   await type("workspace lock");
   get(".composer .btn-primary").click();
   await wait(() => document.querySelector(".msg-streaming"), "running in workspace");
@@ -1521,7 +1571,7 @@ try {
   await wait(() => document.querySelector(sessionRow+".active") && !area().disabled,"show before New");
   choose(".session-group-filter","New group");
   await Bun.sleep(15);
-  buttons("+ New")[0]!.click();
+  get("[data-action=new-session]").click();
   await wait(() => get<HTMLInputElement>(".session-search").value === "" && !area().disabled &&
     document.querySelector(".session-item.active .session-title")?.textContent === "New Session", "New resets filters");
   assert.equal(get<HTMLSelectElement>(".session-group-filter").value,"");
@@ -1563,6 +1613,8 @@ try {
   const forkRow = `.session-item[data-session-id="${fork.id}"]`;
   root = mount();
   await wait(() => document.querySelector(forkRow+".active") && buttons("带回原会话").length && !area().disabled,"select fork");
+  get("[data-action=search]").click();
+  await wait(()=>document.querySelector(".session-search"),"expand filters");
   await input(".session-search","Filtered fork");
   await wait(() => !document.querySelector(originRow) && buttons("回到原会话")[0]?.disabled === false,"filtered parent reachable");
   assert.ok(get(".branch-origin").textContent?.includes("Origin R4"));
@@ -1583,7 +1635,7 @@ try {
 
   assert.ok(all(".session-group-filter option").some(o => o.textContent === "New group"));
   intercept = failList;
-  buttons("+ New")[0]!.click();
+  get("[data-action=new-session]").click();
   await expectError("list-failed");
   intercept = undefined;
   assert.equal(filterTab("active").getAttribute("aria-pressed"), "true");
@@ -1608,8 +1660,8 @@ try {
   await wait(() => document.querySelector(sourceRow+".active") && !area().disabled && all("#preset-select option").length > 2,
     "palette fixture");
   const paletteRuns = runs.length;
-  const exportButton = () => get<HTMLButtonElement>('.workspace-bar [data-action="export-md"]');
-  const trigger = ".topbar-actions .command-palette-trigger";
+  const exportButton = () => get<HTMLButtonElement>('#more-tabs [data-action="export-md"]');
+  const trigger = "#more-tabs .command-palette-trigger";
   const search = ".command-palette-input";
   const dialog = '.command-palette[role="dialog"][aria-modal="true"]';
   const item = (id:string) => get<HTMLButtonElement>(`.command-palette-item[data-item-id="${id}"]`);
@@ -1647,7 +1699,7 @@ try {
     exportCalls.push((init?.method ?? "GET")+" "+url);
     return pendingExport.promise.then(() => request(url,init));
   };
-  assert.equal(workspaceButton().textContent?.trim(),"切换目录");
+  assert.equal(workspaceButton().textContent?.trim(),process.cwd().split("/").pop());
   exportButton().click();
   await wait(() => exportButton().disabled, "pending export");
   await openPalette();
@@ -1676,7 +1728,8 @@ try {
   intercept = undefined;
   console.log("PASS · real Markdown GET, Blob, attachment click, revoke, busy state and 500 recovery · zero runs");
 
-  assert.equal(all(".tabs button").length,2);
+  assert.equal(all(".studio-toggle").length,1);
+  assert.equal(get(".studio-toggle").getAttribute("aria-pressed"),"false");
   assert.equal(get(trigger).getAttribute("aria-haspopup"),"dialog");
   const ctrl = {ctrlKey:true};
   const cmd = {metaKey:true};
@@ -1971,6 +2024,8 @@ try {
       document.querySelector('[data-file-path="package.json"]'), "open Artifacts & load tree");
     assert.equal(document.querySelector(".inspector-panel"), null);
     assert.equal(get(".artifacts-toggle").getAttribute("aria-expanded"), "true");
+    assert.equal(get(".artifacts-toggle").getAttribute("data-active"), "false");
+    assert.equal(get(".files-toggle").getAttribute("data-active"), "true");
 
     // Preview package.json via CodeBlock
     get<HTMLButtonElement>('.artifact-file-btn[data-file-path="package.json"]').click();
@@ -1985,6 +2040,30 @@ try {
     get<HTMLButtonElement>('[data-artifact-tab="changes"]').click();
     await wait(() => document.querySelector(".artifact-panel .artifact-meta")?.textContent?.includes("分支："),
       "load git changes");
+
+    // A bounded diff preview alone must not disable a fully listed index.
+    const artifactIntercept = intercept;
+    for (const filesTruncated of [true, false]) {
+      intercept = (url, init) => url.startsWith("/api/ext/workspace-artifacts/changes?")
+        ? Promise.resolve(Response.json({
+            isGitRepo: true, files: [{ path: "visible.txt", staged: true, status: "A " }],
+            truncated: true, filesTruncated, diff: "",
+          }))
+        : artifactIntercept(url, init);
+      get('[data-artifact-tab="commit"]').click();
+      await wait(() => document.querySelector(".git-editor .git-file-list")?.textContent?.includes("visible.txt"),
+        "load staged file in commit view");
+      const message = get<HTMLTextAreaElement>(".git-editor textarea");
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(message, "reviewed");
+      message.dispatchEvent(new window.Event("input", { bubbles: true }));
+      await Bun.sleep(15);
+      assert.equal(buttons("提交已暂存的变更")[0].disabled, filesTruncated);
+      if (filesTruncated) assert.match(get('.git-editor [role="alert"]').textContent!, /文件列表.*截断/);
+      get('[data-artifact-tab="changes"]').click();
+      await wait(() => document.querySelector(".artifact-changes-list"), "return to changes");
+    }
+    intercept = artifactIntercept;
+    console.log("PASS · commit blocked for truncated file lists, allowed for a truncated diff alone");
 
     // Mutual exclusion with Inspector (Ctrl+Shift+I opens Inspector & closes Artifacts; Ctrl+Shift+E flips back)
     const fireKey = (key: string, opts: Record<string, unknown> = {}) =>
@@ -2069,6 +2148,7 @@ try {
     await wait(() => document.querySelector(".artifact-panel"), "open Artifacts for R15");
     get<HTMLButtonElement>('[data-artifact-tab="terminal"]').click();
     await wait(() => document.querySelector(".artifact-term-input"), "switch to Terminal tab");
+    assert.match(get(".artifact-term-body .artifact-meta").textContent!, /空闲/);
 
     setInputValue(".artifact-term-input", 'echo "Live ready http://127.0.0.1:4173/demo"');
     await wait(() => !get<HTMLButtonElement>('[data-action="terminal-run"]').disabled, "terminal run enabled");
@@ -2297,12 +2377,12 @@ async function editStudio(selector: string, value: string) {
 const studioRoot = mount();
 try {
   const sends = runs.length;
-  await wait(() => document.querySelector(".topbar > .header-widgets .widget-action-btn") &&
+  await wait(() => document.querySelector("#run-options > .header-widgets .widget-action-btn") &&
     !get<HTMLButtonElement>(".inspector-toggle").disabled, "header widget");
   get(".inspector-toggle").click();
   await wait(() => document.querySelector(".inspector-panel .widget-action-btn"), "inspector action");
   for (const [slot, selector] of [
-    ["header",".topbar > .header-widgets"], ["composer",".composer-wrap > .composer-widgets"],
+    ["header","#run-options > .header-widgets"], ["composer",".composer-wrap > .composer-widgets"],
     ["sidebar",".sidebar .widget-slot"], ["inspector",".inspector-panel"],
   ]) {
     const button = get(selector + " .widget-actions .widget-action-btn");
@@ -2317,7 +2397,7 @@ try {
   assert.equal(studio.store.listMessages(studio.store.listSessions()[0]!.id).length,0);
   console.log("PASS · four widget slots dispatch registered commands · Markdown feedback closes · zero runs");
 
-  get(".tabs button:last-child").click();
+  get(".studio-toggle").click();
   await wait(() => document.querySelector(".plugin-editor .config-editor"), "load config");
   const card = (name:string) => all(".plugin-card").find(c => c.querySelector("strong")?.textContent === name)!;
   const toggle = () => card("user:probe").querySelector<HTMLButtonElement>('[data-action="toggle-plugin"]')!;
@@ -2464,7 +2544,7 @@ try {
   }
   console.log("PASS · JS, MJS and MTS drafts preserve extension and hot-load all three templates");
 
-  get(".tabs button:first-child").click();
+  get(".studio-toggle").click();
   await wait(() => document.querySelector(".inspector-panel"),"reopen inspector");
   await studio.pluginHost.saveAndReloadPlugin("malformed.ts",`export default {
     name:"malformed",
@@ -2533,14 +2613,25 @@ const r17CaptureDownload = (event: MouseEvent) => {
   if (blob) r17Downloads.push({ filename: link.getAttribute("download")!, blob });
 };
 document.addEventListener("click", r17CaptureDownload);
-intercept = (url, init) => r17App.fetch(new Request("http://localhost" + url, init));
+const initialFileRead = Promise.withResolvers<void>();
+const releaseInitialFile = Promise.withResolvers<void>();
+const deliveredInitialFile = Promise.withResolvers<void>();
+intercept = async (url, init) => {
+  const response = await r17App.fetch(new Request("http://localhost" + url, init));
+  if (url === "/api/plugins/file/omni.ts" && !init?.method) {
+    initialFileRead.resolve();
+    await releaseInitialFile.promise;
+    deliveredInitialFile.resolve();
+  }
+  return response;
+};
 const r17Root = mount();
 try {
-  await wait(() => document.querySelector('.workspace-bar [data-action="export-json"]'), "r17 workspace buttons");
+  await wait(() => document.querySelector('#more-tabs [data-action="export-json"]'), "r17 workspace buttons");
   const r17Card = (name: string) => all(".plugin-card").find((c) => c.querySelector("strong")?.textContent === name);
 
   // 1. Plugin Studio capability panorama
-  get(".tabs button:last-child").click();
+  get(".studio-toggle").click();
   await wait(() => r17Card("user:r17-omni")?.querySelector('[data-cap-kind="tool"]'), "r17 capability pills");
   const omniCard = r17Card("user:r17-omni")!;
   const toolPill = omniCard.querySelector('[data-cap-kind="tool"]')!;
@@ -2554,8 +2645,13 @@ try {
   console.log("PASS · Plugin Studio renders Tools (desc + params), Routes, Commands, Widgets and Presets per plugin");
 
   // 2. One-click starter plugin template -> Verify -> Save & Hot-Reload
+  await initialFileRead.promise;
   get('[data-action="new-plugin-template"]').click();
   await wait(() => get(".editor-toolbar strong").textContent === "custom-plugin.ts", "starter template loaded");
+  releaseInitialFile.resolve();
+  await deliveredInitialFile.promise;
+  await Bun.sleep(25);
+  assert.equal(get(".editor-toolbar strong").textContent, "custom-plugin.ts", "late file reads must not overwrite the template");
   const starterCode = get<HTMLTextAreaElement>(".code-editor").value;
   for (const token of ["registerCommand", "registerTool", "registerRoute"]) {
     assert.ok(starterCode.includes(token), "missing " + token);
@@ -2569,8 +2665,8 @@ try {
   console.log("PASS · New Plugin Template prefills valid skeleton -> Verify -> Save & Hot-Reload displays live capabilities");
 
   // 3. Session JSON export & import round-trip + error recovery
-  get(".tabs button:first-child").click();
-  await wait(() => document.querySelector('.workspace-bar [data-action="export-json"]'), "back to workbench");
+  get(".studio-toggle").click();
+  await wait(() => document.querySelector('#more-tabs [data-action="export-json"]'), "back to workbench");
   const origSession = r17App.store.listSessions()[0]!;
   r17App.store.updateSession(origSession.id, { title: "R17 Backup", groupName: "ArchiveTest" });
   r17App.store.appendMessage({ sessionId: origSession.id, role: "user", content: "Export me cleanly" });
@@ -2581,7 +2677,7 @@ try {
     backendId: origSession.backendId,
     meta: { thinking: "r17-thought", durationMs: 19 },
   });
-  get<HTMLButtonElement>('.workspace-bar [data-action="export-json"]').click();
+  get<HTMLButtonElement>('#more-tabs [data-action="export-json"]').click();
   await wait(() => r17Downloads.length === 1, "json download captured");
   assert.ok(r17Downloads[0]!.filename.endsWith(".json"), r17Downloads[0]!.filename);
   const exportedJson = JSON.parse(await r17Downloads[0]!.blob.text()) as {
@@ -2676,12 +2772,14 @@ try {
       "R19 bootstrap",
     );
     get(".theme-toggle").click();
-    await wait(() => document.documentElement.getAttribute("data-theme") === "light", "early toggle");
+    await wait(() => document.documentElement.getAttribute("data-theme") === "dark", "early toggle");
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
     assert.equal(all("[data-settings-tab]").length, 7);
-    assert.equal(document.documentElement.getAttribute("data-theme"), "light");
+    assert.equal(document.documentElement.getAttribute("data-theme"), "dark");
+    choose('.settings-body select[name="theme"]', "light");
+    await wait(()=>saved()&&document.documentElement.getAttribute("data-theme")==="light","apply light");
     for (const [name, value, attr] of [
       ["theme", "dark", "theme"],
       ["density", "compact", "density"],
@@ -2703,9 +2801,9 @@ try {
     });
     key(modal, "Escape");
     await wait(() => !document.querySelector(modal), "close settings");
-    get(".brand .btn-primary").click();
+    get("[data-action=new-session]").click();
     await wait(
-      () => get<HTMLSelectElement>("#backend-select").value === "api:openai" && !area().disabled,
+      () => get<HTMLSelectElement>("#model-picker #backend-select").value === "api:openai" && !area().disabled,
       "new with configured backend",
     );
     get(".settings-toggle").click();
@@ -2901,9 +2999,9 @@ try {
     assert.ok(document.querySelector(".prompt-popover"));
     key(chat, "Escape");
     await wait(() => !document.querySelector(".prompt-popover"), "dismiss completion");
-    choose("#backend-select", "local:harness");
+    choose("#model-picker #backend-select", "local:harness");
     await wait(
-      () => !area().disabled && get<HTMLSelectElement>("#backend-select").value === "local:harness",
+      () => !area().disabled && get<HTMLSelectElement>("#model-picker #backend-select").value === "local:harness",
       "offline slash backend",
     );
     await type("/help");
@@ -3497,7 +3595,7 @@ try {
     const worker = bound();
     await wait(()=>active(worker) && document.querySelector(".worker-origin")?.textContent?.includes("隔离盲审"),"worker dispatch");
     assert.equal(server.store.getSession(worker)?.parentSessionId,standalone);
-    assert.equal(get(".session-item.active .session-sub").textContent,"test:b");
+    assert.equal(get(".session-item.active").getAttribute("data-backend"),"test:b");
     assert.equal(get(".session-item.active .session-worker-tag").textContent,"board");
     assert.equal(all(".workers-bar").length,0);
     get(".board-toggle").click();
@@ -3568,7 +3666,9 @@ try {
     const atCapacity = () => get<HTMLButtonElement>('[data-action="new-worker"]').disabled;
     await wait(()=>all("[data-worker-id]").length===8 && atCapacity() && !server.runManager.listRuns().length,"8/8 worker limit");
     const removeWorker = '.session-item[data-session-id="'+second.id+'"] [data-action="delete"]';
-    await wait(()=>!get<HTMLButtonElement>(removeWorker).disabled,"idle Worker deletable");
+    const expandWorkers = document.querySelector<HTMLButtonElement>('[data-parent-id="'+standalone+'"][aria-expanded="false"]');
+    expandWorkers?.click();
+    await wait(()=>document.querySelector(removeWorker)&&!get<HTMLButtonElement>(removeWorker).disabled,"idle Worker deletable");
     get(removeWorker).click();
     await wait(()=>!server.store.getSession(second.id) && all("[data-worker-id]").length===7 && !atCapacity(),"delete restores worker capacity");
     assert.match(get(".workers-bar").textContent!,/Workers \(7\/8\)/);
@@ -3599,7 +3699,7 @@ try {
     get(selector).click();
     await wait(()=>document.querySelector(selector+".active") && !area().disabled,"media session selected");
   };
-  const previewCount = () => all(".composer-attachments img").length;
+  const previewCount = () => all(".composer .composer-attachments img").length;
   const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   const png = new File([Buffer.from(data,"base64")],"pixel.png",{type:"image/png"});
   const chooseFiles = (...files:File[]) => {
@@ -3705,9 +3805,9 @@ try {
     button("speak-message").click();
     await wait(()=>spoken.length===3,"reading before tab change");
     const beforeTab = cancelled;
-    get(".tabs button:last-child").click();
+    get(".studio-toggle").click();
     await wait(()=>cancelled>beforeTab,"tab change stops speech");
-    get(".tabs button:first-child").click();
+    get(".studio-toggle").click();
     await wait(()=>document.querySelector(".msg-actions") && !area().disabled,"return to chat");
     await server.kernel.mountPlugin({name:"verify:speech", setup(ctx) {
       ctx.onBeforeRun(async ({request}) => {
@@ -3750,5 +3850,146 @@ try {
       assert.ok(stopped===3 && cancelled>beforeUnmount);
       console.log("PASS · R23 unmount stops both speech APIs");
     }
+  }
+}
+
+// Project trees, non-destructive composer actions, and IME guards in the mounted workbench.
+{
+  persistent.clear();
+  storage.clear();
+  const server=await createVidecyApp({cwd:process.cwd(),pluginsDir:resolve("plugins"),dbPath:":memory:",watchPlugins:false});
+  intercept=(url,init)=>server.fetch(new Request("http://localhost"+url,init));
+  const create=(title:string,parentSessionId?:string)=>server.store.createSession({title,parentSessionId,cwd:process.cwd(),backendId:"local:harness"});
+  const groups=[0,4,5,6].map(n=>{
+    const main=create("项目 "+n);
+    for(let i=0;i<n;i++)create("子会话 "+n+"-"+i,main.id);
+    return main;
+  });
+  const six=groups[3],five=groups[2];
+  const children=(id:string)=>server.store.listSessions().filter(s=>s.parentSessionId===id);
+  const sixth=children(six.id)[5];
+  server.store.updateSession(groups[0].id,{pinned:true});
+  const toggle=(id:string)=>get('[data-parent-id="'+id+'"]');
+  const action=(name:string)=>get<HTMLButtonElement>('[data-composer-action="'+name+'"]');
+  const toolbar=(name:string)=>get('[data-toolbar-item="'+name+'"]');
+  const loaded=()=>document.querySelector(".session-item.active")&&!area().disabled;
+  let root=mount();
+  try{
+    await wait(loaded,"project list");
+    assert.deepEqual(all("[data-toolbar-item]").map(b=>b.getAttribute("data-toolbar-item")),
+      ["favorite","pin","message-count","outline","run-action","files","changes","commit","terminal","browser","artifacts","sidechat","more-tabs","window-controls"]);
+    assert.equal(all('[data-toolbar-item="window-controls"] button[disabled]').length,2);
+    assert.deepEqual(all("[data-composer-action]").map(b=>b.getAttribute("data-composer-action")),
+      ["attach-file","more-options","select-cwd","reasoning-effort","select-model","optimize-prompt","send"]);
+    assert.equal(all(".show-children").length,2);
+    assert.equal(all(".session-item").length,16);
+    assert.equal(toggle(five.id).textContent,"显示全部（还有 1 条）");
+    assert.equal(toggle(six.id).textContent,"显示全部（还有 2 条）");
+    toggle(six.id).click();
+    await wait(()=>all(".session-item").length===18,"expand six");
+    assert.equal(toggle(five.id).getAttribute("aria-expanded"),"false");
+    assert.equal(toggle(six.id).textContent,"收起");
+    toggle(six.id).click();
+    await wait(()=>all(".session-item").length===16,"collapse six");
+    get(".command-palette-trigger").click();
+    await wait(()=>document.querySelector('[data-item-id="session:'+sixth.id+'"]'),"sixth command palette entry");
+    get('[data-item-id="session:'+sixth.id+'"]').click();
+    await wait(()=>document.querySelector('[data-session-id="'+sixth.id+'"].active')&&loaded(),"reveal selected child");
+    assert.equal(toggle(six.id).getAttribute("aria-expanded"),"true");
+    toggle(six.id).click();
+    await Bun.sleep(20);
+    assert.equal(toggle(six.id).getAttribute("aria-expanded"), "true");
+    assert.ok(document.querySelector('[data-session-id="'+sixth.id+'"].active'), "collapse must not hide the selected sixth child");
+    assert.equal(toggle(five.id).getAttribute("aria-expanded"), "false");
+    get(".sidebar-tools button:nth-child(2)").click();
+    await wait(()=>document.querySelector('[data-session-id="'+groups[0].id+'"].active')&&loaded(),"history back");
+    toggle(six.id).click();
+    await wait(()=>toggle(six.id).getAttribute("aria-expanded")==="false", "collapse after leaving sixth child");
+    get(".sidebar-tools button:nth-child(3)").click();
+    await wait(()=>document.querySelector('[data-session-id="'+sixth.id+'"].active')&&loaded(),"history forward");
+    console.log("PASS · selected sixth child stays visible until selection changes");
+    console.log("PASS · 0/4/5/6 children, independent fold, automatic reveal, history and strict control order");
+    action("more-options").click();
+    await wait(()=>all('[data-menu="options"] button').length===6,"options");
+    assert.deepEqual(all('[data-menu="options"] button').map(el=>el.textContent),["让此会话持续工作","定时发送","删除","重复回复","工具与技能","隐身模式"]);
+    assert.ok(buttons("重复回复")[0].disabled);
+    buttons("隐身模式")[0].click();
+    await wait(()=>server.store.getSession(sixth.id)?.isolated&&loaded(),"isolation");
+    action("reasoning-effort").click();
+    await wait(()=>buttons("高").length,"effort");
+    buttons("高")[0].click();
+    await wait(()=>server.store.getSession(sixth.id)?.reasoningEffort==="high"&&loaded(),"effort patch");
+    const count=runs.length;
+    await type("@pack");
+    await wait(()=>document.querySelector(".mention-popover"),"IME file picker");
+    for(const mods of [{isComposing:true},{keyCode:229},{keyCode:229,ctrlKey:true,shiftKey:true}]){
+      const e=new window.Event("keydown",{bubbles:true,cancelable:true});
+      Object.assign(e,{key:"Enter",...mods});
+      area().dispatchEvent(e);
+      assert.equal(e.defaultPrevented,false);
+      await Bun.sleep(10);
+      assert.equal(area().value,"@pack");
+      assert.ok(document.querySelector(".mention-popover"));
+    }
+    const original="  需要优化\n  保留原文  ";
+    await type(original);
+    action("optimize-prompt").click();
+    await wait(()=>document.querySelector('[data-action="restore-original-prompt"]'),"local optimization");
+    assert.match(get(".composer-notice").textContent!,/本地规则整理/);
+    await type(area().value+" 编辑");
+    get('[data-action="restore-original-prompt"]').click();
+    await wait(()=>area().value===original,"restore exact draft");
+    assert.equal(runs.length,count);
+    const input=area();
+    for(const name of ["outline","files","changes","commit","terminal","browser","sidechat","sidechat"]){
+      toolbar(name).click();
+      await Bun.sleep(30);
+      assert.ok(input===area());
+      assert.equal(area().value,original);
+    }
+    await send("重试同一条消息");
+    await type("保留新草稿");
+    action("more-options").click();
+    await wait(()=>buttons("重复回复").length,"repeat available");
+    buttons("重复回复")[0].click();
+    await wait(()=>server.store.listMessages(sixth.id).length===4&&!document.querySelector(".msg-streaming"),"append repeat");
+    assert.equal(area().value,"保留新草稿");
+    assert.deepEqual(server.store.listMessages(sixth.id).filter(m=>m.role==="user").map(m=>m.content),["重试同一条消息","重试同一条消息"]);
+    action("more-options").click();
+    await wait(()=>buttons("让此会话持续工作").length,"continuation option");
+    buttons("让此会话持续工作")[0].click();
+    await wait(()=>server.store.getSession(sixth.id)?.keepWorking && loaded(),"continuation enabled");
+    const gates = Array.from({length:4}, () => Promise.withResolvers<void>());
+    let round = 0;
+    await server.kernel.mountPlugin({name:"verify:progress", setup(ctx) {
+      ctx.onBeforeRun(() => gates[round++].promise);
+    }});
+    try {
+      await type("检查剩余轮次");
+      get(".composer .btn-primary").click();
+      for (const [i, gate] of gates.entries()) {
+        await wait(() => round === i+1 && document.querySelector(".composer-notice")?.textContent?.includes(
+          "剩余自动续跑 "+(3-i)+" 轮"), "continuation countdown "+(3-i));
+        gate.resolve();
+      }
+      await wait(()=>!document.querySelector(".msg-streaming") && loaded(),"continuation completed");
+      assert.equal(round,4);
+      console.log("PASS · live composer displays 3 → 2 → 1 → 0 continuation rounds");
+    } finally {
+      for (const gate of gates) gate.resolve();
+      await server.kernel.unmountPlugin("verify:progress");
+    }
+    buttons("隐藏工具栏")[0].click();
+    await wait(()=>!document.querySelector(".toolbar"),"hide");
+    root.unmount();
+    root=mount();
+    await wait(()=>document.querySelector("[data-action=restore-toolbar]")&&loaded(),"persist hidden");
+    get("[data-action=restore-toolbar]").click();
+    await wait(()=>all("[data-toolbar-item]").length===14,"restore toolbar");
+    console.log("PASS · IME, six options, isolation, effort, restore, append-only repeat, panels, toolbar persistence");
+  }finally{
+    root.unmount();
+    await server.close();
+    intercept=undefined;
   }
 }

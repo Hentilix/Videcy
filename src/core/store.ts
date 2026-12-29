@@ -107,6 +107,8 @@ interface SessionRow {
   parent_session_id: string | null;
   worker_role: string | null;
   isolated: number;
+  reasoning_effort: SessionRecord["reasoningEffort"] | null;
+  keep_working: number;
   archived_at: number | null;
   pinned_at: number | null;
   favorite: number | null;
@@ -184,6 +186,8 @@ export class SessionStore {
         parent_session_id TEXT,
         worker_role TEXT,
         isolated INTEGER NOT NULL DEFAULT 0,
+        reasoning_effort TEXT,
+        keep_working INTEGER NOT NULL DEFAULT 0,
         favorite INTEGER NOT NULL DEFAULT 0
       );
     `);
@@ -193,6 +197,8 @@ export class SessionStore {
     if (!columns.includes("pinned_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER");
     if (!columns.includes("parent_session_id")) this.db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT");
     if (!columns.includes("worker_role")) this.db.exec("ALTER TABLE sessions ADD COLUMN worker_role TEXT");
+    if (!columns.includes("reasoning_effort")) this.db.exec("ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT");
+    if (!columns.includes("keep_working")) this.db.exec("ALTER TABLE sessions ADD COLUMN keep_working INTEGER NOT NULL DEFAULT 0");
     if (!columns.includes("isolated")) this.db.exec("ALTER TABLE sessions ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0");
     if (!columns.includes("favorite")) this.db.exec("ALTER TABLE sessions ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0");
 
@@ -438,6 +444,10 @@ export class SessionStore {
     return record;
   }
 
+  countArchivedSessions() {
+    return this.db.query<{total:number},[]>("SELECT COUNT(*) AS total FROM sessions WHERE archived_at IS NOT NULL").get()!.total;
+  }
+
   listSessions(filter: SessionListFilter = {}): SessionRecord[] {
     const group = filter.group;
     const favSql = filter.favorite ? " AND s.favorite = 1" : "";
@@ -680,6 +690,9 @@ export class SessionStore {
     if (!current) return null;
     const updated: SessionRecord = {
       ...current,
+      isolated: patch.isolated ?? current.isolated,
+      keepWorking: patch.keepWorking ?? current.keepWorking,
+      reasoningEffort: patch.reasoningEffort === null ? undefined : patch.reasoningEffort ?? current.reasoningEffort,
       title: patch.title ?? current.title,
       backendId: patch.backendId ?? current.backendId,
       cwd: patch.cwd ?? current.cwd,
@@ -696,7 +709,7 @@ export class SessionStore {
     this.db
       .query(
         `UPDATE sessions
-         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?, pinned_at = ?, favorite = ?
+         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?, pinned_at = ?, favorite = ?, isolated = ?, reasoning_effort = ?, keep_working = ?
          WHERE id = ?`,
       )
       .run(
@@ -709,6 +722,7 @@ export class SessionStore {
         updated.groupName ?? null,
         updated.pinnedAt ?? null,
         updated.favorite ? 1 : 0,
+        updated.isolated ? 1 : 0, updated.reasoningEffort ?? null, updated.keepWorking ? 1 : 0,
         id,
       );
     return updated;
@@ -860,6 +874,8 @@ export class SessionStore {
       id: row.id,
       parentSessionId: row.parent_session_id ?? undefined,
       workerRole: row.worker_role ?? undefined,
+      reasoningEffort: row.reasoning_effort ?? undefined,
+      keepWorking: row.keep_working ? true : undefined,
       isolated: row.isolated ? true : undefined,
       branch: row.parent_id ? {
         parentId: row.parent_id, messageId: row.message_id, inheritedCount: row.inherited_count,

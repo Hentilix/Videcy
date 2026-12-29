@@ -67,7 +67,7 @@ test("malformed settings degrade independently without touching plugin config", 
   const snapshot = await call("/settings");
   expect(snapshot.general).toEqual({
     defaultBackendId: "local:harness",
-    theme: "dark",
+    theme: "light",
     density: "comfortable",
     fontSize: "md",
   });

@@ -10,7 +10,10 @@ import type {
 
 type PendingTurn = QueuedTurn & { attachments?: ImageAttachment[] };
 
+export const MAX_KEEP_WORKING_ROUNDS = 3;
+
 export interface RunSubmitInput {
+  reasoningEffort?: QueuedTurn["reasoningEffort"];
   attachments?: ImageAttachment[];
   sessionId: string;
   prompt: string;
@@ -157,7 +160,7 @@ export class RunManager {
   private readonly handoffs = new Map<string, PendingTurn>();
   private readonly listeners: {
     [K in keyof RunManagerEventMap]: Set<(payload: RunManagerEventMap[K]) => void>
-  } = { "run:start": new Set(), "run:end": new Set(), "queue:updated": new Set() };
+  } = { "run:start": new Set(), "run:progress": new Set(), "run:end": new Set(), "queue:updated": new Set() };
   private closed = false;
 
   constructor(private readonly kernel: VidecyKernel, private readonly store: SessionStore,
@@ -234,6 +237,8 @@ export class RunManager {
     const normalized = normalizeImageAttachments(input.attachments,values);
     if (!normalized.ok) return {status:400,error:normalized.error} as const;
     if (!prompt && !normalized.attachments) return { status: 400, error: "Prompt is required" } as const;
+    if (input.reasoningEffort !== undefined && !["low","medium","high"].includes(input.reasoningEffort))
+      return {status:400,error:"无效的推理强度"} as const;
     if (input.model !== undefined && typeof input.model !== "string") {
       return { status: 400, error: "Invalid model" } as const;
     }
@@ -262,6 +267,7 @@ export class RunManager {
     if (validated.error !== undefined) return { kind: "error", ...validated };
     const { prompt, backendId, model, preset } = validated;
     const item: PendingTurn = {
+      reasoningEffort: input.reasoningEffort ?? validated.session.reasoningEffort,
       ...(validated.attachments && {attachments:validated.attachments}),
       id: crypto.randomUUID(), sessionId, prompt, backendId, model, presetId: preset?.id, enqueuedAt: Date.now(),
     };
@@ -347,71 +353,98 @@ export class RunManager {
     let error: string | undefined;
     let finishReason: string | undefined;
     try {
-      const validated = this.validate(item);
-      if (validated.error !== undefined) throw new Error(validated.error);
-      const { session, backendId, model, preset, prompt, attachments } = validated;
-      if (backendId !== session.backendId || model !== session.model) {
-        this.store.updateSession(sessionId, { backendId, model });
-      }
-      const history = resolveCompactedHistory(this.store.listMessages(sessionId));
-      refreshSecrets(run);
-      const effectiveModel = preset?.model ?? model;
-      const message = this.store.appendMessage({
-        sessionId, role: "user", content: prompt, backendId,
-        model: effectiveModel && redactText(effectiveModel,run.secrets),
-        meta: preset || attachments ? { ...(preset && {presetId:preset.id}), ...(attachments && {attachments}) } : undefined,
-      });
-      if (session.title === "New Session") {
-        this.store.updateSession(sessionId, { title: initialSessionTitle(prompt,attachments) });
-      }
-      broadcast(run, { type: "user_message", message });
-      const {hookRunner,getRedactionValues} = this.options;
-      const ctx = {sessionId,workspacePath:session.cwd};
-      const extra = hookRunner && await hookRunner.runBeforeRun({...ctx,signal});
-      if (signal.aborted) {
-        finishReason = "aborted";
-        broadcast(run, {type:"done",finishReason});
-        return;
-      }
-      const memories = session.isolated ? [] : this.store.listMemories();
-      const values = getRedactionValues?.() ?? [];
-      const safeHistory = values.length ? history.map(m=>redactMessage(m,values)) : history;
-      const {systemPrompt} = resolveSessionSystemPrompt({systemPrompt:preset?.instructions ?? "",query:prompt,
-        workspacePath:session.cwd,isolated:session.isolated,memories,redactionValues:values});
-      const injected = extra && redactText(extra.injectedPrompt,values);
-      const result = await this.kernel.runTurn({
-        sessionId, prompt, attachments, history:safeHistory, branch: session.branch, presetId: preset?.id,
-        systemPrompt: [systemPrompt,injected].filter(Boolean).join("\n\n"), cwd: session.cwd,
-        backendId, model: effectiveModel && redactText(effectiveModel,values), signal,
-      }, event => broadcast(run,event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
-        const turn = {sessionId, userMessageId: message.id, active: true};
-        try {
-          await this.turnContext.run(turn, invoke);
-        } finally {
-          // Callbacks spawned by a hook inherit ALS even after the hook has returned.
-          turn.active = false;
+      for (let round = 0; round <= MAX_KEEP_WORKING_ROUNDS; round++) {
+        const validated = this.validate(item);
+        if (validated.error !== undefined) throw new Error(validated.error);
+        const { session, backendId, model, preset, prompt, attachments } = validated;
+        if (session.keepWorking) {
+          const remainingRounds = MAX_KEEP_WORKING_ROUNDS - round;
+          run.summary.remainingRounds = remainingRounds;
+          broadcast(run, { type: "status", message: round ? "继续工作" : "开始工作", remainingRounds });
+          this.emit("run:progress", { sessionId, runId, remainingRounds });
         }
-      } : undefined);
-      // A hook or a tool may have registered a secret since the source event.
-      refreshSecrets(run);
-      const latest = [...run.secrets];
-      error = result.error && redactText(omitImageData(result.error),latest);
-      finishReason = signal.aborted ? "aborted" : result.finishReason;
-      const { usage, durationMs } = result;
-      const assistantText = redactText(result.assistantText,latest);
-      const thinking = result.thinking && redactText(result.thinking,latest);
-      const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
-      if (assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
-        const reply = this.store.appendMessage({
-          sessionId, role: "assistant", content: assistantText, backendId: redactText(result.backendId,latest),
-          model: result.model && redactText(result.model,latest), meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
-        });
-        broadcast(run, { type: "assistant_message", message: reply });
+        if (backendId !== session.backendId || model !== session.model) {
+          this.store.updateSession(sessionId, { backendId, model });
+        }
+        const history = resolveCompactedHistory(this.store.listMessages(sessionId));
+        refreshSecrets(run);
+        const effectiveModel = preset?.model ?? model;
+        const message = round === 0 ? this.store.appendMessage({
+          sessionId, role: "user", content: prompt, backendId,
+          model: effectiveModel && redactText(effectiveModel,run.secrets),
+          meta: preset || attachments ? { ...(preset && {presetId:preset.id}), ...(attachments && {attachments}) } : undefined,
+        }) : undefined;
+        if (message && session.title === "New Session") {
+          this.store.updateSession(sessionId, { title: initialSessionTitle(prompt,attachments) });
+        }
+        if (message) broadcast(run, { type: "user_message", message });
+        const {hookRunner,getRedactionValues} = this.options;
+        const ctx = {sessionId,workspacePath:session.cwd};
+        const extra = hookRunner && await hookRunner.runBeforeRun({...ctx,signal});
+        if (signal.aborted) {
+          finishReason = "aborted";
+          broadcast(run, {type:"done",finishReason});
+          return;
+        }
+        const memories = session.isolated ? [] : this.store.listMemories();
+        const values = getRedactionValues?.() ?? [];
+        const safeHistory = values.length ? history.map(m=>redactMessage(m,values)) : history;
+        const {systemPrompt} = resolveSessionSystemPrompt({systemPrompt:preset?.instructions ?? "",query:prompt,
+          workspacePath:session.cwd,isolated:session.isolated,memories,redactionValues:values});
+        const injected = extra && redactText(extra.injectedPrompt,values);
+        let sawError = false;
+        let doneReason: string | undefined;
+        const result = await this.kernel.runTurn({
+          sessionId, prompt, attachments, reasoningEffort:item.reasoningEffort, history:safeHistory, branch: session.branch, presetId: preset?.id,
+          systemPrompt: [systemPrompt,injected,session.keepWorking && "若已全部完成，请在回复最后单独一行写 DONE。"].filter(Boolean).join("\n\n"), cwd: session.cwd,
+          backendId, model: effectiveModel && redactText(effectiveModel,values), signal,
+        }, event => {
+          if (event.type === "error") sawError = true;
+          if (event.type === "done") {
+            doneReason = event.finishReason;
+            if (session.keepWorking) return;
+          }
+          broadcast(run, event);
+        }, message && /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
+          const turn = {sessionId, userMessageId: message.id, active: true};
+          try {
+            await this.turnContext.run(turn, invoke);
+          } finally {
+            // Callbacks spawned by a hook inherit ALS even after the hook has returned.
+            turn.active = false;
+          }
+        } : undefined);
+        // A hook or a tool may have registered a secret since the source event.
+        refreshSecrets(run);
+        const latest = [...run.secrets];
+        error = result.error && redactText(omitImageData(result.error),latest);
+        finishReason = signal.aborted ? "aborted" : doneReason ?? result.finishReason ?? (sawError ? "error" : undefined);
+        const { usage, durationMs } = result;
+        const assistantText = redactText(result.assistantText,latest);
+        const thinking = result.thinking && redactText(result.thinking,latest);
+        const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
+        if (assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
+          const reply = this.store.appendMessage({
+            sessionId, role: "assistant", content: assistantText, backendId: redactText(result.backendId,latest),
+            model: result.model && redactText(result.model,latest), meta: { presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
+          });
+          broadcast(run, { type: "assistant_message", message: reply });
+        }
+        if (hookRunner) {
+          await hookRunner.waitForSession(sessionId);
+          await hookRunner.trigger("after_run",ctx);
+        }
+        if (!session.keepWorking) break;
+        if (round === MAX_KEEP_WORKING_ROUNDS || signal.aborted || sawError || finishReason === "error" ||
+            finishReason === "plugin_short_circuit" ||
+            finishReason === "aborted" || /(?:^|\n)[^\S\n]*DONE[.!。！]*\s*$/.test(assistantText) || !assistantText.trim() ||
+            this.queues.get(sessionId)?.length || !this.store.getSession(sessionId)?.keepWorking) {
+          broadcast(run,{type:"done",finishReason:signal.aborted ? "aborted" : finishReason});
+          break;
+        }
+        item = {...item, attachments:undefined, prompt:"继续完成上一轮未完成的任务。"};
       }
-      if (hookRunner) {
-        await hookRunner.waitForSession(sessionId);
-        await hookRunner.trigger("after_run",ctx);
-      }
+
     } catch (cause) {
       error = redactText(omitImageData(cause instanceof Error ? cause.message : String(cause)),run.secrets);
       finishReason = "error";

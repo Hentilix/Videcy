@@ -147,11 +147,13 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           }
         }
 
-        const availableTools = config.kernel?.listTools() ?? [];
+        const optimizing = req.sessionId.startsWith("optimize:");
+        const availableTools = optimizing ? [] : config.kernel?.listTools() ?? [];
         const requestBody: Record<string, unknown> = {
           model,
           messages,
           stream: true,
+          ...(req.reasoningEffort && { reasoning_effort: req.reasoningEffort }),
         };
         if (availableTools.length > 0) {
           requestBody.tools = availableTools.map((t) => ({
@@ -319,6 +321,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           return;
         }
 
+        if (optimizing) throw new Error("提示词优化不能调用工具");
         if (round >= maxToolRounds) {
           emit({ type: "error", message: `Exceeded max tool rounds (${maxToolRounds})` });
           emit({ type: "done", finishReason: "max_tool_rounds" });

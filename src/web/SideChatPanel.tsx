@@ -32,7 +32,9 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
     current.current?.abort();
     current.current = null;
   }, [session.id]);
-  useEffect(() => bottom.current?.scrollIntoView({ block: "nearest" }), [turns, pending]);
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: "nearest" });
+  }, [turns, pending]);
 
   const send = async () => {
     const prompt = draft.trim();
@@ -52,7 +54,7 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
         body: JSON.stringify({ prompt, backendId, includeContext, history }),
       });
       if (!response.ok) throw new Error((await response.json()).error + " (" + response.status + ")");
-      if (!response.body) throw new Error("缺少 Side Chat 响应流");
+      if (!response.body) throw new Error("缺少旁聊响应流");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "", answer = "";
@@ -92,11 +94,11 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
     }
   };
 
-  return <aside className="sidechat-panel" aria-label="Side Chat">
+  return <aside className="sidechat-panel" aria-label="旁聊">
     <header>
-      <strong>Side Chat</strong>
+      <strong>旁聊</strong>
       <button className="btn" disabled={!!pending || !turns.length} onClick={() => { onTurnsChange([]); setError(undefined); }}>清空</button>
-      <button className="icon-btn" aria-label="关闭 Side Chat" onClick={onClose}>×</button>
+      <button className="icon-btn" aria-label="关闭旁聊" onClick={onClose}>×</button>
     </header>
     <select aria-label="侧边问答后端" value={backendId} disabled={!!pending} onChange={e => setSelected(e.target.value)}>
       {backends.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
@@ -126,7 +128,7 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
         }
       }} />
     {pending
-      ? <button className="btn btn-danger" onClick={() => current.current?.abort()}>Stop</button>
-      : <button className="btn btn-primary" disabled={!draft.trim()} onClick={() => void send()}>发送</button>}
+      ? <button className="btn btn-danger" onClick={() => current.current?.abort()}>停止</button>
+      : <button className="btn" disabled={!draft.trim()} onClick={() => void send()}>发送</button>}
   </aside>;
 }

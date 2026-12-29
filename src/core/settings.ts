@@ -22,7 +22,7 @@ export class SettingsError extends Error {
 
 export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   defaultBackendId: "local:harness",
-  theme: "dark",
+  theme: "light",
   fontSize: "md",
   density: "comfortable",
 };

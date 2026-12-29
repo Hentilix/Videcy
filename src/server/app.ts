@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import {
   MAX_MEMORIES, MemoryValidationError, deriveMemoryTitle, normalizeMemoryInput, normalizeMemoryPatch, filterAndRankMemories,
   redactMemory, resolveSessionSystemPrompt,
@@ -304,9 +305,73 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         ok: true,
         cwd: options.cwd,
         pluginsDir: options.pluginsDir,
+        hostname: hostname(),
         pluginsCount: kernel.listPlugins().length,
         ...(instanceToken ? { instanceToken } : {}),
       });
+    }
+
+    if (method === "POST" && pathname === "/api/prompts/optimize") {
+      const secrets = new Set(getRedactionValues());
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body || typeof body.sessionId !== "string" || typeof body.prompt !== "string" ||
+          !body.prompt.trim() || body.prompt.length > 16000 ||
+          (body.model !== undefined && typeof body.model !== "string") ||
+          (body.backendId !== undefined && typeof body.backendId !== "string"))
+        return json({error:"请输入 1 至 16000 个字符并选择有效的模型"},400);
+      const session = store.getSession(body.sessionId);
+      if (!session) return json({error:"Session not found"},404);
+      const backendId = body.backendId ?? session.backendId;
+      const backend = kernel.getBackend(backendId);
+      function refreshSecrets() {
+        for (const value of getRedactionValues()) secrets.add(value);
+      }
+      function safe(text:string) {
+        refreshSecrets();
+        return redactText(text,secrets);
+      }
+      if (!backend || safe(backendId) !== backendId) return json({error:"后端不可用"},400);
+      if (req.signal.aborted) return json({error:"已取消优化"},499);
+      const prompt = safe(body.prompt.trim());
+      if (backendId === "local:harness") {
+        const lines = prompt.split(/\n+/).map(line => line.trim()).filter(Boolean);
+        const details = [...new Set(lines.slice(1))].map(line=>"- "+line.replace(/^[-*]\s+/,""));
+        const optimized = "目标\n"+lines[0]+(details.length ? "\n\n具体要求\n"+details.join("\n") : "");
+        return json({optimized:safe(optimized),mode:"local-heuristic",backendId});
+      }
+      const abort = new AbortController();
+      const timeout = AbortSignal.timeout(25000);
+      const signal = AbortSignal.any([req.signal, timeout, abort.signal]);
+      const model = body.model ?? (backendId === session.backendId ? session.model : undefined);
+      let output = "", failure = "";
+      let sawError = false;
+      function fail(message: string) {
+        sawError = true;
+        failure ||= message.trim() || "提示词优化失败";
+      }
+      const task = isolatedSideChat.run(true, async () => backend.run({
+        sessionId:"optimize:"+crypto.randomUUID(), history:[], cwd:session.cwd, backendId,
+        model:model && safe(model), reasoningEffort:session.reasoningEffort, signal,
+        systemPrompt:"只改写用户提供的提示词。保留原意与约束，明确目标和交付要求。不要执行任务或调用工具，只输出改写后的提示词。",
+        prompt,
+      },event=>{
+        refreshSecrets();
+        if (event.type === "text_delta") output += event.text;
+        if (event.type === "error") fail(event.message);
+        if (event.type === "done" && ["error","aborted"].includes(event.finishReason ?? "")) fail("优化未完成");
+      })).finally(()=>sideChatTasks.delete(task));
+      sideChatTasks.set(task,{abort,shutdownMs:1000});
+      try {
+        await Promise.race([task,new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}))]);
+      } catch (error) {
+        fail(toSafeError(error).message);
+      }
+      if (signal.aborted) return timeout.aborted ? json({error:"优化超时"},504) : json({error:"已取消优化"},499);
+      if (sawError) return json({error:safe(failure)},502);
+      if (safe(backendId) !== backendId) return json({error:"后端名称包含密钥"},400);
+      if (!output.trim()) return json({error:safe("后端未返回提示词")},502);
+      return json({optimized:safe(output.trim()),mode:"model",backendId});
     }
 
     if (method === "GET" && pathname === "/api/backends") {
@@ -561,7 +626,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const rawFavorite = url.searchParams.get("favorite");
       const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
       const values = getRedactionValues();
-      return json({sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(s,values)),
+      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(s,values)),
         groups: store.listGroups(archived).map(group=>redactText(group,values))});
     }
 
@@ -675,16 +740,29 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (sessionMatch) {
       const sessionId = decodeURIComponent(sessionMatch[1]!);
       if (method === "PATCH") {
-        // handleApi has checked closing. Reject before consuming a potentially slow body.
-        if (runManager.isRunning(sessionId)) return conflict();
+        // Keep rejecting untyped streams early when there is no continuation to cancel.
+        const busy = runManager.isRunning(sessionId);
+        if (busy && !store.getSession(sessionId)?.keepWorking &&
+            !req.headers.get("content-type")?.startsWith("application/json")) return conflict();
         if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
         const body = await readObjectBody<SessionUpdatePatch>(req);
         if (closing) return unavailable();
-        if (runManager.isRunning(sessionId)) return conflict();
+        if ((busy || runManager.isRunning(sessionId)) &&
+            !(body?.keepWorking === false && Object.keys(body).length === 1)) return conflict();
         if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
         if (!body) return json({error:"Invalid session patch"}, 400);
         const values = getRedactionValues();
         const patch: SessionUpdatePatch = {};
+        for (const key of ["isolated","keepWorking"] as const) {
+          if (body[key] === undefined) continue;
+          if (typeof body[key] !== "boolean") return json({error:"Invalid "+key},400);
+          patch[key] = body[key];
+        }
+        if (body.reasoningEffort !== undefined) {
+          if (body.reasoningEffort !== null && !["low","medium","high"].includes(body.reasoningEffort))
+            return json({error:"无效的推理强度"},400);
+          patch.reasoningEffort = body.reasoningEffort;
+        }
         if (body.title !== undefined) {
           if (typeof body.title !== "string" || !body.title.trim()) return json({error:"标题不能为空"}, 400);
           patch.title = redactText(body.title.trim(),values);
@@ -1099,6 +1177,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             kernel.on("plugin:unloaded", (p) => push("plugin:unloaded", p)),
             kernel.on("plugin:error", (p) => push("plugin:error", p)),
             runManager.on("run:start", (p) => push("run:start", p)),
+            runManager.on("run:progress", (p) => push("run:progress", p)),
             runManager.on("run:end", (p) => push("run:end", p)),
             runManager.on("queue:updated", (p) => push("queue:updated", {...p,queue:redactQueue(p.queue,getRedactionValues())})),
           ];

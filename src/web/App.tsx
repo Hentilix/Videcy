@@ -1,4 +1,9 @@
+import {Composer} from "./Composer";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Sidebar } from "./Sidebar";
+import { TopBar, type RightPanel } from "./TopBar";
+import { OutlinePanel } from "./OutlinePanel";
+import { Icon } from "./icons";
 import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
 import { BoardModal } from "./BoardModal";
 import { SettingsModal } from "./SettingsModal";
@@ -48,9 +53,9 @@ const THEME_STORAGE_KEY = "videcy:theme";
 
 function loadTheme(): "dark" | "light" {
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+    return localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
@@ -380,16 +385,24 @@ export function App() {
   const settingsWrites = useRef(new Map<keyof GeneralSettings | SettingsSection | SettingsResource, Promise<void>>());
   const generalVersions = useRef({theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
   const appearanceDirtyRef = useRef<ThemeMode | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(()=>window.innerWidth<760);
+  const [hostname,setHostname]=useState("");
+  const [archivedCount,setArchivedCount]=useState(0);
+  const navigation=useRef({ids:[] as string[],index:-1});
+  const [historyIndex,setHistoryIndex]=useState(-1);
   const [backends, setBackends] = useState<BackendInfo[] | null>(null);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [filters, setFilters] = useState(defaultFilters);
   const {searchQuery, archivedFilter, groupFilter, favoriteOnly} = filters;
   const [sessionGroups, setSessionGroups] = useState<string[]>([]);
   const sessionPath = useRef("/api/sessions");
-  const [edit, setEdit] = useState<{id: string; field: "title" | "groupName" | "cwd"; value: string} | null>(null);
+  const [edit, setEdit] = useState<{id: string; field: "title" | "groupName"; value: string} | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
+  let lastUser:MessageRecord|undefined;
+  for(let i=messages.length-1;i>=0;i--){
+    if(messages[i].role==="user"){lastUser=messages[i];break}
+  }
   const [presets, setPresets] = useState<PresetWithOwner[]>([]);
   const [presetsBySession, setPresetsBySession] = useState<Record<string, string>>({});
   const selectedPresetId = activeSessionId ? presetsBySession[activeSessionId] : undefined;
@@ -557,6 +570,7 @@ export function App() {
   const [streamingThinking, setStreamingThinking] = useState("");
   const [streamingTools, setStreamingTools] = useState<ToolCallTrace[]>([]);
   const [streamingUsage, setStreamingUsage] = useState<UsageInfo>();
+  const [roundsLeft,setRoundsLeft]=useState<number>();
   const [statusLine, setStatusLine] = useState("");
   const [runsBySession, setRunsBySession] = useState<Record<string, SessionRunState>>({});
   const runsRequest = useRef(0);
@@ -565,7 +579,18 @@ export function App() {
   const [reading, setReading] = useState<string | null>(null);
   const streamRef = useRef<AbortController | null>(null);
   const [failedReplay, setFailedReplay] = useState<{ runId: string; message: string } | null>(null);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef=useRef<HTMLDivElement>(null);
+  const isNearBottomRef=useRef(true);
+  const [showBottom,setShowBottom]=useState(false);
+  function scrollBottom(smooth=false){
+    const el=messagesRef.current;
+    if(!el)return;
+    isNearBottomRef.current=true;
+    setShowBottom(false);
+    if(smooth&&el.scrollTo&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+      el.scrollTo({top:el.scrollHeight,behavior:"smooth"});
+    else el.scrollTop=el.scrollHeight;
+  }
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const workspaceFilesCacheRef = useRef<Map<string, { files: string[]; fetchedAt: number }>>(new Map());
   const mentionLoadReqRef = useRef(0);
@@ -595,7 +620,6 @@ export function App() {
   const [pendingAttachmentsBySession, setPendingAttachments] = useState<Record<string,ImageAttachment[]>>({});
   const pending = activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : [];
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
-  const imageInput = useRef<HTMLInputElement>(null);
   const [readingImages,setReadingImages] = useState(false);
   const Recognition = getSpeechRecognitionCtor();
   const speech = getSpeechSynthesisApi();
@@ -929,6 +953,12 @@ export function App() {
 
   const selectSession = useCallback((id: string | null) => {
     if (id !== activeSessionIdRef.current) {
+      const h=navigation.current;
+      if(id && h.ids[h.index]!==id){
+        h.ids.splice(++h.index,Infinity,id);
+        setHistoryIndex(h.index);
+      }
+      if(window.innerWidth<760)setSidebarCollapsed(true);
       ++chatErrorEpochRef.current;
       detachStream();
     }
@@ -944,15 +974,23 @@ export function App() {
     void loadMessages(id);
   }, [loadMessages, detachStream, refreshRuns]);
 
+  function navigate(direction:number){
+    const h=navigation.current;
+    const target=h.ids[historyIndex+direction];
+    if(!target)return;
+    return ()=>{h.index=historyIndex+direction;setHistoryIndex(h.index);void openLinkedSession(target)};
+  }
+
   const refreshSessions = useCallback(async () => {
     const reqId = ++sessionsReqIdRef.current;
     const current = () => mountedRef.current && reqId === sessionsReqIdRef.current;
     try {
-      const { sessions, groups }: { sessions: SessionRecord[]; groups: string[] } =
+      const { sessions, groups, archivedCount }: { sessions: SessionRecord[]; groups: string[]; archivedCount:number } =
         await (await api(sessionPath.current)).json();
       if (!current()) return;
       setSessions(sessions);
       setSessionGroups(groups);
+      setArchivedCount(archivedCount);
       if (!sessions.some(s => s.id === activeSessionIdRef.current)) {
         selectSession(sessions[0]?.id ?? null);
       }
@@ -990,13 +1028,13 @@ export function App() {
     await refreshSessions();
   }, [refreshSessions, selectSession]);
 
-  const createSession = useCallback(async (backendId?: string) => {
+  const createSession = useCallback(async (backendId?: string,project?:SessionRecord) => {
     setChangingSession(true);
     try {
       const res = await api("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backendId }),
+        body: JSON.stringify({ backendId,cwd:project?.cwd,groupName:project?.groupName }),
       });
       const { session } = await res.json();
       await openCreatedSession(session);
@@ -1009,6 +1047,7 @@ export function App() {
 
   useEffect(() => {
     mountedRef.current = true;
+    void api("/api/health").then(r=>r.json()).then(data=>setHostname(data.hostname)).catch(reportError);
     void refreshRuns();
     let disposed = false;
     setChangingSession(true);
@@ -1049,6 +1088,16 @@ export function App() {
     es.onerror = () => setKernelLive(false);
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
+      if (event === "run:progress") {
+        const { sessionId, runId, remainingRounds } = payload;
+        setRunsBySession(previous => {
+          const snapshot = previous[sessionId];
+          const run = snapshot?.activeRun;
+          if (!run || run.runId !== runId || (run.remainingRounds !== undefined && run.remainingRounds <= remainingRounds)) return previous;
+          return { ...previous, [sessionId]: { ...snapshot, activeRun: { ...run, remainingRounds } } };
+        });
+        return;
+      }
       if (event.startsWith("plugin:") || event === "run:end") void refreshMetadata();
       if (event === "run:start" || event === "run:end" || event === "queue:updated") {
         // Read authoritative state even for delayed end events from a previous turn.
@@ -1062,9 +1111,21 @@ export function App() {
     return () => es.close();
   }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingText]);
+  useLayoutEffect(()=>{
+    const el=messagesRef.current;
+    if(!el)return;
+    scrollBottom();
+    function track(){
+      const near=el!.scrollHeight-el!.clientHeight-el!.scrollTop<=64;
+      isNearBottomRef.current=near;
+      setShowBottom(!near);
+    }
+    el.addEventListener("scroll",track,{passive:true});
+    return ()=>el.removeEventListener("scroll",track);
+  },[activeSessionId,tab]);
+  useLayoutEffect(()=>{
+    if(isNearBottomRef.current)scrollBottom();
+  },[messages,streamingText,streamingThinking,streamingTools]);
 
   const pluginError = (error: unknown) => setPluginNotice({ ok: false, text: errorText(error) });
 
@@ -1076,15 +1137,18 @@ export function App() {
 
   const openPluginFile = async (filename: string) => {
     resetVerification();
+    // A later selection or a fresh template supersedes this asynchronous file read.
+    const requestId = verifyReqId.current;
     try {
       const res = await api(`/api/plugins/file/${encodeURIComponent(filename)}`);
       const data = await res.json();
+      if (requestId !== verifyReqId.current) return;
       resetVerification();
       setSelectedFile(filename);
       setConfigDraft(null);
       setEditorSource(data.source);
     } catch (error) {
-      pluginError(error);
+      if (requestId === verifyReqId.current) pluginError(error);
     }
   };
 
@@ -1097,8 +1161,8 @@ export function App() {
   const rowBusy = (id: string) => sessionBusy || runsBySession[id]?.running || sending.has(id) || reading === id;
 
   const patchPendingRef = useRef(false);
-  const patchSession = async (id: string, patch: SessionUpdatePatch) => {
-    if (patchPendingRef.current || rowBusy(id)) return;
+  const patchSession = async (id: string, patch: SessionUpdatePatch, onSaved?: () => void) => {
+    if (patchPendingRef.current || (rowBusy(id) && patch.keepWorking!==false)) return;
     patchPendingRef.current = true;
     setChangingSession(true);
     setChatError(null);
@@ -1109,7 +1173,8 @@ export function App() {
         body: JSON.stringify(patch),
       });
       const { session }: { session: SessionRecord } = await res.json();
-      setEdit(null);
+      if (patch.cwd === undefined) setEdit(null);
+      onSaved?.();
       ++sessionsReqIdRef.current;
       const view = session.archivedAt === undefined ? "active" : "archived";
       if ((patch.archived !== undefined && view !== archivedFilter) || (patch.favorite === false && favoriteOnly)) {
@@ -1132,8 +1197,7 @@ export function App() {
 
   function editForm(disabled: boolean) {
     if (!edit) return null;
-    const cwd = edit.field === "cwd";
-    const label = cwd ? "工作目录" : edit.field === "title" ? "会话标题" : "分组名称（留空清除）";
+    const label = edit.field === "title" ? "会话标题" : "分组名称（留空清除）";
     const save = () => void patchSession(edit.id, {[edit.field]:edit.value});
     const cancel = () => {
       setEdit(null);
@@ -1142,16 +1206,16 @@ export function App() {
     return (
       <form className="session-edit" onClick={e => e.stopPropagation()}
         onSubmit={e => { e.preventDefault(); save(); }}>
-        <input autoFocus className={cwd ? "workspace-cwd-input" : "session-edit-input"} aria-label={label}
+        <input autoFocus className="session-edit-input" aria-label={label}
           placeholder={label} value={edit.value} disabled={disabled}
           onChange={e => setEdit({...edit,value:e.target.value})}
           onKeyDown={e => {
-            if (e.nativeEvent.isComposing) return;
+            if (e.nativeEvent.isComposing || e.keyCode===229) return;
             if (e.key === "Escape") cancel();
             if (e.key === "Enter") { e.preventDefault(); save(); }
           }} />
-        <button className="btn btn-primary" type="button" disabled={disabled} onClick={save}>
-          {cwd ? "保存目录" : "保存"}
+        <button className="btn" type="button" disabled={disabled} onClick={save}>
+          保存
         </button>
         <button className="btn" type="button" disabled={sessionBusy} onClick={cancel}>取消编辑</button>
       </form>
@@ -1175,6 +1239,10 @@ export function App() {
         return next;
       });
       const remaining = sessions.filter(s => s.id !== id);
+      const history=navigation.current;
+      history.index-=history.ids.slice(0,history.index+1).filter(entry=>entry===id).length;
+      history.ids=history.ids.filter(entry=>entry!==id);
+      setHistoryIndex(history.index);
       ++sessionsReqIdRef.current;
       setSessions(remaining);
       if (activeSessionId === id) selectSession(remaining[0]?.id ?? null);
@@ -1233,6 +1301,7 @@ export function App() {
     const { signal } = controller;
     streamRef.current = controller;
     setReading(sessionId);
+    setRoundsLeft(undefined);
     setStatusLine("Connecting...");
     try {
       const response = submitted ?? await api(`/api/sessions/${encodeURIComponent(sessionId)}/stream`, { signal });
@@ -1282,7 +1351,10 @@ export function App() {
               clearStreamingMessage();
               break;
             case "source": setStreamingSource(event); break;
-            case "status": setStatusLine(event.message); break;
+            case "status":
+              if(event.remainingRounds!==undefined)setRoundsLeft(event.remainingRounds);
+              setStatusLine(event.message);
+              break;
             case "thinking_delta":
               setStatusLine("Thinking…");
               setStreamingThinking(prev => prev + event.text);
@@ -1497,19 +1569,20 @@ export function App() {
     }
   };
 
-  const handleSend = async (overridePrompt?: string, options?: { steer?: boolean }) => {
+  const handleSend = async (overridePrompt?: string, options?: { steer?: boolean; repeat?:MessageRecord }) => {
     const text = (overridePrompt ?? prompt).trim();
-    const attachments = overridePrompt === undefined && pending.length ? pending : undefined;
+    const attachments = overridePrompt === undefined && pending.length ? pending : options?.repeat?.meta?.attachments;
     if ((!text && !attachments) || composerDisabled || !activeSession) return;
     stopListening();
     const compact = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text);
-    if (compact) {
+    if (compact && !options?.repeat) {
       const parsed = parseCompactArgs(compact[1] ?? "");
       if (!parsed.ok) return setChatError(parsed.error);
       return handleCompact(parsed, overridePrompt === undefined ? prompt : undefined);
     }
     if (sendDisabled) return;
     stopSpeaking();
+    scrollBottom();
     const { id, backendId, model, cwd } = activeSession;
     setMentionState(null);
     setPromptPopoverState(null);
@@ -1517,7 +1590,7 @@ export function App() {
     const submittingDraft = overridePrompt === undefined && !isActiveRunning;
     // Persist the cleared composer even if this view unmounts before the POST headers arrive.
     const queueingDraft = overridePrompt === undefined && isActiveRunning;
-    if (attachments) setPendingAttachments(prev => ({...prev,[id]:[]}));
+    if (attachments && !options?.repeat) setPendingAttachments(prev => ({...prev,[id]:[]}));
     if (submittingDraft) updateDraft(id, "");
     if (queueingDraft) saveDrafts({ ...loadDrafts(PENDING_QUEUE_KEY), [id]: prompt }, PENDING_QUEUE_KEY);
     setChatError(null);
@@ -1526,7 +1599,7 @@ export function App() {
       const mentionCandidates = Array.from(
         new Set(Array.from(text.matchAll(/(?:^|\s)@([^\s@]+)/g), (m) => m[1]!)),
       );
-      if (mentionCandidates.length > 0) {
+      if (!options?.repeat && mentionCandidates.length > 0) {
         let files: string[] = [];
         try {
           files = await loadWorkspaceFiles(id, cwd);
@@ -1604,7 +1677,7 @@ export function App() {
         if (mountedRef.current) void refreshRuns();
       }
     } catch (error) {
-      if (attachments) setPendingAttachments(prev => ({...prev,[id]:attachments}));
+      if (attachments && !options?.repeat) setPendingAttachments(prev => ({...prev,[id]:attachments}));
       if (queueingDraft) settleQueuedDraft(id, prompt, false);
       if (submittingDraft) setDrafts(prev => prev[id] ? prev : { ...prev, [id]: prompt });
       if (activeSessionIdRef.current === id) reportError(error);
@@ -1785,10 +1858,10 @@ export function App() {
     }
   };
 
-  const [rightPanel, setRightPanel] = useState<"none" | "inspector" | "artifacts" | "sidechat">("none");
+  const [rightPanel, setRightPanel] = useState<RightPanel>("none");
   const inspectorOpen = rightPanel === "inspector";
   const sideChatOpen = rightPanel === "sidechat";
-  const artifactsOpen = rightPanel === "artifacts";
+  const artifactsOpen = typeof rightPanel === "object";
   const pluginVersion = plugins.map(p => `${p.name}:${p.status}:${p.loadedAt}`).join("|");
   useEffect(() => {
     workspaceFilesCacheRef.current.clear();
@@ -1868,12 +1941,18 @@ export function App() {
   const toggleArtifacts = useCallback(() => {
     if (!activeSession) return;
     setTab("chat");
-    setRightPanel(panel => (tab === "plugins" || panel !== "artifacts" ? "artifacts" : "none"));
+    setRightPanel(panel => (tab === "plugins" || typeof panel !== "object" ? {kind:"artifacts",tab:"files"} : "none"));
   }, [activeSession, tab]);
 
   useLayoutEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode===229) return;
+      if (e.key==="Escape" && !lightboxImage && !paletteOpen && !settingsOpen && !boardOpen &&
+          !mentionState && !promptPopoverState && !edit && rightPanel!=="none" &&
+          !document.querySelector(".composer-menu") && !(window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) {
+        setRightPanel("none");
+        return;
+      }
       if (lightboxImage && e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -1947,7 +2026,7 @@ export function App() {
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [lightboxImage, paletteOpen, settingsOpen, boardOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  }, [lightboxImage, paletteOpen, settingsOpen, boardOpen, rightPanel, mentionState, promptPopoverState, edit, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -2117,7 +2196,7 @@ export function App() {
     const items = widgets.filter(w => w.slot === slot);
     if (!items.length) return null;
     return <div className={slot === "sidebar" ? "widget-slot" : slot + "-widgets"}>
-      {slot === "sidebar" && <div className="section-label">Plugin Slot · Sidebar</div>}
+
       {items.map(({id, title, payload: raw}) => {
         const payload = widgetPayload(raw);
         return <div key={id} className="widget-card">
@@ -2140,20 +2219,15 @@ export function App() {
 
   return (
     <div className={`layout${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-title">
-            <span className={`dot ${kernelLive ? "dot-ok" : "dot-off"}`} />
-            <strong>Videcy</strong>
-            <span className="pill">ADE v0</span>
-          </div>
-          <button className="btn btn-primary" disabled={sessionBusy} onClick={() => void createSession()}>
-            + New
-          </button>
-        </div>
-
-        <div className="section-label">Sessions</div>
-        <div className="session-filters">
+      <Sidebar sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
+        runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
+        select={selectSession} create={project=>void createSession(undefined,project)} patch={patchSession}
+        remove={handleDeleteSession} edit={(s,field)=>setEdit({id:s.id,field,value:s[field]??""})}
+        editor={id=>edit?.id===id&&editForm(rowBusy(id))}
+        toggle={toggleSidebar} back={navigate(-1)} forward={navigate(1)} widgets={renderWidgets("sidebar")}
+        clearSearch={()=>changeFilters({...defaultFilters,archivedFilter})}
+        filtered={!!(searchQuery||groupFilter||favoriteOnly)}
+        filters={<div className="session-filters">
           <input type="search" className="session-search" aria-label="搜索会话" placeholder="搜索标题、分组或目录"
             value={searchQuery} disabled={sessionBusy} onChange={e => changeFilters({...filters, searchQuery:e.target.value})} />
           {(["active","archived"] as const).map(value => (
@@ -2174,124 +2248,55 @@ export function App() {
             {groupFilter && !sessionGroups.includes(groupFilter) && <option value={groupFilter}>{groupFilter}</option>}
             {sessionGroups.map(group => <option key={group} value={group}>{group}</option>)}
           </select>
-        </div>
-        <div className="session-list">
-          {sessions.map(s => {
-            const busy = rowBusy(s.id);
-            return (
-              <div key={s.id} data-session-id={s.id}
-                className={`session-item ${s.id === activeSessionId ? "active" : ""}${sessionBusy ? " disabled" : ""}`}
-                aria-disabled={sessionBusy} onClick={() => !sessionBusy && selectSession(s.id)}>
-                {(runsBySession[s.id]?.running || reading === s.id) && <span className="session-run-dot" title="运行中" />}
-                <div className="session-meta">
-                  <div className="session-title">
-                    {s.pinnedAt !== undefined && <span className="session-pin-badge" title="已置顶">📌</span>}
-                    {s.favorite && <span className="session-fav-badge" title="已收藏">★</span>}
-                    {s.title}
-                  </div>
-                  <div className="session-sub">{s.backendId}</div>
-                  {s.parentSessionId && <span className="session-worker-tag">{s.workerRole || "Worker"}</span>}
-                  {s.groupName && <span className="session-group-tag">{s.groupName}</span>}
-                </div>
-                {!!runsBySession[s.id]?.queue.length && (
-                  <span className="session-queue-badge">+{runsBySession[s.id].queue.length}</span>
-                )}
-                <div className="session-actions" onClick={e => e.stopPropagation()}>
-                  <button className="icon-btn" title="Delete session" data-action="delete" disabled={busy}
-                    onClick={() => void handleDeleteSession(s.id)}>×</button>
-                  <button data-action="pin" disabled={busy}
-                    onClick={() => void patchSession(s.id, {pinned:s.pinnedAt === undefined})}>
-                    {s.pinnedAt === undefined ? "置顶" : "取消置顶"}
-                  </button>
-                  <button data-action="favorite" disabled={busy}
-                    onClick={() => void patchSession(s.id, {favorite:!s.favorite})}>
-                    {s.favorite ? "取消收藏" : "收藏"}
-                  </button>
-                  <button data-action="rename" disabled={busy}
-                    onClick={() => setEdit({id:s.id, field:"title", value:s.title})}>重命名</button>
-                  <button data-action="group" disabled={busy}
-                    onClick={() => setEdit({id:s.id, field:"groupName", value:s.groupName ?? ""})}>分组</button>
-                  <button data-action="archive" disabled={busy}
-                    onClick={() => void patchSession(s.id, {archived:s.archivedAt === undefined})}>
-                    {s.archivedAt === undefined ? "归档" : "恢复"}
-                  </button>
-                </div>
-                {edit?.id === s.id && edit.field !== "cwd" && editForm(busy)}
-              </div>
-            );
-          })}
-          {!sessions.length && !sessionBusy && <div className="session-empty">没有匹配的会话</div>}
-        </div>
-
-        {renderWidgets("sidebar")}
-      </aside>
-
+        </div>}
+        footer={<>
+          <button className="settings-toggle" title="设置 (⌘,)" aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setSettingsOpen(true)}}><Icon name="settings"/></button>
+          <button title="已归档" aria-pressed={archivedFilter==="archived"} disabled={sessionBusy} onClick={()=>changeFilters({...defaultFilters,archivedFilter:archivedFilter==="active"?"archived":"active"})}><Icon name="archive"/>已归档 {archivedCount}</button>
+          <button className="board-toggle" title="看板" aria-expanded={boardOpen} onClick={openBoard}><Icon name="board"/></button>
+          <button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>
+          <button className="theme-toggle" data-theme={theme} title="切换主题" onClick={toggleTheme}><Icon name={theme==="dark"?"sun":"moon"}/></button>
+        </>}/>
       <main className="main">
-        <header className="topbar">
-          <div className="tabs">
-            <button className={`tab ${tab === "chat" ? "active" : ""}`} onClick={() => setTab("chat")}>
-              Workbench
-            </button>
-            <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>
-              Plugin Studio ({plugins.length})
-            </button>
-          </div>
-
-          {renderWidgets("header")}
-          <div className="backend-picker">
-            <label htmlFor="backend-select">Subscription:</label>
-            <select
-              id="backend-select"
-              disabled={locked || !activeSession}
-              value={activeSession?.backendId ?? "local:harness"}
-              onChange={e => activeSession && void patchSession(activeSession.id, {backendId:e.target.value})}
-            >
-              {backendMissing && (
-                <option value={activeSession.backendId} disabled>✗ {activeSession.backendId} (已卸载)</option>
+        <TopBar session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
+          toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
+          patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
+          extras={<>
+            <button className="inspector-toggle" aria-expanded={inspectorOpen} disabled={!activeSession} onClick={toggleInspector}>上下文检查器</button>
+            <button className="command-palette-trigger" aria-haspopup="dialog" aria-expanded={paletteOpen} onClick={()=>setPaletteOpen(open=>!open)}>命令面板 ⌘K</button>
+            {activeSession&&<>
+                    <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
+                      onClick={() => void exportSession(activeSession.id, "md")}>导出 MD</button>
+                    <button className="btn workspace-export-btn" data-action="export-json" disabled={sessionBusy || exporting}
+                      onClick={() => void exportSession(activeSession.id, "json")}>导出 JSON</button>
+                    <button className="btn workspace-export-btn" data-action="import-json" disabled={sessionBusy || importing}
+                      onClick={() => importInputRef.current?.click()}>导入 JSON</button>
+            </>}
+                  <button className="btn" data-action="voice-input" aria-pressed={listening}
+                    disabled={!Recognition || stashDisabled} onClick={toggleListening}
+                    title={!Recognition ? "当前浏览器不支持语音输入 (Web Speech API)" : "麦克风听写"}>
+                    {listening ? "停止听写" : "听写"}
+                  </button>
+                  {activeSessionId && (prompt.trim() || stashedPrompt) && (
+                    <button className="btn stash-btn" type="button" title="暂存或恢复草稿 (⌘S)" disabled={stashDisabled}
+                      onClick={() => toggleStash(activeSessionId)}>
+                      {stashedPrompt && !prompt.trim() ? "恢复暂存" : "暂存"}
+                    </button>
+                  )}
+          </>}
+          actions={<>
+            {renderWidgets("header")}
+            {activeSession && <WorkersBar key={activeSession.id} session={activeSession} runs={runsBySession} revision={workerRevision}
+              onSelect={openLinkedSession} onCreated={()=>{void refreshRuns(); void refreshSessions();}} />}
+              {commands.length > 0 && (
+                <div className="quick-cmds">
+                  {commands.map((c) => (
+                    <button key={c.name} className="cmd-pill" disabled={composerDisabled} onClick={() => activeSession && updateDraft(activeSession.id, `/${c.name} `)}>
+                      /{c.name}
+                    </button>
+                  ))}
+                </div>
               )}
-              {backends?.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.available ? "● " : "○ "}
-                  {b.name} [{b.kind}]
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="preset-picker">
-            <label htmlFor="preset-select">Agent</label>
-            <select id="preset-select" value={preset?.id ?? ""} disabled={locked || !activeSession}
-              onChange={e => activeSessionId && updatePreset(activeSessionId, e.target.value)}>
-              <option value="">无预设</option>
-              {presets.map(p => {
-                const incompatible = !!p.backendId && p.backendId !== activeSession?.backendId;
-                return (
-                  <option key={p.id} value={p.id} disabled={incompatible}>
-                    {p.name}{incompatible && ` [仅限 ${p.backendId}]`}
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-          <div className="topbar-actions">
-            <button className="btn board-toggle" type="button" aria-haspopup="dialog" aria-expanded={boardOpen}
-              onClick={openBoard}>Board</button>
-            <button className="btn sidebar-toggle" type="button" aria-pressed={!sidebarCollapsed}
-              title="切换侧边栏 (⌘B)" onClick={toggleSidebar}>{sidebarCollapsed ? "☰" : "◧"}</button>
-            <button className="btn settings-toggle" type="button" title="设置中心 (⌘,)" aria-haspopup="dialog"
-              aria-expanded={settingsOpen} onClick={() => { setPaletteOpen(false); setSettingsOpen(true); }}>⚙</button>
-            <button className="btn theme-toggle" type="button" data-theme={theme}
-              title="切换亮色/暗色主题 (⌘⌥⇧A)" onClick={toggleTheme}>{theme === "dark" ? "☀" : "☾"}</button>
-            {tab === "chat" && <button className="btn artifacts-toggle" aria-expanded={artifactsOpen}
-              disabled={!activeSession} onClick={toggleArtifacts}>Artifacts</button>}
-            {tab === "chat" && <button className="btn sidechat-toggle" aria-expanded={sideChatOpen}
-              disabled={!activeSession} onClick={toggleSideChat}>Side Chat</button>}
-            {tab === "chat" && <button className="btn inspector-toggle" aria-expanded={inspectorOpen}
-              disabled={!activeSession} onClick={toggleInspector}>Inspector</button>}
-            <button className="btn command-palette-trigger" type="button" aria-haspopup="dialog" aria-expanded={paletteOpen}
-              onClick={() => setPaletteOpen(open => !open)}>命令面板 <kbd className="kbd">⌘K</kbd></button>
-          </div>
-        </header>
+          </>}/>
 
         {commandOutput !== null && <div className="command-output-bar" role="status">
           <div><Markdown text={commandOutput} /></div>
@@ -2313,27 +2318,6 @@ export function App() {
         {tab === "chat" ? (
           <div className="workbench">
           <div className="chat-pane">
-            {activeSession && (
-              <div className="workspace-bar">
-                {edit?.field === "cwd" && edit.id === activeSession.id ? editForm(locked) : (
-                  <>
-                    <code className="workspace-cwd" title={activeSession.cwd}>{activeSession.cwd}</code>
-                    <button className="btn" disabled={locked}
-                      onClick={() => setEdit({id:activeSession.id, field:"cwd", value:activeSession.cwd})}>
-                      切换目录
-                    </button>
-                    <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
-                      onClick={() => void exportSession(activeSession.id, "md")}>导出 MD</button>
-                    <button className="btn workspace-export-btn" data-action="export-json" disabled={sessionBusy || exporting}
-                      onClick={() => void exportSession(activeSession.id, "json")}>导出 JSON</button>
-                    <button className="btn workspace-export-btn" data-action="import-json" disabled={sessionBusy || importing}
-                      onClick={() => importInputRef.current?.click()}>导入 JSON</button>
-                  </>
-                )}
-              </div>
-            )}
-            {activeSession && <WorkersBar key={activeSession.id} session={activeSession} runs={runsBySession} revision={workerRevision}
-              onSelect={openLinkedSession} onCreated={()=>{void refreshRuns(); void refreshSessions();}} />}
             {branch && (
               <div className="branch-origin">
                 <span>{parentSession ? `分支自「${parentSession.title}」` : parentSession === null ? "原会话已删除" : "原会话待确认"} · 继承 {branch.inheritedCount} 条消息</span>
@@ -2343,36 +2327,19 @@ export function App() {
                 </button>
               </div>
             )}
-            <div className="messages">
+            <div className="messages" ref={messagesRef}>
+              {isLoadingMessages&&<div className="skeleton" aria-label="正在读取历史"/>}
               {!isLoadingMessages && !messagesFailed && messages.length === 0 && !streamingText && (
-                <div className="empty-state">
-                  <h2>Videcy Personal ADE</h2>
-                  <p>
-                    微核 + 本地热重载插件 + 多订阅统一会话。你可以随时切换右上角订阅后端继续当前对话，
-                    或切换到 <strong>Plugin Studio</strong> 直接热改本地插件。
-                  </p>
-                  <div className="chips">
-                    {commands.map((c) => (
-                      <button
-                        key={c.name}
-                        className="chip"
-                        disabled={sendDisabled}
-                        onClick={() => void handleSend(`/${c.name}`)}
-                      >
-                        /{c.name} — {c.description}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <div className="empty-state">{activeSession?"想聊点什么？":"选择会话或新建聊天"}</div>
               )}
 
               {messages.map((m, idx) => {
                 const summary = isCompactionMessage(m);
                 const prefix = branchDraft?.messageId === m.id ? messages.slice(0, idx + 1) : null;
                 return (
-                  <div key={m.id} className={`msg msg-${m.role}${summary ? " msg-compaction" : ""}`}>
+                  <div key={m.id} id={"msg-"+m.id} className={`msg msg-${m.role}${summary ? " msg-compaction" : ""}`}>
                     <div className="msg-head">
-                      <span className="msg-role">{m.role === "user" ? "You" : m.role === "system" ? "System" : "Assistant"}</span>
+                      <span className="msg-role">{m.role === "user" ? "你" : m.role === "system" ? "系统" : "助手"}</span>
                       {summary && <span className="msg-meta-badge">上下文摘要</span>}
                       {m.backendId && <span className="msg-backend">{m.backendId}</span>}
                       {m.model && <span className="msg-model">{m.model}</span>}
@@ -2431,42 +2398,24 @@ export function App() {
               {(streamingText || streamingThinking || streamingTools.length > 0 || isActiveRunning || (activeSessionId && sending.has(activeSessionId))) && (
                 <div className="msg msg-assistant msg-streaming">
                   <div className="msg-head">
-                    <span className="msg-role">Assistant</span>
+                    <span className="msg-role">助手</span>
                     {streamingSource && <span className="msg-backend">{streamingSource.backendId}</span>}
                     {streamingSource?.model && <span className="msg-model">{streamingSource.model}</span>}
                     <MessageMetrics usage={streamingUsage} />
                     {statusLine && <span className="msg-status">{statusLine}</span>}
                   </div>
                   <MessageTrace thinking={streamingThinking} toolCalls={streamingTools} />
-                  <div className="msg-body"><Markdown text={streamingText || "..."} /></div>
+                  <div className="msg-body">{streamingText?<Markdown text={streamingText}/>:<div className="skeleton"/>}</div>
                 </div>
               )}
-              <div ref={endRef} />
+
             </div>
 
             <div className="composer-wrap">
-              {activeSession && (
-                <div className="context-range">
-                  {isLoadingMessages ? "正在读取历史…" : messagesFailed ? (
-                    <>
-                      历史加载失败，发送已暂停{" "}
-                      <button className="btn" disabled={sessionBusy} onClick={() => {
-                        setChatError(null);
-                        void loadMessages(activeSession.id);
-                      }}>重试</button>
-                    </>
-                  ) : `下一轮上下文 · 历史消息 ${contextHistory(activeSession.backendId, messages).length} / ${messages.length}`}
-                </div>
-              )}
-              {commands.length > 0 && (
-                <div className="quick-cmds">
-                  {commands.map((c) => (
-                    <button key={c.name} className="cmd-pill" disabled={composerDisabled} onClick={() => activeSession && updateDraft(activeSession.id, `/${c.name} `)}>
-                      /{c.name}
-                    </button>
-                  ))}
-                </div>
-              )}
+              {showBottom&&<button className="btn" data-action="scroll-to-bottom" onClick={()=>scrollBottom(true)}><Icon name="down"/>回到底部</button>}
+              {messagesFailed && activeSession && <div className="history-retry">历史加载失败，发送已暂停
+                <button className="btn" disabled={sessionBusy} onClick={()=>{setChatError(null);void loadMessages(activeSession.id)}}>重试</button>
+              </div>}
               {!!queue?.length && (
                 <div className="queue-bar">
                   {queue.map(item => (
@@ -2512,43 +2461,68 @@ export function App() {
                   ))}
                 </div>
               )}
-              {pending.length > 0 && activeSessionId && (
-                <div className="composer-attachments">
-                  {pending.map(image => (
-                    <div key={image.id} title={image.name}>
-                      <img src={image.dataUrl} alt={image.name} />
-                      <button data-action="remove-attachment" aria-label={"移除 "+image.name}
-                        onClick={() => setPendingAttachments(prev => ({...prev,
-                          [activeSessionId]:prev[activeSessionId].filter(a => a.id !== image.id)}))}>×</button>
-                    </div>
-                  ))}
-                </div>
-              )}
               {interim && <div className="voice-interim" aria-live="polite">{interim}</div>}
-              <div className="composer">
-                <input hidden type="file" ref={imageInput} data-action="attach-image-input"
-                  accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e => {
-                    const files = Array.from(e.currentTarget.files ?? []);
-                    e.currentTarget.value = "";
-                    void attachImages(files);
-                  }} />
-                <textarea
-                  onPaste={e => {
-                    const files = Array.from(e.clipboardData.files ?? []).filter(f => f.type.startsWith("image/"));
-                    if (!files.length) {
-                      for (const item of Array.from(e.clipboardData.items ?? [])) {
-                        if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-                        const file = item.getAsFile();
-                        if (file) files.push(file);
-                      }
-                    }
-                    if (!files.length) return;
+              <Composer key={activeSessionId} session={activeSession} prompt={prompt} composerRef={composerRef}
+                locked={locked} disabled={composerDisabled} sendDisabled={sendDisabled} attachmentDisabled={stashDisabled||readingImages}
+                attachments={pending}
+                removeAttachment={imageId => setPendingAttachments(prev => ({
+                  ...prev, [activeSession!.id]: prev[activeSession!.id].filter(image => image.id !== imageId),
+                }))}
+                running={isActiveRunning} cancelling={activeRun?.cancelling} remaining={reading ? roundsLeft ?? activeRun?.remainingRounds : activeRun?.remainingRounds}
+                update={value=>{updateDraft(activeSession!.id,value);setMentionState(null)}} attachImages={attachImages}
+                send={steer=>void handleSend(undefined,{steer})} stop={()=>void changeRun(activeSession!.id)}
+                repeat={lastUser?()=>void handleSend(lastUser.content,{repeat:lastUser}):undefined}
+                remove={()=>void handleDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
+                request={api} reportError={reportError}
+                directories={[...new Set(sessions.map(s=>s.cwd))].filter(cwd=>cwd!==activeSession?.cwd).slice(0,5)}
+                model={preset?.model||activeSession?.model||backends?.find(b=>b.id===activeSession?.backendId)?.defaultModel||activeSession?.backendId||"选择模型"}
+                modelPicker={<>
+          <div className="backend-picker">
+            <label htmlFor="backend-select">后端</label>
+            <select
+              id="backend-select"
+              disabled={locked || !activeSession}
+              value={activeSession?.backendId ?? "local:harness"}
+              onChange={e => activeSession && void patchSession(activeSession.id, {backendId:e.target.value})}
+            >
+              {backendMissing && (
+                <option value={activeSession.backendId} disabled>✗ {activeSession.backendId} (已卸载)</option>
+              )}
+              {backends?.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.available ? "● " : "○ "}
+                  {b.name} [{b.kind}]
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="preset-picker">
+            <label htmlFor="preset-select">Agent</label>
+            <select id="preset-select" value={preset?.id ?? ""} disabled={locked || !activeSession}
+              onChange={e => activeSessionId && updatePreset(activeSessionId, e.target.value)}>
+              <option value="">无预设</option>
+              {presets.map(p => {
+                const incompatible = !!p.backendId && p.backendId !== activeSession?.backendId;
+                return (
+                  <option key={p.id} value={p.id} disabled={incompatible}>
+                    {p.name}{incompatible && ` [仅限 ${p.backendId}]`}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+                  <form key={activeSession?.backendId+":"+activeSession?.model} onSubmit={e=>{
                     e.preventDefault();
-                    void attachImages(files);
-                  }}
-                  ref={composerRef}
-                  value={prompt}
-                  disabled={composerDisabled}
+                    const model=new FormData(e.currentTarget).get("model") as string;
+                    void patchSession(activeSession!.id,{model:model.trim()});
+                  }}>
+                    <input name="model" aria-label="覆盖模型" placeholder="模型名称，留空使用默认" defaultValue={activeSession?.model} disabled={locked}/>
+                    <button disabled={locked}>应用</button>
+                  </form>
+                  <small data-context-count>{isLoadingMessages?"读取历史中":messagesFailed?"历史加载失败":activeSession&&"下一轮历史 "+contextHistory(activeSession.backendId,messages).length+" / "+messages.length}</small>
+                </>}
                   onChange={(e) => {
                     if (!activeSession) return;
                     const nextVal = e.target.value;
@@ -2561,88 +2535,54 @@ export function App() {
                     setPromptPopoverIndex(0);
                     syncMentionState(nextVal, caret);
                   }}
-                  onKeyDown={(e) => {
-                    if (isActiveRunning && e.key === "Enter" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleSend(undefined, { steer: true });
-                      return;
-                    }
-                    if (promptPopoverState && promptMatches.length && !e.nativeEvent.isComposing) {
+                complete={e=>{
+                    if (promptPopoverState && promptMatches.length) {
                       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                         e.preventDefault();
                         const delta = e.key === "ArrowDown" ? 1 : -1;
                         setPromptPopoverIndex(i => (i + delta + promptMatches.length) % promptMatches.length);
-                        return;
+                        return true;
                       }
                       if (e.key === "Escape") {
                         e.preventDefault();
                         setPromptPopoverState(null);
-                        return;
+                        return true;
                       }
                       if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
                         e.preventDefault();
                         handleInsertPrompt(promptMatches[promptPopoverIndex % promptMatches.length].content, promptPopoverState);
-                        return;
+                        return true;
                       }
                     }
                     if (mentionState && mentionMatches.length > 0) {
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
                         setMentionIndex((i) => (i + 1) % mentionMatches.length);
-                        return;
+                        return true;
                       }
                       if (e.key === "ArrowUp") {
                         e.preventDefault();
                         setMentionIndex((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
-                        return;
+                        return true;
                       }
                       if (e.key === "Enter" || e.key === "Tab") {
                         e.preventDefault();
                         applyMentionSelection(mentionMatches[mentionIndex] ?? mentionMatches[0]!);
-                        return;
+                        return true;
                       }
                       if (e.key === "Escape") {
                         e.preventDefault();
                         e.stopPropagation();
                         setMentionState(null);
-                        return;
+                        return true;
                       }
                     }
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleSend();
-                    }
-                  }}
-                  placeholder="Ask anything, @file to attach workspace context, or /help..."
-                  rows={2}
-                />
-                <div className="composer-actions">
-                  <button className="btn" data-action="attach-image" disabled={stashDisabled || readingImages}
-                    title="添加图片 · 最多 4 张，每张 2 MiB" onClick={() => imageInput.current?.click()}>图片</button>
-                  <button className="btn" data-action="voice-input" aria-pressed={listening}
-                    disabled={!Recognition || stashDisabled} onClick={toggleListening}
-                    title={!Recognition ? "当前浏览器不支持语音输入 (Web Speech API)" : "麦克风听写"}>
-                    {listening ? "停止听写" : "听写"}
-                  </button>
-                  {activeSessionId && (prompt.trim() || stashedPrompt) && (
-                    <button className="btn stash-btn" type="button" title="暂存或恢复草稿 (⌘S)" disabled={stashDisabled}
-                      onClick={() => toggleStash(activeSessionId)}>
-                      {stashedPrompt && !prompt.trim() ? "恢复暂存" : "暂存"}
-                    </button>
-                  )}
-                  {isActiveRunning && activeSessionId && (
-                    <button className="btn btn-danger" disabled={activeRun?.cancelling}
-                      onClick={() => void changeRun(activeSessionId)}>Stop</button>
-                  )}
-                  {isActiveRunning && <button className="btn btn-steer" data-action="steer" title="立即插队 (⌘⇧Enter)"
-                    disabled={sendDisabled || (!prompt.trim() && !pending.length)} onClick={() => void handleSend(undefined, { steer: true })}>立即插队</button>}
-                  <button className="btn btn-primary" disabled={sendDisabled || (!prompt.trim() && !pending.length)} onClick={() => void handleSend()}>
-                    {isActiveRunning ? "加入队列" : "Send"}
-                  </button>
-                </div>
-              </div>
+                    return false;
+                }}
+              />
             </div>
           </div>
+          {rightPanel==="outline"&&<OutlinePanel messages={messages} close={()=>setRightPanel("none")}/>}
           {sideChatOpen && activeSession && <SideChatPanel key={activeSession.id} session={activeSession}
             backends={backends ?? []} turns={sideChatsBySession[activeSession.id] ?? []}
             onTurnsChange={turns => setSideChats(prev => ({ ...prev, [activeSession.id]: turns }))}
@@ -2653,7 +2593,7 @@ export function App() {
             compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
           {artifactsOpen && tab === "chat" && activeSession && (
-            <ArtifactPanel
+            <ArtifactPanel activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
               key={`${activeSession.id}:${activeSession.cwd}`}
               sessionId={activeSession.id}
               cwd={activeSession.cwd}

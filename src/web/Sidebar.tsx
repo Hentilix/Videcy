@@ -1,0 +1,235 @@
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import type { SessionRecord, SessionRunSnapshot, SessionUpdatePatch } from "../core/types";
+import { Icon, type IconName } from "./icons";
+
+export const pathBasename = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop();
+export const projectName = (s: SessionRecord) => s.groupName?.trim() || pathBasename(s.cwd) || "对话";
+const VISIBLE_LIMIT = 4;
+function relativeTime(time: number, now: number) {
+  const minutes = Math.floor((now - time) / 60000);
+  return minutes < 1
+    ? "刚刚"
+    : minutes < 60
+      ? minutes + "m"
+      : minutes < 1440
+        ? Math.floor(minutes / 60) + "h"
+        : Math.floor(minutes / 1440) + "d";
+}
+type Props = {
+  sessions: SessionRecord[];
+  activeId: string | null;
+  busy: boolean;
+  locked: (id: string) => boolean;
+  runs: Record<string, SessionRunSnapshot>;
+  reading: string | null;
+  online: boolean;
+  hostname: string;
+  select: (id: string) => void;
+  create: (project?: SessionRecord) => void;
+  patch: (id: string, p: SessionUpdatePatch) => void;
+  remove: (id: string) => void;
+  edit: (s: SessionRecord, field: "title" | "groupName") => void;
+  editor: (id: string) => ReactNode;
+  filters: ReactNode;
+  filtered: boolean;
+  footer: ReactNode;
+  widgets: ReactNode;
+  clearSearch: () => void;
+  toggle: () => void;
+  back?: () => void;
+  forward?: () => void;
+};
+export function Sidebar(p: Props) {
+  const [search, setSearch] = useState(false);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [expandedChildren, setExpanded] = useState<Record<string, boolean>>({});
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60000);
+    return () => clearInterval(timer);
+  }, []);
+  const byId = new Map(p.sessions.map((s) => [s.id, s]));
+  const children = new Map<string, SessionRecord[]>(),
+    groups = new Map<string, SessionRecord[]>();
+  function parent(s: SessionRecord) {
+    return byId.get(s.parentSessionId ?? "") ?? byId.get(s.branch?.parentId ?? "");
+  }
+  for (const s of p.sessions) {
+    const owner = parent(s);
+    const map = owner ? children : groups;
+    const key = owner?.id ?? projectName(s);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key)!.push(s);
+  }
+  // A nested selection can require more than one ancestor to stay expanded.
+  const requiredOpen: Record<string, boolean> = {};
+  let current = byId.get(p.activeId ?? "");
+  while (current) {
+    const owner = parent(current);
+    if (!owner) break;
+    if (children.get(owner.id)!.indexOf(current) >= VISIBLE_LIMIT) requiredOpen[owner.id] = true;
+    current = owner;
+  }
+  useLayoutEffect(() => {
+    if (!current) return;
+    const group = projectName(current);
+    setCollapsed((prev) => (prev[group] === true ? { ...prev, [group]: false } : prev));
+    if (Object.keys(requiredOpen).length) setExpanded((prev) => ({ ...prev, ...requiredOpen }));
+  }, [p.sessions, p.activeId]);
+
+  function row(s: SessionRecord, depth: number, order: number) {
+    const busy = p.locked(s.id);
+    const run = p.runs[s.id];
+    const buttons: [string, IconName, string, () => void][] = [
+      ["favorite", "favorite", s.favorite ? "取消收藏" : "收藏", () => p.patch(s.id, { favorite: !s.favorite })],
+      ["pin", "pin", s.pinnedAt ? "取消固定" : "固定", () => p.patch(s.id, { pinned: !s.pinnedAt })],
+      ["rename", "edit", "重命名", () => p.edit(s, "title")],
+      ["group", "files", "分组", () => p.edit(s, "groupName")],
+      ["archive", "archive", s.archivedAt ? "恢复" : "归档", () => p.patch(s.id, { archived: !s.archivedAt })],
+      ["delete", "delete", "删除", () => p.remove(s.id)],
+    ];
+    return (
+      <div
+        key={s.id}
+        style={{ order, paddingLeft: 10 + Math.min(depth, 3) * 14 }}
+        data-session-id={s.id}
+        data-backend={s.backendId}
+        data-group={s.groupName}
+        className={"session-item" + (s.id === p.activeId ? " active" : "") + (p.busy ? " disabled" : "")}
+        title={s.title}
+        role="button"
+        tabIndex={p.busy ? -1 : 0}
+        aria-disabled={p.busy}
+        onClick={() => !p.busy && p.select(s.id)}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && ["Enter", " "].includes(e.key)) {
+            e.preventDefault();
+            if (!p.busy) p.select(s.id);
+          }
+        }}
+      >
+        {children.has(s.id) && <Icon name="down" />}
+        {s.pinnedAt && <Icon name="pin" />}
+        {s.favorite && <Icon name="favorite" />}
+        {(run?.running || p.reading === s.id) && <span className="session-run-dot" title="运行中" />}
+        <span className="session-title" title={s.title}>
+          {s.title}
+        </span>
+        {s.workerRole && <small className="session-worker-tag">{s.workerRole}</small>}
+        {!!run?.queue.length && <span className="session-queue-badge">+{run.queue.length}</span>}
+        <time>{relativeTime(s.updatedAt, now)}</time>
+        <div className="session-actions" onClick={(e) => e.stopPropagation()}>
+          {buttons.map(([action, icon, title, click]) => (
+            <button
+              key={action}
+              data-action={action}
+              title={title}
+              aria-label={title}
+              disabled={busy}
+              onClick={click}
+            >
+              <Icon name={icon} />
+            </button>
+          ))}
+        </div>
+        {p.editor(s.id)}
+      </div>
+    );
+  }
+  function tree(roots: SessionRecord[]) {
+    const rows = new Map<string, ReactNode>();
+    const toggles: ReactNode[] = [];
+    let order = 0;
+    function visit(s: SessionRecord, depth: number) {
+      rows.set(s.id, row(s, depth, order++));
+      const list = children.get(s.id) ?? [];
+      const open = requiredOpen[s.id] || expandedChildren[s.id];
+      (open ? list : list.slice(0, VISIBLE_LIMIT)).forEach((c) => visit(c, depth + 1));
+      if (list.length > VISIBLE_LIMIT)
+        toggles.push(
+          <button
+            key={s.id + "-toggle"}
+            style={{ order: order++, paddingLeft: 24 + depth * 14 }}
+            className="show-children"
+            data-parent-id={s.id}
+            aria-expanded={!!open}
+            disabled={requiredOpen[s.id]}
+            title={requiredOpen[s.id] ? "切换会话后可收起" : undefined}
+            onClick={() => setExpanded((prev) => ({ ...prev, [s.id]: !open }))}
+          >
+            {open ? "收起" : "显示全部（还有 " + (list.length - VISIBLE_LIMIT) + " 条）"}
+          </button>,
+        );
+    }
+    roots.forEach((s) => visit(s, 0));
+    // Preserve recency order for keyboard traversal, with project hierarchy in visual order.
+    return (
+      <div className="session-tree">
+        {p.sessions.map((s) => rows.get(s.id))}
+        {toggles}
+      </div>
+    );
+  }
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-tools">
+        <button className="sidebar-toggle" title="折叠侧栏 (⌘B)" onClick={p.toggle}>
+          <Icon name="sidebar" />
+        </button>
+        <button title="后退" disabled={!p.back || p.busy} onClick={p.back}>
+          <Icon name="back" />
+        </button>
+        <button title="前进" disabled={!p.forward || p.busy} onClick={p.forward}>
+          <Icon name="forward" />
+        </button>
+        <button
+          title="搜索会话"
+          data-action="search"
+          aria-expanded={search || p.filtered}
+          onClick={() => {
+            if (p.filtered) p.clearSearch();
+            setSearch(!search && !p.filtered);
+          }}
+        >
+          <Icon name="search" />
+        </button>
+        <button data-action="new-session" title="新建聊天" disabled={p.busy} onClick={() => p.create()}>
+          <Icon name="edit" />
+        </button>
+      </div>
+      <button className="device" popoverTarget="device-info">
+        <Icon name="device" />
+        本机 · <span title={p.hostname}>{p.hostname}</span>
+        <i className={p.online ? "online" : ""} />
+        <Icon name="down" />
+      </button>
+      <div id="device-info" className="floating-menu" popover="auto">
+        <strong>本机 · {p.online ? "在线" : "未连接"}</strong>
+        <p>{p.hostname}</p>单机模式，暂未接入远程设备{p.widgets}
+      </div>
+      {(search || p.filtered) && p.filters}
+      <div className="session-list">
+        {[...groups].map(([name, roots]) => (
+          <section key={name}>
+            <div className="group-heading">
+              <button
+                title={roots[0].cwd}
+                aria-expanded={collapsed[name] !== true}
+                onClick={() => setCollapsed((prev) => ({ ...prev, [name]: prev[name] !== true }))}
+              >
+                <Icon name={collapsed[name] === true ? "forward" : "files"} />
+                <span>{name}</span>
+              </button>
+              <button title="在此项目中新建聊天" disabled={p.busy} onClick={() => p.create(roots[0])}>
+                <Icon name="plus" />
+              </button>
+            </div>
+            {collapsed[name] !== true && tree(roots)}
+          </section>
+        ))}
+        {!p.sessions.length && !p.busy && <div className="session-empty">没有匹配的会话</div>}
+      </div>
+      <footer>{p.footer}</footer>
+    </aside>
+  );
+}

@@ -27,6 +27,7 @@ interface FileResponse {
 
 interface GitFileChange {
   path: string;
+  previousPath?: string;
   status: string;
   staged: boolean;
   unstaged: boolean;
@@ -40,6 +41,7 @@ interface ChangesResponse {
   files: GitFileChange[];
   diff: string;
   truncated: boolean;
+  filesTruncated: boolean;
 }
 
 interface RunnerRunSummary {
@@ -115,7 +117,11 @@ export function validatePreviewUrl(
 const MAX_TERM_OUTPUT_CHARS = 128_000;
 const QUICK_COMMANDS = ["bun test", "bun run typecheck", "bun run build"] as const;
 
+export type ArtifactTab = "files" | "changes" | "commit" | "terminal" | "preview";
+
 export interface ArtifactPanelProps {
+  activeTab: ArtifactTab;
+  onTabChange: (tab:ArtifactTab)=>void;
   sessionId: string;
   cwd: string;
   pluginVersion: string;
@@ -170,6 +176,7 @@ async function readExtError(res: Response, fallback: string): Promise<string> {
 }
 
 export function ArtifactPanel({
+  activeTab:mode, onTabChange:setMode,
   sessionId,
   cwd,
   pluginVersion,
@@ -177,7 +184,31 @@ export function ArtifactPanel({
   onRefresh,
   onClose,
 }: ArtifactPanelProps) {
-  const [mode, setMode] = useState<"files" | "changes" | "terminal" | "preview">("files");
+  const [commitMessage,setCommitMessage] = useState("");
+  const [gitBusy,setGitBusy] = useState(false);
+  const [gitNotice,setGitNotice] = useState("");
+  async function writeGit(file?: GitFileChange, unstage = false) {
+    // For a staged rename with further edits (RM), only the destination still exists in the index.
+    const paths = file && file.previousPath && file.status[unstage ? 0 : 1] === "R"
+      ? [file.path, file.previousPath] : file && [file.path];
+    setGitBusy(true);
+    setGitNotice("");
+    try {
+      const response=await fetch("/api/ext/workspace-artifacts/"+(file?"stage":"commit"),{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({sessionId,cwd,...(file?{paths,unstage}:{message:commitMessage})})
+      });
+      if(!response.ok) throw new Error(await readExtError(response,"Git 操作失败"));
+      const result=await response.json();
+      if(!file){
+        setCommitMessage("");
+        setGitNotice(result.summary);
+      }
+      setRefreshTick(t=>t+1);
+    } catch(error){
+      setGitNotice(error instanceof Error?error.message:String(error));
+    } finally {setGitBusy(false)}
+  }
   const [refreshTick, setRefreshTick] = useState(0);
 
   // Files state
@@ -354,7 +385,7 @@ export function ArtifactPanel({
 
   // Load git changes
   useEffect(() => {
-    if (mode !== "changes") return;
+    if (mode !== "changes" && mode !== "commit") return;
     const reqId = ++changesReqId.current;
     const controller = new AbortController();
     setChangesLoading(true);
@@ -657,7 +688,7 @@ export function ArtifactPanel({
             data-artifact-tab="files"
             onClick={() => setMode("files")}
           >
-            Files
+            文件
           </button>
           <button
             type="button"
@@ -667,11 +698,13 @@ export function ArtifactPanel({
             data-artifact-tab="changes"
             onClick={() => setMode("changes")}
           >
-            Changes
+            变更
             {changesData?.isGitRepo && changesData.files.length > 0 && (
               <span className="artifact-count">{changesData.files.length}</span>
             )}
           </button>
+          <button role="tab" data-artifact-tab="commit" aria-selected={mode==="commit"}
+            className={"artifact-subtab"+(mode==="commit"?" active":"")} onClick={()=>setMode("commit")}>提交</button>
           <button
             type="button"
             role="tab"
@@ -680,7 +713,7 @@ export function ArtifactPanel({
             data-artifact-tab="terminal"
             onClick={() => setMode("terminal")}
           >
-            Terminal
+            终端
             {termStatus === "running" && <span className="artifact-count">●</span>}
           </button>
           <button
@@ -691,7 +724,7 @@ export function ArtifactPanel({
             data-artifact-tab="preview"
             onClick={() => setMode("preview")}
           >
-            Preview
+            浏览器
           </button>
         </div>
         <div className="artifact-header-actions">
@@ -719,7 +752,7 @@ export function ArtifactPanel({
               {treeError}
             </div>
           ) : treeLoading && !treeData ? (
-            <div className="artifact-empty">读取工作区文件树中…</div>
+            <div className="skeleton" aria-label="读取工作区文件树中"/>
           ) : treeData ? (
             <>
               <div className="artifact-meta">
@@ -754,7 +787,7 @@ export function ArtifactPanel({
                   {fileError}
                 </div>
               ) : fileLoading ? (
-                <div className="artifact-empty">读取文件内容中…</div>
+                <div className="skeleton" aria-label="读取文件内容中"/>
               ) : fileData ? (
                 fileData.isBinary ? (
                   <div className="artifact-empty">
@@ -775,6 +808,25 @@ export function ArtifactPanel({
           )}
         </div>
       )}
+      {mode === "commit" && <div className="git-editor">
+        {gitNotice&&<div role="status">{gitNotice}<button onClick={()=>setGitNotice("")}>×</button></div>}
+        {changesError?<div role="alert">{changesError}</div>:changesLoading?<div className="skeleton"/>:
+          !changesData?.isGitRepo?<p>当前目录不是 Git 仓库</p>:<>
+          {changesData.filesTruncated && (
+            <div role="alert">文件列表已截断，无法安全提交。请在终端核对全部变更后提交。</div>
+          )}
+          <div className="git-file-list">
+            {changesData.files.length === 0 && <p>没有变更</p>}
+            {changesData.files.map(file => <div key={file.path}>
+              <span title={file.path}>{file.path}</span>
+              {(file.untracked || file.unstaged) && <button className="btn" disabled={gitBusy} onClick={() => void writeGit(file)}>暂存</button>}
+              {file.staged && <button className="btn" disabled={gitBusy} onClick={() => void writeGit(file, true)}>取消暂存</button>}
+            </div>)}
+          </div>
+          <textarea value={commitMessage} disabled={gitBusy} maxLength={4000} placeholder="提交信息" onChange={e=>setCommitMessage(e.target.value)}/>
+          <button className="btn" disabled={gitBusy || changesData.filesTruncated || !commitMessage.trim() || !changesData.files.some(f=>f.staged)} onClick={()=>void writeGit()}>提交已暂存的变更</button>
+        </>}
+      </div>}
       {mode === "changes" && (
         <div className="artifact-body">
           {changesError ? (
@@ -782,7 +834,7 @@ export function ArtifactPanel({
               {changesError}
             </div>
           ) : changesLoading && !changesData ? (
-            <div className="artifact-empty">读取 Git 变更中…</div>
+            <div className="skeleton" aria-label="读取 Git 变更中"/>
           ) : changesData ? (
             !changesData.isGitRepo ? (
               <div className="artifact-empty">当前工作目录不是 Git 仓库。</div>
@@ -790,7 +842,7 @@ export function ArtifactPanel({
               <>
                 <div className="artifact-meta">
                   <span>分支：{changesData.branch ?? "(unborn HEAD)"}</span>
-                  <span>{changesData.files.length} 个变更</span>
+                  <span>{changesData.files.length} 个变更{changesData.filesTruncated && "（文件列表已截断）"}</span>
                   {selectedDiffPath && (
                     <button
                       type="button"
@@ -846,7 +898,7 @@ export function ArtifactPanel({
                 <div className="artifact-diff-wrap">
                   {changesData.truncated && (
                     <div className="artifact-meta">
-                      <span>Diff 超过上限，已截断显示</span>
+                      <span>{changesData.filesTruncated ? "仅显示部分变更" : "Diff 超过上限，已截断显示"}</span>
                     </div>
                   )}
                   {changesData.diff ? (
@@ -864,6 +916,7 @@ export function ArtifactPanel({
       )}
       {mode === "terminal" && (
         <div className="artifact-body artifact-term-body">
+          <small>命令运行器（非交互式 TTY）</small>
           <form
             className="artifact-term-form"
             onSubmit={(e) => {
@@ -880,7 +933,7 @@ export function ArtifactPanel({
             />
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn"
               data-action="terminal-run"
               disabled={termSubmitting || !termCommand.trim()}
               onClick={() => void runTerminalCommand()}
@@ -929,7 +982,7 @@ export function ArtifactPanel({
                   data-preview-url={url}
                   onClick={() => openInPreview(url)}
                 >
-                  打开 Preview: {url}
+                  打开预览 {url}
                 </button>
               ))}
             </div>
@@ -937,7 +990,7 @@ export function ArtifactPanel({
 
           <div className="artifact-meta">
             <span>
-              状态：{termStatus}
+              状态：{termStatus === "idle" ? "空闲" : termStatus}
               {termExitCode !== null ? ` (exit ${termExitCode})` : ""}
               {termDurationMs !== null ? ` · ${termDurationMs}ms` : ""}
             </span>
@@ -975,6 +1028,7 @@ export function ArtifactPanel({
             className="artifact-preview-controls"
             onSubmit={(e) => {
               e.preventDefault();
+              if (!previewInput.trim()) return;
               setPreviewActiveRaw(previewInput);
               setPreviewReloadTick((t) => t + 1);
             }}
@@ -988,8 +1042,9 @@ export function ArtifactPanel({
             />
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn"
               data-action="preview-go"
+              disabled={!previewInput.trim()}
               onClick={() => {
                 setPreviewActiveRaw(previewInput);
                 setPreviewReloadTick((t) => t + 1);
