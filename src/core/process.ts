@@ -57,6 +57,42 @@ export function terminateProcessTree(pid: number, force = false): boolean {
   }
 }
 
+// Both official CLIs stream stdout and can leave descendants holding either pipe open.
+export function spawnCli(args: string[], cwd: string, signal: AbortSignal) {
+  const proc = Bun.spawn(args, { cwd, detached: !isWindows, stdout: "pipe", stderr: "pipe" });
+  const reader = proc.stdout.getReader();
+  const errors = proc.stderr.getReader();
+  const stderr = (async () => {
+    const decoder = new TextDecoder();
+    let text = "";
+    while (true) {
+      const { done, value } = await errors.read();
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value, { stream: true });
+    }
+  })();
+
+  async function stop() {
+    terminateProcessTree(proc.pid);
+    await Bun.sleep(200);
+    // The group may outlive its leader on POSIX.
+    if (!isWindows || (proc.exitCode === null && !proc.signalCode)) terminateProcessTree(proc.pid, true);
+    await Promise.all([reader.cancel(), errors.cancel(), proc.exited]);
+  }
+  let stopping: Promise<void> | undefined;
+  const onAbort = () => { stopping = stop(); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  return {
+    reader,
+    result: Promise.all([proc.exited, stderr]),
+    async dispose() {
+      signal.removeEventListener("abort", onAbort);
+      await stopping;
+    },
+  };
+}
+
 /**
  * Check whether targetPath is inside (or equal to) parentDir, safely handling
  * sibling-prefix collisions, traversal segments, and Windows drive-letter casing.

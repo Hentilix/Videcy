@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { resolveCompactedHistory } from "./context";
 import type { VidecyKernel } from "./kernel";
 import type { SessionStore } from "./store";
 import type {
@@ -11,6 +13,7 @@ export interface RunSubmitInput {
   model?: string;
   presetId?: string;
   enqueue?: boolean;
+  steer?: boolean;
 }
 
 type StreamResult = { kind: "stream"; runId: string; stream: ReadableStream<Uint8Array> };
@@ -18,6 +21,7 @@ type SubmitError = { kind: "error"; status: 400 | 404 | 409; error: string };
 export type SubmitRunResult =
   | StreamResult
   | { kind: "queued"; item: QueuedTurn; queue: QueuedTurn[] }
+  | { kind: "steered"; item: QueuedTurn; queue: QueuedTurn[]; cancelledRunId: string | null }
   | SubmitError;
 
 interface ActiveRun {
@@ -74,9 +78,18 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
 }
 
 export class RunManager {
+  private readonly turnContext = new AsyncLocalStorage<{sessionId: string; userMessageId: string; active: boolean}>();
+
+  getActiveTurnContext() {
+    const turn = this.turnContext.getStore();
+    return turn?.active ? turn : undefined;
+  }
+
   private readonly activeRuns = new Map<string, ActiveRun>();
   // The FIFO also reserves the session between turns, without retaining a finished run.
   private readonly queues = new Map<string, QueuedTurn[]>();
+  // Reserved only while notifying synchronous listeners of a dequeue, before run:start.
+  private readonly handoffs = new Map<string, QueuedTurn>();
   private readonly listeners: {
     [K in keyof RunManagerEventMap]: Set<(payload: RunManagerEventMap[K]) => void>
   } = { "run:start": new Set(), "run:end": new Set(), "queue:updated": new Set() };
@@ -123,9 +136,8 @@ export class RunManager {
     if (!session) return { status: 404, error: "Session not found" } as const;
     const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
     if (!prompt) return { status: 400, error: "Prompt is required" } as const;
-    if (input.model !== undefined && typeof input.model !== "string" ||
-        input.enqueue !== undefined && typeof input.enqueue !== "boolean") {
-      return { status: 400, error: "Invalid model or enqueue" } as const;
+    if (input.model !== undefined && typeof input.model !== "string") {
+      return { status: 400, error: "Invalid model" } as const;
     }
     const backendId = input.backendId === undefined ? session.backendId : input.backendId;
     if (!this.kernel.getBackend(backendId)) return { status: 400, error: "后端已卸载" } as const;
@@ -140,14 +152,33 @@ export class RunManager {
   submit(input: RunSubmitInput, reqSignal?: AbortSignal): SubmitRunResult {
     const { sessionId } = input;
     if (this.closed) return { kind: "error", status: 409, error: "Run manager closed" };
+    if ((input.enqueue !== undefined && typeof input.enqueue !== "boolean") ||
+        (input.steer !== undefined && typeof input.steer !== "boolean") || (input.enqueue && input.steer)) {
+      return { kind: "error", status: 400, error: "Invalid enqueue or steer" };
+    }
     const queue = this.queues.get(sessionId);
-    if (queue && input.enqueue !== true) return { kind: "error", status: 409, error: "会话正在运行" };
+    if (queue && !input.enqueue && !input.steer) return { kind: "error", status: 409, error: "会话正在运行" };
     const validated = this.validate(input);
     if (validated.error !== undefined) return { kind: "error", ...validated };
     const { prompt, backendId, model, preset } = validated;
     const item: QueuedTurn = {
       id: crypto.randomUUID(), sessionId, prompt, backendId, model, presetId: preset?.id, enqueuedAt: Date.now(),
     };
+    if (queue && input.steer) {
+      const reserved = this.handoffs.get(sessionId);
+      if (reserved) {
+        this.handoffs.delete(sessionId);
+        queue.unshift(reserved);
+      }
+      queue.unshift(item);
+      const updated = this.queueUpdated(sessionId, queue);
+      const run = this.activeRuns.get(sessionId);
+      if (run) {
+        run.summary.cancelling = true;
+        run.abortController.abort();
+      }
+      return { kind: "steered", item: { ...item }, queue: updated, cancelledRunId: run?.summary.runId ?? null };
+    }
     if (queue) {
       queue.push(item);
       return { kind: "queued", item: { ...item }, queue: this.queueUpdated(sessionId, queue) };
@@ -219,7 +250,7 @@ export class RunManager {
       if (backendId !== session.backendId || model !== session.model) {
         this.store.updateSession(sessionId, { backendId, model });
       }
-      const history = this.store.listMessages(sessionId);
+      const history = resolveCompactedHistory(this.store.listMessages(sessionId));
       const message = this.store.appendMessage({
         sessionId, role: "user", content: prompt, backendId, model: preset?.model ?? model,
         meta: preset ? { presetId: preset.id } : undefined,
@@ -232,7 +263,15 @@ export class RunManager {
         sessionId, prompt, history, branch: session.branch, presetId: preset?.id,
         systemPrompt: preset?.instructions ?? "", cwd: session.cwd,
         backendId, model: preset?.model ?? model, signal,
-      }, event => broadcast(run, event));
+      }, event => broadcast(run, event), /^\/compact(?:\s|$)/i.test(prompt) ? async invoke => {
+        const turn = {sessionId, userMessageId: message.id, active: true};
+        try {
+          await this.turnContext.run(turn, invoke);
+        } finally {
+          // Callbacks spawned by a hook inherit ALS even after the hook has returned.
+          turn.active = false;
+        }
+      } : undefined);
       error = result.error;
       finishReason = signal.aborted ? "aborted" : result.finishReason;
       const { assistantText, thinking, toolCalls, usage, durationMs } = result;
@@ -260,16 +299,21 @@ export class RunManager {
       });
       if (this.queues.get(sessionId) === queue) {
         // Invalidated turns can fail before the first await. Unwind before consuming another.
-        queueMicrotask(() => {
+        const advance = () => {
           const next = queue.shift();
           if (!next) {
             this.queues.delete(sessionId);
             return;
           }
+          this.handoffs.set(sessionId, next);
           this.queueUpdated(sessionId, queue);
-          if (!this.closed) this.start(next);
-          else this.queues.delete(sessionId);
-        });
+          // A reentrant steer put the reserved turn back behind itself. Re-select the head.
+          const stillReserved = this.handoffs.delete(sessionId);
+          if (this.closed) this.queues.delete(sessionId);
+          else if (stillReserved) this.start(next);
+          else queueMicrotask(advance);
+        };
+        queueMicrotask(advance);
       }
     }
   }

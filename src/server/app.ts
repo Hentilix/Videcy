@@ -1,11 +1,11 @@
 import {
   buildExportDisposition,
-  buildSessionContext,
+  buildSessionContext, buildSideChatSystemPrompt, contextHistory, parseCompactArgs, validateCompactOptions,
   formatSessionExportJson,
   formatSessionMarkdown,
   validateSessionImportPayload,
 } from "../core/context";
-import type { PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
+import type { CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { SettingsError, SettingsManager } from "../core/settings";
@@ -14,6 +14,7 @@ import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
+import { createDeltaRedactor } from "../core/redaction";
 import { RunManager } from "../core/run-manager";
 
 export interface VidecyAppOptions {
@@ -76,6 +77,14 @@ function validateCwdDirectory(raw: unknown): { ok: true; cwd: string } | { ok: f
   }
 }
 
+function decodeSessionId(encoded: string): string | null {
+  try { return decodeURIComponent(encoded); }
+  catch (error) {
+    if (!(error instanceof URIError)) throw error;
+    return null;
+  }
+}
+
 function sseLine(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
@@ -119,22 +128,33 @@ async function readTextWithByteLimit(
   return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
+async function waitForSideChat(task: Promise<void>, ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([task, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function createVidecyApp(options: VidecyAppOptions): Promise<VidecyApp> {
   const kernel = new VidecyKernel();
   const conflict = () => json({ error: "会话正在运行" }, 409);
   const store = new SessionStore(options.dbPath);
   const runManager = new RunManager(kernel, store);
+  const sideChatTasks = new Map<Promise<void>, { abort: AbortController; shutdownMs: number }>();
   let closing = false;
   const unavailable = () => json({ error: "Server closing" }, 503);
   const eventStreams = new Set<() => void>();
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
 
   const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS);
+  const secrets = settings.createSecretsService();
   const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
   await kernel.mountPlugin({
     name: "core:settings",
     setup(ctx) {
-      ctx.provideService<SecretsService>("secrets", settings.createSecretsService());
+      ctx.provideService<SecretsService>("secrets", secrets);
     },
   });
   await kernel.mountPlugin(createBuiltinBackendsPlugin({
@@ -169,11 +189,29 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         },
         getSession: (sessionId) => store.getSession(sessionId),
         listSessions: () => store.listSessions(),
+        parseCompactArgs,
+        compactSession(sessionId, options = {}) {
+          const turn = runManager.getActiveTurnContext();
+          if (closing || (runManager.isRunning(sessionId) && turn?.sessionId !== sessionId)) {
+            return {ok:false, status:409, error: closing ? "Server closing" : "会话正在运行"};
+          }
+          const error = validateCompactOptions(options);
+          if (error) return {ok:false, status:400, error};
+          const result = store.compactSession(sessionId, turn?.sessionId === sessionId
+            ? {...options, excludeMessageIds:[turn.userMessageId]} : options);
+          if (result.kind === "not_found") return {ok:false, status:404, error:"Session not found"};
+          return result.kind === "skipped"
+            ? {ok:true, compacted:false, reason:result.reason, stats:result.stats}
+            : {ok:true, compacted:true, message:result.message, stats:result.stats};
+        },
         submitTurn: (input) => {
-          const result = runManager.submit({ ...input, enqueue: input.enqueue ?? true });
+          const result = runManager.submit({ ...input, enqueue: input.enqueue === undefined ? !input.steer : input.enqueue });
           if (result.kind === "stream") {
             void result.stream.cancel().catch(() => {});
             return { kind: "started", runId: result.runId };
+          }
+          if (result.kind === "steered") {
+            return { kind: "steered", item: result.item, queueLength: result.queue.length, cancelledRunId: result.cancelledRunId };
           }
           if (result.kind === "queued") {
             return { kind: "queued", item: result.item, queueLength: result.queue.length };
@@ -301,6 +339,24 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         "Content-Disposition": buildExportDisposition(session),
         "Cache-Control": "no-store",
       }});
+    }
+
+    const compactMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/compact$/);
+    if (method === "POST" && compactMatch) {
+      const sessionId = decodeSessionId(compactMatch[1]!);
+      if (sessionId === null) return json({ error: "Invalid session ID" }, 400);
+      if (runManager.isRunning(sessionId)) return conflict();
+      const body = await readObjectBody<CompactSessionOptions>(req);
+      if (!body) return json({error:"Invalid JSON"},400);
+      const {keepRecent, focus} = body;
+      const error = validateCompactOptions({keepRecent, focus});
+      if (error) return json({error},400);
+      if (closing) return unavailable();
+      if (runManager.isRunning(sessionId)) return conflict();
+      const result = store.compactSession(sessionId, {keepRecent, focus});
+      if (result.kind === "not_found") return json({error:"Session not found"},404);
+      const {kind, ...details} = result;
+      return json({compacted:kind === "compacted", ...details});
     }
 
     const contextMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/context$/);
@@ -490,6 +546,123 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({ runs: runManager.listRuns() });
     }
 
+    const sideMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/side-chat$/);
+    if (method === "POST" && sideMatch) {
+      const id = decodeSessionId(sideMatch[1]!);
+      if (id === null) return json({ error: "Invalid session ID" }, 400);
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      const session = store.getSession(id);
+      if (!session) return json({error:"Session not found"},404);
+      if (!body) return json({error:"Invalid JSON"},400);
+      const {prompt, backendId = session.backendId, model, includeContext = true, contextLimit = 8, history = []} = body;
+      if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 32000 ||
+          typeof backendId !== "string" || (model !== undefined && typeof model !== "string") ||
+          typeof includeContext !== "boolean" || typeof contextLimit !== "number" ||
+          !Number.isInteger(contextLimit) || contextLimit < 0 || contextLimit > 20 ||
+          !Array.isArray(history) || history.length > 20 ||
+          history.some(m => !m || !["user","assistant"].includes(m.role) || typeof m.content !== "string")) {
+        return json({error:"Invalid Side Chat request"},400);
+      }
+      const backend = kernel.getBackend(backendId);
+      if (!backend) return json({error:"后端已卸载"},400);
+      const snapshot = includeContext && contextLimit > 0
+        ? contextHistory(backendId, store.listMessages(session.id)).slice(-contextLimit) : [];
+      const systemPrompt = buildSideChatSystemPrompt(includeContext && contextLimit > 0 ? session.title : "Side Chat", snapshot);
+      const sessionId = "sidechat:" + session.id;
+      // Custom backends may also relay messages or errors containing a configured provider key.
+      const values = new Set<string>();
+      let sensitive: string[] = [];
+      const refreshSecrets = () => {
+        for (const value of secrets.getRedactionValues()) values.add(value);
+        for (const provider of BUILTIN_API_PROVIDERS) {
+          const configured = settings.resolveProviderOverride(provider.id)?.apiKey?.trim();
+          const env = process.env[provider.apiKeyEnv]?.trim();
+          if (configured) values.add(configured);
+          if (env) values.add(env);
+        }
+        // Keep rotated values for the entire stream, including partial matches already buffered.
+        if (values.size !== sensitive.length) sensitive = [...values].sort((a, b) => b.length - a.length);
+      };
+      refreshSecrets();
+      const redact = (text: string) => sensitive.reduce((s, value) => s.replaceAll(value, "[REDACTED]"), text);
+      const ephemeral = history.map(({role,content}, i): MessageRecord =>
+        ({id:String(i), sessionId, role, content, createdAt:Date.now()}));
+      const abort = new AbortController();
+      const stop = () => abort.abort();
+      const encoder = new TextEncoder();
+      let task: Promise<void>;
+      let cancelled = false;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (req.signal.aborted) return controller.close();
+          req.signal.addEventListener("abort", stop, {once:true});
+          const finishStream = () => {
+            req.signal.removeEventListener("abort", stop);
+            abort.signal.removeEventListener("abort", finishStream);
+            if (!cancelled) controller.close();
+          };
+          abort.signal.addEventListener("abort", finishStream, { once: true });
+          const send = (event: UnifiedEvent) => {
+            if (!abort.signal.aborted) controller.enqueue(encoder.encode(sseLine(event)));
+          };
+          const deltas = createDeltaRedactor(values, (type, text) => send({ type, text }));
+          const emit = (event: UnifiedEvent) => {
+            if (abort.signal.aborted) return;
+            refreshSecrets();
+            if (event.type === "text_delta" || event.type === "thinking_delta") {
+              deltas.write(event.type, event.text);
+              return;
+            }
+            if (event.type === "done") deltas.flush();
+            if (!sensitive.length) return send(event);
+            // Redact serialized values (including toJSON output) and nested tool argument keys.
+            const frame = JSON.stringify(event, function (field, value) {
+              if (typeof value === "string") return this === event && field === "type" ? value : redact(value);
+              if (typeof value === "number" && values.has(String(value))) return undefined;
+              if (value && typeof value === "object" && value !== event && !Array.isArray(value)) {
+                return Object.fromEntries(Object.entries(value).map(([key, v]) => [redact(key), v]));
+              }
+              return value;
+            });
+            controller.enqueue(encoder.encode("data: " + frame + "\n\n"));
+          };
+          // Track the actual backend lifetime independently of the client's cancellation deadline.
+          task = Promise.resolve().then(async () => {
+            if (abort.signal.aborted) return;
+            await backend.run({
+              sessionId, prompt, history:ephemeral, systemPrompt,
+              cwd:session.cwd, backendId, model:model ?? (backendId === session.backendId ? session.model : undefined),
+              signal:abort.signal,
+            }, emit);
+          }).catch(error => {
+            if (abort.signal.aborted) return;
+            refreshSecrets();
+            deltas.flush();
+            emit({type:"error", message:toSafeError(error).message});
+            emit({type:"done", finishReason:"error"});
+          }).finally(() => {
+            sideChatTasks.delete(task);
+            if (abort.signal.aborted) return;
+            refreshSecrets();
+            deltas.flush();
+            finishStream();
+          });
+          // ACP first requests session/cancel (1500ms) before terminating the process group.
+          sideChatTasks.set(task, { abort, shutdownMs: backend.kind === "acp" ? 3000 : 1000 });
+        },
+        cancel() {
+          cancelled = true;
+          stop();
+          return waitForSideChat(task, 1000);
+        },
+      });
+      return new Response(stream, {headers:{
+        "Content-Type":"text/event-stream; charset=utf-8", "Cache-Control":"no-cache",
+        "X-Videcy-Side-Chat-Context-Count":String(snapshot.length),
+      }});
+    }
+
     const runMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(run|stream|cancel)$/);
     if (runMatch) {
       const sessionId = decodeURIComponent(runMatch[1]!);
@@ -524,6 +697,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           case "not_found": return missing();
           case "idle": return new Response(null, { status: 204 });
           case "error": return json({ error: result.error }, result.status);
+          case "steered": return json({ steered:true, queued:true, item:result.item, queue:result.queue, cancelledRunId:result.cancelledRunId }, 202);
           case "queued": return json({ queued: true, item: result.item, queue: result.queue }, 202);
           case "stream":
             return new Response(result.stream, { headers: {
@@ -676,7 +850,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         const output = await cmd.run(body.args ?? "", { sessionId: session?.id ?? "", cwd, kernel });
         return json({ command: name, output });
       } catch (error) {
-        return json({ error: error instanceof Error ? error.message : String(error) }, 500);
+        const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+        return json({ error: error instanceof Error ? error.message : String(error) },
+          typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500);
       }
     }
 
@@ -831,7 +1007,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     },
     async close(): Promise<void> {
       closing = true;
-      await Promise.all([pluginHost.stopWatch(), runManager.close()]);
+      const draining = [];
+      for (const [task, { abort, shutdownMs }] of sideChatTasks) {
+        abort.abort();
+        draining.push(waitForSideChat(task, shutdownMs));
+      }
+      await Promise.all([pluginHost.stopWatch(), runManager.close(), ...draining]);
       for (const close of eventStreams) close();
       await kernel.disposeAll();
       store.close();

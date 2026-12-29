@@ -37,7 +37,12 @@ export function WidgetActions({actions, onRunAction, runningAction}: ActionProps
   </div>;
 }
 
-export function InspectorPanel({data, inspectorError, widgets, onRunAction, runningAction}: ActionProps & {
+export function InspectorPanel({data, inspectorError, widgets, onRunAction, runningAction,
+  compacting, isRunning, compactNotice, onCompact}: ActionProps & {
+  compacting?: boolean;
+  isRunning?: boolean;
+  compactNotice?: string | null;
+  onCompact?: () => void;
   data: {context: SessionContextSnapshot; stats: UsageStatsSummary} | null;
   inspectorError: string | null;
   widgets: Array<{id: string; title: string; payload: WidgetPayload}>;
@@ -53,6 +58,15 @@ export function InspectorPanel({data, inspectorError, widgets, onRunAction, runn
         <div>{context.backendId} · 约 {context.estimatedTokens} Token</div>
         <div>预设 {context.systemPromptChars} 字符 · 约 {context.systemPromptEstimatedTokens} Token</div>
         {context.hasBeforeRunHooks && <small>发送时插件可能修改请求，估算未计入钩子和草稿。</small>}
+        <div className="inspector-compaction">
+          {context.compaction.compacted && <div>已折叠 {context.compaction.coveredCount} 条 · 约节省 {context.compaction.savedTokens} Token</div>}
+          <div>可压缩 {context.compaction.compactableCount} 条</div>
+          <button className="btn" data-action="compact-now" onClick={onCompact}
+            disabled={isRunning || compacting || !context.compaction.canCompact}>
+            {compacting ? "压缩中…" : "Compact now"}
+          </button>
+          {compactNotice && <div role="status">{compactNotice}</div>}
+        </div>
         <div className="inspector-anchor">
           {anchor ? <>
             <strong>最近{anchor.isFallbackInputTokens ? "输入用量（替代值）" : "上下文记录"} · {anchor.backendId}</strong>
@@ -67,7 +81,8 @@ export function InspectorPanel({data, inspectorError, widgets, onRunAction, runn
         <div>历史消息 · 纳入 {context.messages.filter(m=>m.included).length} / {context.messages.length}</div>
         <ol className="inspector-list">
           {context.messages.map(item => <li key={item.id} data-included={item.included}>
-            <div>{item.included ? "纳入" : "截断"} · {item.role} · 约 {item.estimatedTokens} Token</div>
+            <div>{item.included ? (item.isCompaction ? "摘要 · 纳入" : "纳入")
+              : item.isCompacted ? "已压缩" : "截断"} · {item.role} · 约 {item.estimatedTokens} Token</div>
             <small>{item.preview}</small>
           </li>)}
         </ol>

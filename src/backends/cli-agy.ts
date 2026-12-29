@@ -1,4 +1,4 @@
-import { isWindows, terminateProcessTree } from "../core/process";
+import { spawnCli } from "../core/process";
 import type { AgentBackend, RunRequest, UnifiedEvent } from "../core/types";
 import { formatHandoffPrompt } from "./cli-codex";
 
@@ -48,18 +48,8 @@ export function createAgyBackend(): AgentBackend {
 
       emit({ type: "status", message: "Spawning official Antigravity CLI..." });
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });
-      const proc = Bun.spawn(args, {
-        cwd: req.cwd,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const onAbort = () => (isWindows ? terminateProcessTree(proc.pid, true) : proc.kill());
-      req.signal.addEventListener("abort", onAbort, { once: true });
-      if (req.signal.aborted) onAbort();
-
+      const { reader, result, dispose } = spawnCli(args, req.cwd, req.signal);
       try {
-        const reader = proc.stdout.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         let lastSnapshot = "";
@@ -97,14 +87,13 @@ export function createAgyBackend(): AgentBackend {
           }
         }
 
-        const stderrText = await new Response(proc.stderr).text();
-        const exitCode = await proc.exited;
+        const [exitCode, stderrText] = await result;
         if (exitCode !== 0 && !req.signal.aborted) {
           throw new Error(stderrText.trim() || `agy exited with code ${exitCode}`);
         }
         emit({ type: "done", finishReason: req.signal.aborted ? "aborted" : "stop" });
       } finally {
-        req.signal.removeEventListener("abort", onAbort);
+        await dispose();
       }
     },
   };

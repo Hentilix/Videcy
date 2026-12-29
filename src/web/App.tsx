@@ -3,12 +3,14 @@ import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
 import { SettingsModal } from "./SettingsModal";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
+import { SideChatPanel, type SideChatTurn } from "./SideChatPanel";
 import { Markdown } from "./Markdown";
 import { MessageMetrics, MessageTrace } from "./MessageTrace";
-import { applyToolEvent, contextHistory, mergeUsage, withQuote } from "../core/context";
+import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
 import {
   isCompletedReply,
   type AgentPreset,
+  type CompactSessionOptions,
   type PublicSettingsSnapshot,
   type GeneralSettings,
   type ThemeMode,
@@ -322,6 +324,9 @@ export function App() {
   const [kernelLive, setKernelLive] = useState(false);
 
   // Chat state
+  const [sideChatsBySession, setSideChats] = useState<Record<string, SideChatTurn[]>>({});
+  const [compactingId, setCompactingId] = useState<string | null>(null);
+  const [compactNotice, setCompactNotice] = useState<{id: string; text: string}>();
   const [drafts, setDrafts] = useState(loadDrafts);
   const [stashedPrompt, setStashedPrompt] = useState("");
   const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
@@ -954,6 +959,11 @@ export function App() {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
       updateDraft(id, "");
       updatePreset(id, "");
+      setSideChats(previous => {
+        const next = { ...previous };
+        delete next[id];
+        return next;
+      });
       const remaining = sessions.filter(s => s.id !== id);
       ++sessionsReqIdRef.current;
       setSessions(remaining);
@@ -1232,9 +1242,61 @@ export function App() {
     }, 0);
   }, [activeSession, drafts]);
 
-  const handleSend = async (overridePrompt?: string) => {
+  const bringBackSideChat = (turn: SideChatTurn) => {
+    if (!activeSession || composerDisabled) return;
+    const synthetic: MessageRecord = {
+      id: crypto.randomUUID(), sessionId: activeSession.id, createdAt: Date.now(),
+      role: "assistant", backendId: turn.backendId, content: turn.answer,
+    };
+    updateDraft(activeSession.id, withQuote(prompt, "Side Chat", synthetic));
+    composerRef.current?.focus();
+  };
+
+  const refreshCompaction = async (id: string) => {
+    if (activeSessionIdRef.current !== id) return;
+    setInspectorRevision(revision => revision + 1);
+    await loadMessages(id);
+  };
+
+  const handleCompact = async (options: CompactSessionOptions = {}, submitted?: string) => {
+    if (!activeSession || compactingId) return;
+    const { id } = activeSession;
+    setCompactingId(id);
+    setCompactNotice(undefined);
+    setChatError(null);
+    try {
+      const response = await api("/api/sessions/" + encodeURIComponent(id) + "/compact", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keepRecent: options.keepRecent, focus: options.focus }),
+      });
+      const { compacted, reason, stats } = await response.json();
+      if (submitted !== undefined) setDrafts(prev => {
+        if (prev[id] !== submitted) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      const text = compacted ? "压缩完成，保留 " + stats.keptCount + " 条原文" : reason;
+      setCompactNotice({ id, text });
+      if (!inspectorOpen && activeSessionIdRef.current === id) setCommandOutput(text);
+      await refreshCompaction(id);
+    } catch (error) {
+      if (activeSessionIdRef.current === id) reportError(error);
+    } finally {
+      setCompactingId(null);
+    }
+  };
+
+  const handleSend = async (overridePrompt?: string, options?: { steer?: boolean }) => {
     const text = (overridePrompt ?? prompt).trim();
-    if (!text || sendDisabled || !activeSession) return;
+    if (!text || composerDisabled || !activeSession) return;
+    const compact = /^\/compact(?:\s+([\s\S]*))?$/i.exec(text);
+    if (compact) {
+      const parsed = parseCompactArgs(compact[1] ?? "");
+      if (!parsed.ok) return setChatError(parsed.error);
+      return handleCompact(parsed, overridePrompt === undefined ? prompt : undefined);
+    }
+    if (sendDisabled) return;
     const { id, backendId, model, cwd } = activeSession;
     setMentionState(null);
     setPromptPopoverState(null);
@@ -1313,7 +1375,8 @@ export function App() {
       const response = await api(`/api/sessions/${encodeURIComponent(id)}/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: finalPrompt, backendId, model, presetId: preset?.id, enqueue: isActiveRunning || undefined }),
+        body: JSON.stringify({ prompt: finalPrompt, backendId, model, presetId: preset?.id,
+          ...(options?.steer ? { steer: true } : { enqueue: isActiveRunning || undefined }) }),
       });
       if (queueingDraft) settleQueuedDraft(id, prompt, true);
       if (response.status === 202) {
@@ -1359,6 +1422,10 @@ export function App() {
         body: JSON.stringify({ args: action.args, sessionId: activeSession?.id }),
       });
       setCommandOutput((await res.json()).output);
+      if (activeSession && /^\/?compact$/i.test(action.command)) {
+        setCompactNotice(undefined);
+        await refreshCompaction(activeSession.id);
+      }
     } catch (error) {
       reportError(error);
     } finally {
@@ -1503,8 +1570,9 @@ export function App() {
     }
   };
 
-  const [rightPanel, setRightPanel] = useState<"none" | "inspector" | "artifacts">("none");
+  const [rightPanel, setRightPanel] = useState<"none" | "inspector" | "artifacts" | "sidechat">("none");
   const inspectorOpen = rightPanel === "inspector";
+  const sideChatOpen = rightPanel === "sidechat";
   const artifactsOpen = rightPanel === "artifacts";
   const pluginVersion = plugins.map(p => `${p.name}:${p.status}:${p.loadedAt}`).join("|");
   useEffect(() => {
@@ -1555,6 +1623,11 @@ export function App() {
     setTab("chat");
     setRightPanel(panel => (tab === "plugins" || panel !== "inspector" ? "inspector" : "none"));
   }, [activeSession, tab]);
+  const toggleSideChat = useCallback(() => {
+    if (!activeSession) return;
+    setTab("chat");
+    setRightPanel(panel => tab === "plugins" || panel !== "sidechat" ? "sidechat" : "none");
+  }, [activeSession, tab]);
   const toggleArtifacts = useCallback(() => {
     if (!activeSession) return;
     setTab("chat");
@@ -1589,6 +1662,11 @@ export function App() {
         toggleTheme();
         return;
       }
+      if (e.altKey && !e.shiftKey && (key === "s" || key === "ß" || e.code === "KeyS")) {
+        e.preventDefault();
+        toggleSideChat();
+        return;
+      }
       if (e.altKey) return;
       if (!e.shiftKey && key === "k") {
         e.preventDefault();
@@ -1615,7 +1693,7 @@ export function App() {
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, settingsOpen, toggleInspector, toggleArtifacts, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  }, [paletteOpen, settingsOpen, toggleInspector, toggleArtifacts, toggleSideChat, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -1722,6 +1800,8 @@ export function App() {
       onSelect:() => setTab("plugins")},
     {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:"⌘⇧I",
       disabled:!activeSession,onSelect:toggleInspector},
+    {id:"action:sidechat",group:"action",label:"侧边问答 (Side Chat)",keywords:"sidechat",badge:"⌘⌥S",
+      disabled:!activeSession,onSelect:toggleSideChat},
     {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:"⌘⇧E",
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
@@ -1934,6 +2014,8 @@ export function App() {
               title="切换亮色/暗色主题 (⌘⌥⇧A)" onClick={toggleTheme}>{theme === "dark" ? "☀" : "☾"}</button>
             {tab === "chat" && <button className="btn artifacts-toggle" aria-expanded={artifactsOpen}
               disabled={!activeSession} onClick={toggleArtifacts}>Artifacts</button>}
+            {tab === "chat" && <button className="btn sidechat-toggle" aria-expanded={sideChatOpen}
+              disabled={!activeSession} onClick={toggleSideChat}>Side Chat</button>}
             {tab === "chat" && <button className="btn inspector-toggle" aria-expanded={inspectorOpen}
               disabled={!activeSession} onClick={toggleInspector}>Inspector</button>}
             <button className="btn command-palette-trigger" type="button" aria-haspopup="dialog" aria-expanded={paletteOpen}
@@ -2013,11 +2095,13 @@ export function App() {
               )}
 
               {messages.map((m, idx) => {
+                const summary = isCompactionMessage(m);
                 const prefix = branchDraft?.messageId === m.id ? messages.slice(0, idx + 1) : null;
                 return (
-                  <div key={m.id} className={`msg msg-${m.role}`}>
+                  <div key={m.id} className={`msg msg-${m.role}${summary ? " msg-compaction" : ""}`}>
                     <div className="msg-head">
-                      <span className="msg-role">{m.role === "user" ? "You" : "Assistant"}</span>
+                      <span className="msg-role">{m.role === "user" ? "You" : m.role === "system" ? "System" : "Assistant"}</span>
+                      {summary && <span className="msg-meta-badge">上下文摘要</span>}
                       {m.backendId && <span className="msg-backend">{m.backendId}</span>}
                       {m.model && <span className="msg-model">{m.model}</span>}
                       {m.meta?.finishReason === "aborted" ? (
@@ -2028,7 +2112,7 @@ export function App() {
                       {m.role === "assistant" && <MessageMetrics durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
                     </div>
                     {m.role === "assistant" && <MessageTrace thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
-                    <div className="msg-body">{m.role === "assistant" ? <Markdown text={m.content} /> : m.content}</div>
+                    <div className="msg-body">{m.role !== "user" ? <Markdown text={m.content} /> : m.content}</div>
                     {activeSession && isCompletedReply(m) && (
                       <div className="msg-actions">
                         <button className="btn" disabled={composerDisabled || locked}
@@ -2162,6 +2246,11 @@ export function App() {
                     syncMentionState(nextVal, caret);
                   }}
                   onKeyDown={(e) => {
+                    if (isActiveRunning && e.key === "Enter" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSend(undefined, { steer: true });
+                      return;
+                    }
                     if (promptPopoverState && promptMatches.length && !e.nativeEvent.isComposing) {
                       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                         e.preventDefault();
@@ -2222,6 +2311,8 @@ export function App() {
                     <button className="btn btn-danger" disabled={activeRun?.cancelling}
                       onClick={() => void changeRun(activeSessionId)}>Stop</button>
                   )}
+                  {isActiveRunning && <button className="btn btn-steer" data-action="steer" title="立即插队 (⌘⇧Enter)"
+                    disabled={sendDisabled || !prompt.trim()} onClick={() => void handleSend(undefined, { steer: true })}>立即插队</button>}
                   <button className="btn btn-primary" disabled={sendDisabled || !prompt.trim()} onClick={() => void handleSend()}>
                     {isActiveRunning ? "加入队列" : "Send"}
                   </button>
@@ -2229,8 +2320,14 @@ export function App() {
               </div>
             </div>
           </div>
+          {sideChatOpen && activeSession && <SideChatPanel key={activeSession.id} session={activeSession}
+            backends={backends ?? []} turns={sideChatsBySession[activeSession.id] ?? []}
+            onTurnsChange={turns => setSideChats(prev => ({ ...prev, [activeSession.id]: turns }))}
+            composerDisabled={composerDisabled} onBringBack={bringBackSideChat} onClose={() => setRightPanel("none")} />}
           {inspectId && <InspectorPanel data={inspection?.context.sessionId === inspectId ? inspection : null}
             onRunAction={runAction} runningAction={runningAction}
+            isRunning={isActiveRunning} compacting={!!compactingId} onCompact={() => void handleCompact()}
+            compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
           {artifactsOpen && tab === "chat" && activeSession && (
             <ArtifactPanel

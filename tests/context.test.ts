@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { formatHandoffPrompt } from "../src/backends/cli-codex";
-import { buildExportDisposition, formatSessionMarkdown, applyToolEvent, buildSessionContext, contextHistory, estimateTokens, mergeUsage, withQuote } from "../src/core/context";
+import {
+  buildExportDisposition, formatSessionMarkdown, applyToolEvent, buildSessionContext, contextHistory,
+  estimateTokens, mergeUsage, withQuote, parseCompactArgs, planSessionCompaction, resolveCompactedHistory,
+  buildSideChatSystemPrompt,
+} from "../src/core/context";
 import type { MessageRecord } from "../src/core/types";
 import { filterPaletteItems, type CommandPaletteItem } from "../src/web/CommandPalette";
 
@@ -196,4 +200,48 @@ test("palette search matches all four fields and preserves order within fixed gr
   expect(ids("  cOdE ")).toEqual(["s","s2","b","p"]);
   expect(ids("nothing here")).toEqual([]);
   expect(actions.map(i=>i.id)).toEqual(["p","b","s","x","s2","c"]);
+});
+
+test("offline compaction preserves goals, paths and conclusions, resets projections and pins CLI summary", () => {
+  const messages = history.map(m => ({...m, content: (m.role === "user"
+    ? '修复流式输出 <referenced_files><file path="src/server/app.ts">secret body</file></referenced_files>'
+    : '结论：已修复。\n```ts\nexample\n```') + "x".repeat(2000),
+    meta:{usage:{contextTokens:900}, toolCalls:[{id:"t",name:"read",input:{path:"tests/server.test.ts"},status:"ok" as const}]}}));
+  const input = {sessionId:"child", backendId:"api:test",systemPrompt:"",hasBeforeRunHooks:false};
+  const plan = planSessionCompaction(messages, {focus:"SSE"});
+  if (!plan.canCompact) throw Error("expected summary");
+  for (const text of ["修复流式输出","src/server/app.ts","tests/server.test.ts","已修复","SSE"]) expect(plan.summary).toContain(text);
+  expect(plan.summary).not.toContain("secret body");
+  expect(plan.summary).not.toContain("example");
+  expect(plan.summary.length).toBeLessThanOrEqual(2400);
+  const summary:MessageRecord = {...history[0]!,id:"summary",role:"system",content:plan.summary,meta:{compaction:plan.meta}};
+  const full = [...messages,summary];
+  const active = resolveCompactedHistory(full);
+  expect(active).toEqual([summary,...messages.slice(-4)]);
+  expect(resolveCompactedHistory(active)).toEqual(active);
+  expect(resolveCompactedHistory(full.map(m=>({...m,id:"new"+m.id}))).map(m=>m.content)).toEqual(active.map(m=>m.content));
+  const after = buildSessionContext({...input,messages:full});
+  expect(after.estimatedTokens).toBeLessThan(buildSessionContext({...input,messages}).estimatedTokens / 2);
+  expect(after.lastContextAnchor).toBeNull();
+  expect(after.compaction).toMatchObject({coveredCount:8,keptRecentCount:4,canCompact:false});
+  expect(after.messages.filter(m=>m.included)).toHaveLength(5);
+  for (const id of ["cli:agy","cli:codex"]) expect(contextHistory(id,[...full,...history])).toEqual([summary,...history.slice(-9)]);
+  expect(parseCompactArgs("keep=0  focus here")).toEqual({ok:true,keepRecent:0,focus:"focus here"});
+  for (const bad of ["keep=foo","keep=-1","keep=51","keep=2.5","x".repeat(501)]) expect(parseCompactArgs(bad).ok).toBe(false);
+  expect(buildSideChatSystemPrompt("name",messages,300)).toHaveLength(300);
+});
+
+test("compaction extracts paths from prose and keeps new conclusions on repeated folds", () => {
+  const first = planSessionCompaction(history, {keepRecent:0});
+  if (!first.canCompact) throw Error("expected summary");
+  const summary: MessageRecord = {...history[0]!, id:"summary", role:"system", content:first.summary, meta:{compaction:first.meta}};
+  const more: MessageRecord[] = [
+    {...history[0]!,id:"goal",content:"修改：src/core/store.ts，参见 /tmp/example.ts"},
+    {...history[1]!,id:"result",content:"结论：执行完成",meta:{finishReason:"aborted"}},
+  ];
+  const result = planSessionCompaction([...history,summary,...more], {keepRecent:0});
+  if (!result.canCompact) throw Error("expected second summary");
+  expect(result.summary).toContain("执行完成");
+  expect(result.summary).toContain("运行已中断");
+  expect(result.summary).toContain("### 涉及文件与代码路径\n- src/core/store.ts\n- /tmp/example.ts");
 });

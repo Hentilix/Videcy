@@ -1,5 +1,6 @@
+import { contextHistory } from "../core/context";
 import { normalizeProviderBaseUrl } from "../core/settings";
-import { createStreamRedactor } from "../core/redaction";
+import { createDeltaRedactor } from "../core/redaction";
 import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, UnifiedEvent } from "../core/types";
 
 export interface OpenAiCompatConfig extends ProviderDescriptor {
@@ -85,25 +86,12 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         const message = error instanceof Error ? error.message : String(error);
         return message.includes(apiKey) ? new Error(redact(message)) : error;
       };
-      // Check wire order as well as each logical stream (reasoning and text can interleave).
-      type Delta = "thinking_delta" | "text_delta";
-      // Channel buffers can release text in a different order from the wire.
-      const merged = createStreamRedactor<Delta>([apiKey], (type, text) => emit({ type, text }));
-      const channels = {
-        text_delta: createStreamRedactor([apiKey], merged.write),
-        thinking_delta: createStreamRedactor([apiKey], merged.write),
-      };
-      const wire = createStreamRedactor<Delta>([apiKey], (type, text) => channels[type].write(type, text));
-      function delta(type: Delta, text: string) {
-        // Resolve an earlier prefix on this channel before matching across channels.
-        if (channels[type].hasPending) wire.flush();
-        wire.write(type, text);
-      }
+      const deltas = createDeltaRedactor([apiKey], (type, text) => emit({ type, text }));
       const baseUrl = resolveBaseUrl(override);
       const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const messages: OpenAiMessage[] = [
         ...(req.systemPrompt.trim() ? [{ role: "system" as const, content: req.systemPrompt.trim() }] : []),
-        ...req.history.map((m) => ({
+        ...contextHistory(req.backendId, req.history).map((m) => ({
           role: m.role as "user" | "assistant" | "system",
           content: m.content,
         })),
@@ -193,11 +181,11 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           const choice = chunk?.choices?.[0];
           if (typeof choice?.delta?.reasoning_content === "string") {
             reasoningContent += choice.delta.reasoning_content;
-            delta("thinking_delta", choice.delta.reasoning_content);
+            deltas.write("thinking_delta", choice.delta.reasoning_content);
           }
           if (typeof choice?.delta?.content === "string") {
             assistantContent += choice.delta.content;
-            delta("text_delta", choice.delta.content);
+            deltas.write("text_delta", choice.delta.content);
           }
           if (Array.isArray(choice?.delta?.tool_calls)) {
             for (const tc of choice.delta.tool_calls) {
@@ -280,10 +268,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           .filter((tc) => tc.name.length > 0);
 
         if (!pendingToolCalls.length || round >= maxToolRounds) {
-          wire.flush();
-          channels.thinking_delta.flush();
-          channels.text_delta.flush();
-          merged.flush();
+          deltas.flush();
         }
         if (pendingToolCalls.length === 0) {
           emit({ type: "done", finishReason: redact(finishReason || "stop") });

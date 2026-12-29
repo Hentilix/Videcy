@@ -1768,3 +1768,464 @@ test("PATCH /api/sessions/:id supports pinned and favorite flags and GET /api/se
     await app.close();
   }
 });
+
+test("compact validates HTTP options, locks external commands and excludes same-turn slash command", async () => {
+  const {app,id,run,started,release,calls} = await controlledRuns();
+  const compact = (body:unknown) => pluginRequest(app,"sessions/"+id+"/compact",body,"POST");
+  const command = (args:string) => pluginRequest(app,"commands/compact",{sessionId:id,args},"POST");
+  try {
+    for (const body of ["{",{keepRecent:-1},{keepRecent:51},{keepRecent:1.2},{focus:9},{focus:"a".repeat(501)}])
+      expect((await compact(body)).status).toBe(400);
+    expect((await command("keep=no")).status).toBe(400);
+    expect((await api(app,"missing/compact",{})).status).toBe(404);
+    const first = await run("start");
+    await started;
+    expect((await compact({})).status).toBe(409);
+    expect((await command("")).status).toBe(409);
+    release.resolve();
+    await first.text();
+    await (await run("/compact keep=1 hello")).text();
+    await (await run("query",{backendId:"test:a"})).text();
+    expect(calls[0]!.history.map(m=>m.role)).toEqual(["system","assistant","assistant"]);
+    expect(calls[0]!.history[0]!.meta?.compaction).toMatchObject({focus:"hello"});
+    expect(await (await compact({keepRecent:0})).json()).toMatchObject({compacted:true});
+    expect(await (await compact({})).json()).toMatchObject({compacted:false});
+    expect(await (await run("next",{backendId:"local:harness"})).text()).toContain("History turns**: 1");
+  } finally { await app.close(); }
+});
+
+test("steer validates before abort, persists partial reply and hands off serially before FIFO", async () => {
+  const {app,id,run,enqueue,started,calls} = await controlledRuns();
+  const done = Promise.withResolvers<void>();
+  const order:string[] = [];
+  app.runManager.on("run:start",()=>order.push("start"));
+  app.runManager.on("run:end",()=>{
+    order.push("end");
+    if (order.length===8) done.resolve();
+  });
+  try {
+    const first = await run("first");
+    const req = await started;
+    await enqueue("Q1");
+    await enqueue("Q2");
+    await app.kernel.mountPlugin({name:"test:preset",setup(ctx) {
+      ctx.registerPreset({id:"only-b",name:"B",backendId:"test:b",instructions:""});
+    }});
+    for (const patch of [{prompt:" "},{presetId:"only-b"},{backendId:"missing"},{enqueue:true},{enqueue:"true"},{steer:1}]) {
+      expect((await run("bad",{steer:true,...patch})).status).toBe(400);
+      expect(req.signal.aborted).toBe(false);
+    }
+    const next = await run("S1",{steer:true,backendId:"test:a"});
+    expect(next.status).toBe(202);
+    const data = await next.json();
+    expect(data).toMatchObject({steered:true,queued:true,cancelledRunId:first.headers.get("X-Videcy-Run-Id")});
+    expect(data.queue.map((item:{prompt:string})=>item.prompt)).toEqual(["S1","Q1","Q2"]);
+    expect(req.signal.aborted).toBe(true);
+    await done.promise;
+    expect(order).toEqual(["start","end","start","end","start","end","start","end"]);
+    expect(app.store.listMessages(id)[1]).toMatchObject({content:"first!",meta:{finishReason:"aborted"}});
+    expect(calls.map(r=>r.prompt)).toEqual(["S1","Q1","Q2"]);
+    const idle = await run("idle",{steer:true});
+    expect(idle.status).toBe(200);
+    expect(idle.headers.get("content-type")).toContain("text/event-stream");
+    expect(await idle.text()).toContain("reply idle");
+  } finally { await app.close(); }
+});
+
+test("two steers plus reentrant run:end steer retain all turns in handoff gap", async () => {
+  const {app,id,run,enqueue,started,calls} = await controlledRuns();
+  const steer = (prompt:string) => app.runManager.submit({sessionId:id,backendId:"test:a",prompt,steer:true});
+  const done = Promise.withResolvers<void>();
+  const results:unknown[] = [];
+  try {
+    await run("first");
+    await started;
+    await enqueue("tail");
+    app.runManager.on("run:end",()=>{
+      if (!results.length) results.push(steer("gap"));
+      if (calls.length===4) done.resolve();
+    });
+    expect(steer("one").kind).toBe("steered");
+    expect(steer("two").kind).toBe("steered");
+    await done.promise;
+    expect(results[0]).toMatchObject({kind:"steered",cancelledRunId:null});
+    expect(calls.map(r=>r.prompt)).toEqual(["gap","two","one","tail"]);
+    expect(app.runManager.listRuns()).toEqual([]);
+  } finally { await app.close(); }
+});
+
+test("side-chat reads compact context during a main run without hooks, usage, session or run mutations", async () => {
+  const {app,id,run,started,calls} = await controlledRuns();
+  const side = (body:unknown) => api(app,id+"/side-chat",body);
+  try {
+    for (let i=0;i<6;i++) app.store.appendMessage({sessionId:id,role:"user",content:"prior-"+i});
+    app.store.compactSession(id,{keepRecent:1});
+    await run("busy");
+    const req = await started;
+    let hooks = 0;
+    await app.kernel.mountPlugin({name:"test:side-hooks",setup(ctx){
+      ctx.onBeforeRun(()=>{hooks++;});
+      ctx.onAfterRun(()=>{hooks++;});
+    }});
+    const state = () => [app.store.getSession(id),app.store.listMessages(id),app.store.getUsageStats(),app.runManager.listRuns()];
+    const before = state();
+    const body = {prompt:"question",backendId:"test:a",history:[{role:"user",content:"earlier"}]};
+    const response = await side(body);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("X-Videcy-Side-Chat-Context-Count")).toBe("3");
+    expect(frames(await response.text())).toContainEqual({type:"text_delta",text:"reply question"});
+    expect(calls[0]!.sessionId).toBe("sidechat:"+id);
+    expect(calls[0]!.systemPrompt).toContain("prior-5");
+    expect(calls[0]!.history).toMatchObject(body.history);
+    for (const patch of [{contextLimit:0},{includeContext:false}]) {
+      const empty = await side({...body,...patch});
+      expect(empty.headers.get("X-Videcy-Side-Chat-Context-Count")).toBe("0");
+      await empty.text();
+      expect(calls.at(-1)!.systemPrompt).not.toContain("prior-5");
+    }
+    for (const patch of [{prompt:" "},{prompt:"x".repeat(32001)},{backendId:"missing"},{model:1},{includeContext:null},
+      {contextLimit:21},{contextLimit:1.5},{history:[{role:"system",content:"x"}]},{history:Array(21).fill(body.history[0])}])
+      expect((await side({...body,...patch})).status).toBe(400);
+    expect((await api(app,"missing/side-chat",body)).status).toBe(404);
+    expect((await api(app,"%XX/side-chat",body)).status).toBe(400);
+    expect(hooks).toBe(0);
+    expect(req.signal.aborted).toBe(false);
+    expect(state()).toEqual(before);
+  } finally { await app.close(); }
+});
+
+test("side-chat aborts on reader cancellation, request abort and app.close and drains tasks", async () => {
+  for (const mode of ["cancel","abort","close"]) {
+    const {app,id,started} = await controlledRuns();
+    const controller = new AbortController();
+    const res = await app.fetch(new Request("http://localhost/api/sessions/"+id+"/side-chat",{
+      method:"POST",signal:controller.signal,body:JSON.stringify({prompt:"hold"}),
+    }));
+    try {
+      expect(res.status).toBe(200);
+      const req = await started;
+      expect(req.signal.aborted).toBe(false);
+      if (mode==="cancel") await res.body!.cancel();
+      if (mode==="abort") controller.abort();
+      if (mode!=="close") expect(req.signal.aborted).toBe(true);
+      if (mode==="abort") await res.text();
+    } finally { await app.close(); }
+    expect((await started).signal.aborted).toBe(true);
+    if (mode==="close") await res.text();
+  }
+}, 2000);
+
+test("invalid /compact on /run never reaches the selected backend", async () => {
+  const {app,run,calls} = await controlledRuns();
+  try {
+    const response = await run("/compact keep=-1",{backendId:"test:a"});
+    const stream = frames(await response.text());
+    expect(calls).toHaveLength(0);
+    expect(stream).toContainEqual({type:"done",finishReason:"plugin_short_circuit"});
+    expect(JSON.stringify(stream)).toContain("0..50");
+  } finally { await app.close(); }
+});
+
+test("compact rechecks the session lock after reading a slow request body", async () => {
+  const {app,id,run,started} = await controlledRuns();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const pending = app.fetch(new Request("http://localhost/api/sessions/" + id + "/compact", {
+      method:"POST", body:new ReadableStream({async start(controller) {
+        await gate.promise;
+        controller.enqueue(new TextEncoder().encode('{"keepRecent":0}'));
+        controller.close();
+      }}),
+    }));
+    await run("busy");
+    const req = await started;
+    gate.resolve();
+    expect((await pending).status).toBe(409);
+    expect(req.signal.aborted).toBe(false);
+    expect(app.store.listMessages(id)).toHaveLength(1);
+  } finally { gate.resolve(); await app.close(); }
+});
+
+test("side-chat redacts interleaved deltas, structured events and thrown provider errors", async () => {
+  const { app } = await fixture();
+  // The final "e" of " safe" must be released before the terminal error.
+  const secret = "e" + crypto.randomUUID();
+  const key = crypto.randomUUID();
+  const numeric = 918347;
+  try {
+    expect((await pluginRequest(app, "settings/secrets/SIDE_TEST", {value:secret})).status).toBe(200);
+    expect((await pluginRequest(app, "settings/secrets/USAGE_TEST", {value:String(numeric)})).status).toBe(200);
+    expect((await pluginRequest(app, "settings/providers/api%3Aopenai", {apiKey:key})).status).toBe(200);
+    const backendId = "test:side-replay";
+    await app.kernel.mountPlugin({name:"test:side-replay",setup(ctx) {
+      ctx.registerBackend({id:backendId, name:"Replay", kind:"local", description:"", available:()=>true,
+        async run(_req, emit) {
+          emit({type:"text_delta",text:"answer " + secret.slice(0,12)});
+          emit({type:"thinking_delta",text:"idea "});
+          emit({type:"text_delta",text:secret.slice(12)});
+          emit({type:"thinking_delta",text:key.slice(0,10)});
+          emit({type:"thinking_delta",text:key.slice(10)});
+          emit({type:"text_delta",text:" safe"});
+          emit({type:"status",message:secret});
+          emit({type:"tool_call",id:key,name:"tool",input:{[secret]:[key,{value:secret}]}});
+          emit({type:"tool_result",id:key,name:secret,output:"output "+key});
+          emit({type:"usage",inputTokens:numeric,outputTokens:5});
+          emit({type:"error",message:"reported "+secret});
+          throw Error("thrown "+secret+" "+key);
+        }});
+    }});
+    const {id} = app.store.createSession({backendId,cwd:"/tmp"});
+    const response = await api(app,id+"/side-chat",{prompt:"test"});
+    const raw = await response.text();
+    const events = frames(raw);
+    for (const value of [secret,key,String(numeric)]) expect(raw.includes(value)).toBe(false);
+    const text = (kind:string) => events.filter(e=>e.type===kind).map(e=>e.text).join("");
+    expect(text("text_delta")).toBe("answer [REDACTED] safe");
+    expect(text("thinking_delta")).toBe("idea [REDACTED]");
+    expect(events.find(e=>e.type==="tool_call").input).toEqual({"[REDACTED]":["[REDACTED]",{value:"[REDACTED]"}]});
+    expect(events.find(e=>e.type==="tool_result").output).toBe("output [REDACTED]");
+    expect(events.find(e=>e.type==="usage").outputTokens).toBe(5);
+    expect(events.at(-2)).toEqual({type:"error",message:"thrown [REDACTED] [REDACTED]"});
+    expect(events.at(-1)).toEqual({type:"done",finishReason:"error"});
+  } finally { await app.close(); }
+});
+
+test("side-chat omits auto-generated title as well as history when snapshot is disabled", async () => {
+  const {app,calls} = await fixture();
+  try {
+    const {id} = app.store.createSession({backendId:"test:a",cwd:"/tmp"});
+    const marker = "private-first-turn";
+    await (await api(app,id+"/run",{prompt:marker})).text();
+    expect(app.store.getSession(id)?.title).toBe(marker);
+    for (const options of [{includeContext:false},{contextLimit:0}]) {
+      const response = await api(app,id+"/side-chat",{prompt:"isolated",...options});
+      await response.text();
+      expect(response.headers.get("X-Videcy-Side-Chat-Context-Count")).toBe("0");
+      expect(calls.at(-1)!.systemPrompt).not.toContain(marker);
+    }
+  } finally { await app.close(); }
+});
+
+test("steer during synchronous queue:updated handoff runs before the reserved FIFO head", async () => {
+  const {app,id,run,started,enqueue,release,calls} = await controlledRuns();
+  const done = Promise.withResolvers<void>();
+  let steered = false;
+  try {
+    const first = await run("R1");
+    await started;
+    await enqueue("Q1");
+    await enqueue("Q2");
+    app.runManager.on("queue:updated", ({queue}) => {
+      if (!steered && queue.length === 1 && queue[0]!.prompt === "Q2") {
+        steered = true;
+        app.runManager.submit({sessionId:id,backendId:"test:a",prompt:"S1",steer:true});
+      }
+    });
+    app.runManager.on("run:end", () => { if (calls.length===3) done.resolve(); });
+    release.resolve();
+    await first.text();
+    await done.promise;
+    expect(calls.map(c=>c.prompt)).toEqual(["S1","Q1","Q2"]);
+    expect(app.store.listMessages(id).filter(m=>m.role==="user").map(m=>m.content)).toEqual(["R1","S1","Q1","Q2"]);
+    expect(app.runManager.listRuns()).toEqual([]);
+  } finally { await app.close(); }
+}, 2000);
+
+for (const [bin, mode] of [["codex", "cancel"], ["agy", "close"]] as const) {
+  test("side-chat reaps SIGTERM-ignoring " + bin + " on " + mode, async () => {
+    const { chmodSync } = await import("node:fs");
+    const which = Bun.which;
+    const dir = mkdtempSync(resolve(tmpdir(), "videcy-cli-stop-"));
+    const {app} = await fixture();
+    // Bun.which uses the startup PATH. Only redirect discovery to the real test executable.
+    const lookup = spyOn(Bun,"which").mockImplementation((name,opts) =>
+      which(name, name === bin ? {PATH:dir} : opts));
+    let closed = false;
+    try {
+      const file = resolve(dir,bin);
+      await Bun.write(file, "#!" + process.execPath + "\n" + [
+        'process.on("SIGTERM", () => {});',
+        'console.log(JSON.stringify({text:String(process.pid)}));',
+        'setTimeout(() => process.exit(0), 3000);',
+      ].join("\n"));
+      chmodSync(file,0o755);
+      expect(Bun.which(bin)).toBe(file);
+      const {id} = app.store.createSession({backendId:"cli:"+bin,cwd:dir});
+      const response = await api(app,id+"/side-chat",{prompt:"hold"});
+      const reader = response.body!.getReader();
+      let pid = 0;
+      while (!pid) {
+        const {done,value} = await reader.read();
+        if (done) throw Error("CLI exited before ready");
+        const frame = frames(new TextDecoder().decode(value)).find(e=>e.type==="text_delta");
+        if (frame) pid = Number(frame.text);
+      }
+      expect(process.kill(pid,0)).toBe(true);
+      const start = performance.now();
+      if (mode === "cancel") await reader.cancel();
+      else {
+        await app.close();
+        closed = true;
+        expect((await reader.read()).done).toBe(true);
+      }
+      expect(performance.now()-start).toBeLessThan(1200);
+      expect(() => process.kill(pid,0)).toThrow(/ESRCH|No such process/i);
+    } finally {
+      lookup.mockRestore();
+      if (!closed) await app.close();
+      rmSync(dir,{recursive:true,force:true});
+    }
+  }, 6000);
+}
+
+test("side-chat bounds shutdown when a plugin ignores abort and discards late events", async () => {
+  const {app} = await fixture();
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<AbortSignal>();
+  await app.kernel.mountPlugin({name:"test:uncooperative",setup(ctx) {
+    ctx.registerBackend({id:"test:stuck",name:"Stuck",kind:"local",description:"",available:()=>true,
+      async run(req,emit) {
+        started.resolve(req.signal);
+        await gate.promise;
+        emit({type:"text_delta",text:"too late"});
+      }});
+  }});
+  const {id} = app.store.createSession({backendId:"test:stuck",cwd:"/tmp"});
+  const response = await api(app,id+"/side-chat",{prompt:"hold"});
+  const signal = await started.promise;
+  const timer = setTimeout(gate.resolve,2200);
+  try {
+    const start = performance.now();
+    await app.close();
+    expect(signal.aborted).toBe(true);
+    expect(performance.now()-start).toBeLessThan(1500);
+    expect(await response.text()).toBe("");
+  } finally {
+    clearTimeout(timer);
+    gate.resolve();
+  }
+}, 4000);
+
+test("side-chat filters a configured Secret split across OpenAI SSE frames and reasoning channels", async () => {
+  const {app} = await fixture();
+  const value = crypto.randomUUID();
+  const key = crypto.randomUUID();
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const delta of [
+        { reasoning_content:"cross "+value.slice(0,8) },
+        { content:value.slice(8)+" ok " },
+        { content:value.slice(0,13) },
+        { content:value.slice(13)+" "+key },
+      ]) {
+        controller.enqueue(encoder.encode("data: "+JSON.stringify({choices:[{delta}]})+"\n\n"));
+      }
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }));
+  const transport = spyOn(globalThis,"fetch").mockResolvedValueOnce(response);
+  try {
+    expect((await pluginRequest(app,"settings/secrets/SIDE_FRAME",{value})).status).toBe(200);
+    expect((await pluginRequest(app,"settings/providers/api%3Aopenai",{apiKey:key,baseUrl:"https://offline.invalid"})).status).toBe(200);
+    const {id} = app.store.createSession({backendId:"api:openai",cwd:"/tmp"});
+    const stream = await api(app,id+"/side-chat",{prompt:"test"});
+    const events = frames(await stream.text());
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(events.filter(e=>e.type==="text_delta" || e.type==="thinking_delta").map(e=>e.text).join(""))
+      .toBe("cross [REDACTED] ok [REDACTED] [REDACTED]");
+    expect(events.at(-1)).toEqual({type:"done",finishReason:"stop"});
+    expect(app.store.listMessages(id)).toEqual([]);
+  } finally { transport.mockRestore(); await app.close(); }
+});
+
+test("side-chat redacts both provider sources and rotates secrets without discarding pending spans", async () => {
+  const {app} = await fixture();
+  const previous = process.env.OPENAI_API_KEY;
+  const env = crypto.randomUUID(), configured = crypto.randomUUID();
+  const old = crypto.randomUUID(), added = crypto.randomUUID(), exception = crypto.randomUUID();
+  const rotate = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  try {
+    process.env.OPENAI_API_KEY = env;
+    expect((await pluginRequest(app,"settings/providers/api%3Aopenai",{apiKey:configured})).status).toBe(200);
+    const set = (value:string) => pluginRequest(app,"settings/secrets/SIDE_ROTATION",{value});
+    expect((await set(old)).status).toBe(200);
+    const backendId = "test:rotation";
+    await app.kernel.mountPlugin({name:backendId,setup(ctx) {
+      ctx.registerBackend({id:backendId,name:"Rotation",kind:"local",description:"",available:()=>true,
+        async run(_req,emit) {
+          emit({type:"text_delta",text:env+" "+configured+" "+old.slice(0,8)});
+          pending.resolve();
+          await rotate.promise;
+          emit({type:"text_delta",text:old.slice(8)+" "+added.slice(0,9)});
+          emit({type:"text_delta",text:added.slice(9)});
+          emit({type:"tool_result",id:"result",name:"test",output:env+" "+configured+" "+old+" "+added});
+          written.resolve();
+          await fail.promise;
+          throw Error(exception+" "+added);
+        }});
+    }});
+    const {id} = app.store.createSession({backendId,cwd:"/tmp"});
+    const response = await api(app,id+"/side-chat",{prompt:"question"});
+    await pending.promise;
+    expect((await set(added)).status).toBe(200);
+    rotate.resolve();
+    await written.promise;
+    expect((await pluginRequest(app,"settings/secrets/SIDE_NEW",{value:exception})).status).toBe(200);
+    fail.resolve();
+    const raw = await response.text();
+    for (const value of [env,configured,old,added,exception]) expect(raw.includes(value)).toBe(false);
+    const log = frames(raw);
+    const masked = Array(4).fill("[REDACTED]").join(" ");
+    expect(log.filter(e=>e.type==="text_delta").map(e=>e.text).join("")).toBe(masked);
+    expect(log.find(e=>e.type==="tool_result").output).toBe(masked);
+    expect(log.at(-2)).toEqual({type:"error",message:"[REDACTED] [REDACTED]"});
+  } finally {
+    rotate.resolve();
+    fail.resolve();
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+    await app.close();
+  }
+});
+
+test("runtime compaction exemption cannot escape the /compact beforeRun hook", async () => {
+  const {app} = await fixture();
+  try {
+    const backendId = "test:compact-lock";
+    const {id} = app.store.createSession({backendId,cwd:"/tmp"});
+    const runtime = app.kernel.getService<import("../src/core/types").RuntimeService>("runtime")!;
+    const results: unknown[] = [];
+    const tryCompact = () => { results.push(runtime.compactSession(id,{keepRecent:0})); };
+    const entered = Promise.withResolvers<void>();
+    let late: Promise<void>;
+    await app.kernel.mountPlugin({name:backendId,setup(ctx) {
+      ctx.onBeforeRun(({request}) => {
+        if (request.prompt === "ordinary") tryCompact();
+        else late = entered.promise.then(tryCompact);
+      }, 1);
+      ctx.registerBackend({id:backendId,name:"Lock",kind:"local",description:"",available:()=>true,
+        async run(req,emit) {
+          if (req.prompt !== "ordinary") {
+            entered.resolve();
+            await late;
+          }
+          tryCompact();
+          emit({type:"text_delta",text:"done"});
+          emit({type:"done",finishReason:"stop"});
+        }});
+      ctx.onAfterRun(tryCompact);
+    }});
+    await (await api(app,id+"/run",{prompt:"ordinary"})).text();
+    // With slash commands disabled even a literal /compact reaches the backend.
+    await app.kernel.unmountPlugin("user:slash-commands");
+    await (await api(app,id+"/run",{prompt:"/compact"})).text();
+    expect(results).toHaveLength(6);
+    for (const result of results) expect(result).toMatchObject({ok:false,status:409});
+    expect(app.store.listMessages(id).map(m=>m.role)).toEqual(["user","assistant","user","assistant"]);
+  } finally { await app.close(); }
+});

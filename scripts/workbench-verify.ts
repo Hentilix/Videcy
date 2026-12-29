@@ -71,7 +71,7 @@ Object.assign(globalThis, {
   },
 });
 
-const runs: Array<{ model?: string; backendId: string; prompt: string; presetId?: string; enqueue?: boolean }> = [];
+const runs: Array<{ model?: string; backendId: string; prompt: string; presetId?: string; enqueue?: boolean; steer?: boolean }> = [];
 const cancelPaths: string[] = [];
 const streamPaths: string[] = [];
 let patches = 0;
@@ -3132,5 +3132,168 @@ try {
     if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY;
     else process.env.DEEPSEEK_API_KEY = oldKey;
     await settingsApp.close();
+  }
+}
+
+// R20 — exercise the mounted workbench against the real routes and a controllable offline stream.
+{
+  persistent.clear();
+  storage.clear();
+  const server = await createVidecyApp({cwd:process.cwd(), pluginsDir:resolve("plugins"), dbPath:":memory:", watchPlugins:false});
+  const sideSignals: AbortSignal[] = [];
+  const resume = Promise.withResolvers<void>();
+  await server.kernel.mountPlugin({name:"verify:r20",setup(ctx) {
+    ctx.registerBackend({
+      id:"test:b", name:"Offline R20", kind:"local", description:"Controlled stream", available:()=>true,
+      async run(req, emit) {
+        if (req.sessionId.startsWith("sidechat:")) sideSignals.push(req.signal);
+        emit({type:"text_delta", text:"reply " + req.prompt});
+        if (req.prompt.startsWith("hold") && !req.signal.aborted) {
+          await new Promise<void>(resolve => req.signal.addEventListener("abort", () => resolve(), {once:true}));
+        }
+        if (req.prompt === "urgent") await resume.promise;
+        emit({type:"done", finishReason:req.signal.aborted ? "aborted" : "stop"});
+      },
+    });
+  }});
+  const create = (title:string) => server.store.createSession({title,cwd:process.cwd(),backendId:"test:b"});
+  const other = create("Other");
+  const {id} = create("R20");
+  for (let i=0;i<12;i++) server.store.appendMessage({sessionId:id, role:"user", content:"目标 "+i+"x".repeat(500)});
+  const history = () => server.store.listMessages(id);
+  intercept = (url,init) => server.fetch(new Request("http://localhost"+url,init));
+  const root = mount(true);
+  const key = (selector:string, key:string, mods:Partial<KeyboardEvent> = {}) => {
+    const event = new window.Event("keydown",{bubbles:true,cancelable:true});
+    Object.assign(event,{key,...mods});
+    get(selector).dispatchEvent(event);
+    return event;
+  };
+  const pick = async (id:string) => {
+    get(".command-palette-trigger").click();
+    const selector = '[data-item-id="'+id+'"]';
+    await wait(()=>document.querySelector(selector),id);
+    get(selector).click();
+    await wait(()=>!document.querySelector(".command-palette"),"palette closes");
+  };
+  const compact = '[data-action="compact-now"]';
+  const main = ".composer textarea";
+  const side = ".sidechat-panel textarea";
+  const bring = '[data-action="sidechat-bring-back"]';
+  const ask = async (text:string) => {
+    await editStudio(side,text);
+    key(side,"Enter");
+  };
+  const submit = async (text:string) => {
+    await type(text);
+    get(".composer .btn-primary").click();
+  };
+  try {
+    await wait(()=>document.querySelector(".session-item.active")?.getAttribute("data-session-id") === id &&
+      !area().disabled && all(".msg-body").length===12, "R20 session");
+    get(".inspector-toggle").click();
+    await wait(()=>document.querySelector(compact),"Inspector compact action");
+    assert.match(get(".inspector-compaction").textContent!, /8/);
+    get(compact).click();
+    const compressed = async (n:number, active:number) => {
+      await wait(()=>all(".msg-compaction").length===n && all(".msg-body").length===history().length &&
+        all('.inspector-list [data-included="true"]').length===active && !area().disabled, "compact "+n);
+      assert.match(get(".inspector-list").textContent!, /摘要 · 纳入/);
+      assert.match(get(".inspector-list").textContent!, /已压缩/);
+      assert.ok(get<HTMLButtonElement>(compact).disabled);
+    };
+    await compressed(1,5);
+    const count = runs.length;
+    await submit("/compact keep=2 回归");
+    await compressed(2,3);
+    assert.equal(area().value,"");
+    assert.equal(runs.length,count);
+    assert.match(history().at(-1)!.content,/回归/);
+    await send("A");
+    await send("B");
+    await pick("command:compact");
+    await compressed(3,5);
+    await submit("hold main");
+    await wait(()=>document.querySelector(".msg-streaming")?.textContent?.includes("reply hold main") &&
+      document.querySelector<HTMLButtonElement>(compact)?.disabled, "running disables compact");
+    await submit("/compact");
+    await wait(()=>document.querySelector(".chat-error")?.textContent?.includes("409"),"compact locked");
+    assert.equal(area().value,"/compact");
+    assert.equal(runs.length,count+3);
+    console.log("PASS · R20 Inspector, composer and palette compact, history refresh and run lock");
+
+    get(".sidechat-toggle").click();
+    await wait(()=>document.querySelector(side) && !document.querySelector(".inspector-panel"),"Side Chat opens");
+    get(".artifacts-toggle").click();
+    await wait(()=>document.querySelector(".artifact-panel") && !document.querySelector(side),"exclusive artifacts");
+    assert.ok(key(main,"ß",{metaKey:true,altKey:true}).defaultPrevented);
+    await wait(()=>document.querySelector(side) && !document.querySelector(".artifact-panel"),"Mac Side Chat");
+    key(main,"x",{ctrlKey:true,altKey:true,code:"KeyS"});
+    await wait(()=>!document.querySelector(side),"physical S");
+    await pick("action:sidechat");
+    await wait(()=>document.querySelector(side),"palette Side Chat");
+    const before = history(), writes = patches;
+    await type("draft");
+    choose(".sidechat-panel select","local:harness");
+    await editStudio(side,"side one");
+    assert.equal(key(side,"Enter",{isComposing:true}).defaultPrevented,false);
+    assert.equal(key(side,"Enter",{shiftKey:true}).defaultPrevented,false);
+    assert.ok(key(side,"Enter").defaultPrevented);
+    await wait(()=>document.querySelector(bring),"first answer");
+    await ask("side two");
+    await wait(()=>all(bring).length===2,"second answer");
+    assert.match(get(".sidechat-panel").textContent!,/History turns: 2/);
+    assert.equal(patches,writes);
+    assert.equal(server.store.getSession(id)?.backendId,"test:b");
+    assert.deepEqual(history(),before);
+    assert.ok(server.runManager.isRunning(id));
+    assert.ok(![...persistent.values(),...storage.values()].some(value=>value.includes("side two")));
+    all(bring)[1]!.click();
+    await wait(()=>area().value.startsWith("draft\n\n来自「Side Chat") && area().value.includes("side two"),"append quote");
+    choose(".sidechat-panel select","test:b");
+    await ask("hold side");
+    await wait(()=>sideSignals.length===1 && document.querySelector(".sidechat-panel .btn-danger"),"side running");
+    get(".sidechat-panel .btn-danger").click();
+    await wait(()=>sideSignals[0]!.aborted && !document.querySelector(".sidechat-panel .btn-danger"),"side stopped");
+    assert.ok(server.runManager.isRunning(id));
+    await ask("hold second");
+    await wait(()=>sideSignals.length===2,"new side stream");
+    get('[data-session-id="'+other.id+'"].session-item').click();
+    await wait(()=>sideSignals[1]!.aborted && !area().disabled && !area().value && !document.querySelector(bring),"isolated session");
+    get('[data-session-id="'+id+'"].session-item').click();
+    await wait(()=>area().value.includes("side two") && all(bring).length===2 && document.querySelector('[data-action="steer"]'),"return session");
+    get(".sidechat-panel header .btn").click();
+    await wait(()=>!document.querySelector(bring) && area().value.includes("side two"),"clear side only");
+    console.log("PASS · R20 Side Chat entry points, temporary follow-up, stop, session isolation and Bring back");
+
+    await submit("Q1");
+    await wait(()=>!area().value,"enqueue Q1");
+    await submit("Q2");
+    await wait(()=>!area().value,"enqueue Q2");
+    await type("urgent");
+    get('[data-action="steer"]').click();
+    await wait(()=>!area().value && document.querySelector(".msg-streaming")?.textContent?.includes("reply urgent"),"steer resubscribe");
+    assert.equal(history().at(-2)?.meta?.finishReason,"aborted");
+    resume.resolve();
+    await wait(()=>!document.querySelector(".msg-streaming") && !area().disabled && lastReply().textContent?.includes("reply Q2"),"FIFO restored");
+    assert.deepEqual(history().slice(-6).filter(m=>m.role==="user").map(m=>m.content),["urgent","Q1","Q2"]);
+    await submit("hold again");
+    await wait(()=>document.querySelector(".msg-streaming")?.textContent?.includes("reply hold again"),"second hold");
+    await type("keyboard");
+    key(main,"Enter",{metaKey:true,shiftKey:true});
+    await wait(()=>!area().value && !document.querySelector(".msg-streaming") && lastReply().textContent?.includes("reply keyboard"),"shortcut steer");
+    const steers = runs.slice(count).filter(r=>["urgent","keyboard"].includes(r.prompt));
+    assert.deepEqual(steers.map(r=>r.prompt),["urgent","keyboard"]);
+    for (const request of steers) {
+      assert.equal(request.steer,true);
+      assert.ok(!("enqueue" in request));
+    }
+    assert.equal(history().at(-3)?.meta?.finishReason,"aborted");
+    console.log("PASS · R20 Steer button and shortcut, stream handoff, interrupted text and FIFO");
+  } finally {
+    resume.resolve();
+    root.unmount();
+    await server.close();
+    intercept = undefined;
   }
 }

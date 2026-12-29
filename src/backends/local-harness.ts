@@ -1,3 +1,4 @@
+import { contextHistory } from "../core/context";
 import type { AgentBackend, RunRequest, UnifiedEvent } from "../core/types";
 
 /**
@@ -21,7 +22,7 @@ export function createLocalHarnessBackend(): AgentBackend {
       const lines = [
         `**[Videcy Local Harness]** 已收到请求，未消耗外部 Token。\n\n`,
         `- **Workspace**: \`${req.cwd}\`\n`,
-        `- **History turns**: ${req.history.length}\n`,
+        `- **History turns**: ${contextHistory(req.backendId, req.history).length}\n`,
         `- **System prompt length**: ${req.systemPrompt.length} chars\n`,
         `- **Your prompt**: ${req.prompt}\n\n`,
         `> 提示：你可以在顶部切换已检测到的官方 CLI（如 \`cli:codex\` / \`cli:agy\`）或配置 API Key 使用 \`api:deepseek\` / \`api:openai\`，且当前会话历史会自动无缝接力。也可以输入 \`/help\` 测试热重载插件命令。`,

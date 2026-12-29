@@ -388,7 +388,7 @@ const schedulerPlugin: VidecyPlugin = {
         });
         if (submitted.kind === "started") {
           result = { kind: "started", runId: submitted.runId };
-        } else if (submitted.kind === "queued") {
+        } else if (submitted.kind === "queued" || submitted.kind === "steered") {
           result = {
             kind: "queued",
             itemId: submitted.item.id,

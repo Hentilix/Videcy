@@ -469,3 +469,42 @@ test("ACP completes a split trailing permission request before closing stdin", a
 test("ACP reports an unfinished trailing frame at the drain deadline", async () => {
   await expect(agent("unfinished").run(request(), () => {})).rejects.toThrow(/incomplete.*frame/i);
 });
+
+for (const cancelFirst of [false, true]) {
+  test("side-chat close reaps stubborn ACP with default grace" + (cancelFirst ? " after reader cancellation" : ""), async () => {
+    const app = await createVidecyApp({cwd:dir, pluginsDir:join(dir,"plugins"), dbPath:":memory:", watchPlugins:false});
+    let closed = false;
+    try {
+      await app.kernel.mountPlugin({name:"test:side-acp",setup(ctx) {
+        ctx.registerBackend(createAcpBackend({
+          ...base, args:[join(dir,"agent.ts")], env:{MODE:"stubborn",LOG:join(dir,"log")},
+        }));
+      }});
+      const {id} = app.store.createSession({backendId:base.id,cwd:dir});
+      const response = await app.fetch(new Request("http://localhost/api/sessions/"+id+"/side-chat", {
+        method:"POST",body:JSON.stringify({prompt:"wait"}),
+      }));
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      while (true) {
+        const {done,value} = await reader.read();
+        if (done) throw Error("ACP exited before prompt");
+        if (new TextDecoder().decode(value).includes("text_delta")) break;
+      }
+      const pids: number[] = JSON.parse(readFileSync(join(dir,"log.pids"),"utf8"));
+      expect(pids).toHaveLength(2);
+      for (const pid of pids) expect(process.kill(pid,0)).toBe(true);
+      if (cancelFirst) {
+        const start = performance.now();
+        await reader.cancel();
+        expect(performance.now()-start).toBeLessThan(1400);
+      }
+      await app.close();
+      closed = true;
+      expect(frames().at(-1)?.method).toBe("session/cancel");
+      for (const pid of pids) expect(() => process.kill(pid,0)).toThrow(/ESRCH|No such process/i);
+    } finally {
+      if (!closed) await app.close();
+    }
+  }, 6000);
+}

@@ -1,7 +1,10 @@
+// A live Set lets all stages see newly configured secrets without resetting pending spans.
+type RedactionValues = readonly string[] | ReadonlySet<string>;
+
 // Hold only a suffix that can still become a secret. Preserve the original
 // channel of safe spans when a match (or a false prefix) crosses writes.
 export function createStreamRedactor<T extends string>(
-  secrets: readonly string[],
+  secrets: RedactionValues,
   emit: (channel: T, text: string) => void,
 ) {
   const spans: Array<{ channel: T; text: string }> = [];
@@ -22,7 +25,7 @@ export function createStreamRedactor<T extends string>(
 
   function write(channel: T, text: string) {
     if (!text) return;
-    if (!secrets.length) return emit(channel, text);
+    if (("size" in secrets ? secrets.size : secrets.length) === 0) return emit(channel, text);
     spans.push({ channel, text });
     pending += text;
     drain(false);
@@ -61,6 +64,31 @@ export function createStreamRedactor<T extends string>(
     flush: () => drain(true),
     get hasPending() {
       return pending.length > 0;
+    },
+  };
+}
+
+type Delta = "thinking_delta" | "text_delta";
+
+// Check wire order as well as each logical stream (reasoning and text can interleave).
+export function createDeltaRedactor(secrets: RedactionValues, emit: (type: Delta, text: string) => void) {
+  // Channel buffers can release text in a different order from the wire.
+  const merged = createStreamRedactor<Delta>(secrets, emit);
+  const channels = {
+    text_delta: createStreamRedactor(secrets, merged.write),
+    thinking_delta: createStreamRedactor(secrets, merged.write),
+  };
+  const wire = createStreamRedactor<Delta>(secrets, (type, text) => channels[type].write(type, text));
+  return {
+    write(type: Delta, text: string) {
+      if (channels[type].hasPending) wire.flush();
+      wire.write(type, text);
+    },
+    flush() {
+      wire.flush();
+      channels.thinking_delta.flush();
+      channels.text_delta.flush();
+      merged.flush();
     },
   };
 }

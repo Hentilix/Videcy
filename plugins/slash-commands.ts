@@ -1,4 +1,4 @@
-import type { VidecyPlugin } from "../src/core/types";
+import type { RuntimeService, VidecyPlugin } from "../src/core/types";
 
 /**
  * Even Slash Command routing is a hot-reloadable personal plugin.
@@ -8,6 +8,23 @@ const slashCommandsPlugin: VidecyPlugin = {
   name: "user:slash-commands",
   description: "Intercepts /commands in beforeRun and provides /help, /plugins, /backends.",
   setup(ctx) {
+    ctx.registerCommand({
+      name: "compact",
+      description: "压缩较早上下文，保留原始消息 · /compact [keep=N] [关注点]",
+      run(args, {kernel, sessionId}) {
+        const runtime = kernel.getService<RuntimeService>("runtime");
+        if (!runtime) throw new Error("Runtime service unavailable");
+        const parsed = runtime.parseCompactArgs(args);
+        if (!parsed.ok || !sessionId) throw Object.assign(new Error(parsed.ok ? "请选择会话" : parsed.error), {status:400});
+        const result = runtime.compactSession(sessionId, parsed);
+        if (!result.ok) throw Object.assign(new Error(result.error), {status:result.status});
+        const {stats} = result;
+        return (result.compacted ? "### 已压缩上下文" : "### 跳过压缩 · " + result.reason) +
+          "\n\n- 累计折叠 " + stats.totalCoveredMessages + " 条，保留 " + stats.keptCount +
+          " 条原文\n- 预计节省 " + stats.savedTokens + " Token";
+      },
+    });
+
     ctx.registerCommand({
       name: "help",
       description: "List all currently mounted slash commands",
@@ -61,11 +78,17 @@ const slashCommandsPlugin: VidecyPlugin = {
       const cmd = ctx.kernel.listCommands().find((c) => c.name === cmdName);
       if (!cmd) return;
 
-      runCtx.shortCircuitResponse = await cmd.run(rest.join(" "), {
-        sessionId: runCtx.request.sessionId,
-        cwd: runCtx.request.cwd,
-        kernel: ctx.kernel,
-      });
+      try {
+        runCtx.shortCircuitResponse = await cmd.run(rest.join(" "), {
+          sessionId: runCtx.request.sessionId,
+          cwd: runCtx.request.cwd,
+          kernel: ctx.kernel,
+        });
+      } catch (error) {
+        // A failed beforeRun hook normally allows backend execution. Keep /compact offline.
+        if (cmdName !== "compact" || !(error instanceof Error)) throw error;
+        runCtx.shortCircuitResponse = "压缩失败：" + error.message;
+      }
     }, 10);
   },
 };

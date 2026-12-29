@@ -1,5 +1,5 @@
 import { contextHistory } from "../core/context";
-import { isWindows, terminateProcessTree } from "../core/process";
+import { spawnCli } from "../core/process";
 import type { AgentBackend, MessageRecord, RunRequest, UnifiedEvent } from "../core/types";
 
 export function formatHandoffPrompt(
@@ -61,18 +61,8 @@ export function createCodexBackend(): AgentBackend {
 
       emit({ type: "status", message: "Spawning official Codex CLI..." });
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });
-      const proc = Bun.spawn(args, {
-        cwd: req.cwd,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const onAbort = () => (isWindows ? terminateProcessTree(proc.pid, true) : proc.kill());
-      req.signal.addEventListener("abort", onAbort, { once: true });
-      if (req.signal.aborted) onAbort();
-
+      const { reader, result, dispose } = spawnCli(args, req.cwd, req.signal);
       try {
-        const reader = proc.stdout.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         let emittedAny = false;
@@ -104,17 +94,16 @@ export function createCodexBackend(): AgentBackend {
           }
         }
 
-        const stderrText = await new Response(proc.stderr).text();
-        const exitCode = await proc.exited;
+        const [exitCode, stderrText] = await result;
         if (exitCode !== 0 && !req.signal.aborted) {
           throw new Error(stderrText.trim() || `codex exited with code ${exitCode}`);
         }
-        if (!emittedAny && stderrText.trim()) {
+        if (!req.signal.aborted && !emittedAny && stderrText.trim()) {
           emit({ type: "text_delta", text: stderrText.trim() });
         }
         emit({ type: "done", finishReason: req.signal.aborted ? "aborted" : "stop" });
       } finally {
-        req.signal.removeEventListener("abort", onAbort);
+        await dispose();
       }
     },
   };

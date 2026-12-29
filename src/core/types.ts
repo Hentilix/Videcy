@@ -49,7 +49,57 @@ export interface UsageStatsSummary {
   byBackend: BackendUsageStats[];
 }
 
+export interface CompactionMeta {
+  version: 1;
+  coveredCount: number;
+  totalCoveredMessages: number;
+  keptRecentCount: number;
+  coveredUntilMessageId: string;
+  excludedMessageIds?: string[];
+  focus?: string;
+  beforeTokens: number;
+  afterTokens: number;
+  summaryTokens: number;
+  createdAt: number;
+}
+
+export interface SessionCompactionInfo {
+  compacted: boolean;
+  summaryMessageId?: string;
+  coveredCount: number;
+  keptRecentCount: number;
+  savedTokens: number;
+  compactedAt?: number;
+  focus?: string;
+  canCompact: boolean;
+  compactableCount: number;
+}
+
+export interface CompactSessionOptions {
+  keepRecent?: number;
+  focus?: string;
+  excludeMessageIds?: readonly string[];
+}
+
+export interface CompactSessionStats {
+  coveredCount: number;
+  totalCoveredMessages: number;
+  keptCount: number;
+  beforeMessages: number;
+  afterMessages: number;
+  beforeTokens: number;
+  afterTokens: number;
+  savedTokens: number;
+}
+
+export type CompactSessionServiceResult =
+  | { ok: true; compacted: true; message: MessageRecord; stats: CompactSessionStats }
+  | { ok: true; compacted: false; reason: string; stats: CompactSessionStats }
+  | { ok: false; status: 400 | 404 | 409; error: string };
+
 export interface ContextMessageItem {
+  isCompaction?: boolean;
+  isCompacted?: boolean;
   id: string;
   role: MessageRecord["role"];
   backendId?: string;
@@ -60,6 +110,7 @@ export interface ContextMessageItem {
 }
 
 export interface SessionContextSnapshot {
+  compaction: SessionCompactionInfo;
   sessionId: string;
   backendId: string;
   systemPromptChars: number;
@@ -339,6 +390,8 @@ export interface RuntimeService {
   readonly dataDir?: string;
   getSession(sessionId: string): SessionRecord | null;
   listSessions(): SessionRecord[];
+  parseCompactArgs: typeof import("./context").parseCompactArgs;
+  compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult;
   submitTurn(input: {
     sessionId: string;
     prompt: string;
@@ -346,9 +399,11 @@ export interface RuntimeService {
     model?: string;
     presetId?: string;
     enqueue?: boolean;
+    steer?: boolean;
   }):
     | { kind: "started"; runId: string }
     | { kind: "queued"; item: QueuedTurn; queueLength: number }
+    | { kind: "steered"; item: QueuedTurn; queueLength: number; cancelledRunId: string | null }
     | { kind: "error"; status: 400 | 404 | 409; error: string };
 }
 

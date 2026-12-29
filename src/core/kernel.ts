@@ -699,6 +699,7 @@ export class VidecyKernel implements KernelView {
   async runTurn(
     req: RunRequest,
     emit: (event: UnifiedEvent) => void,
+    beforeRunScope?: (invoke: () => void | Promise<void>) => Promise<void>,
   ): Promise<MessageTraceMeta & { assistantText: string; error?: string; durationMs: number; backendId: string; model?: string; finishReason?: string }> {
     const startedAt = Date.now();
     const hookCtx: RunHookContext = {
@@ -715,7 +716,8 @@ export class VidecyKernel implements KernelView {
     for (const hook of [...this.beforeRunHooks]) {
       const { backendId, model } = hookCtx.request;
       try {
-        await hook.fn(hookCtx);
+        if (beforeRunScope) await beforeRunScope(() => hook.fn(hookCtx));
+        else await hook.fn(hookCtx);
       } catch (err) {
         emit({
           type: "status",

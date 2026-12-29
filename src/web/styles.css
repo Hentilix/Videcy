@@ -950,6 +950,8 @@ textarea:disabled {
 
 .composer-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
   white-space: nowrap;
 }
@@ -1069,6 +1071,7 @@ textarea:disabled {
 }
 .chat-pane { min-width: 0; }
 .topbar-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.sidechat-toggle[aria-expanded="true"],
 .inspector-toggle[aria-expanded="true"],
 .artifacts-toggle[aria-expanded="true"] { background: var(--accent-dim); border-color: var(--accent); }
 .inspector-panel {
@@ -1088,7 +1091,7 @@ textarea:disabled {
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
-.inspector-anchor, .inspector-stats [data-backend] {
+.inspector-compaction, .inspector-anchor, .inspector-stats [data-backend] {
   margin: 10px 0;
   padding: 10px;
   border-radius: 6px;
@@ -1101,6 +1104,25 @@ textarea:disabled {
 .inspector-list small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .inspector-list [data-included="false"] { color: var(--muted); }
 .inspector-error { color: var(--err); }
+.inspector-compaction .btn { margin-top: 6px; }
+.msg-compaction { border-left: 3px solid var(--accent); background: var(--accent-dim); }
+.btn-steer { color: var(--accent); border-color: var(--accent); }
+.sidechat-panel { padding: 14px; gap: 12px; }
+.sidechat-panel header { display: flex; align-items: center; gap: 8px; }
+.sidechat-panel header > strong { margin-right: auto; }
+.sidechat-panel :is(textarea, select) {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+}
+.sidechat-panel [role="alert"] { color: var(--err); }
+.sidechat-panel small { color: var(--muted); }
+.sidechat-turns { flex: 1; overflow: auto; overflow-wrap: anywhere; line-height: 1.6; }
+.sidechat-turns article + article { margin-top: 18px; }
+.sidechat-question { background: var(--accent-dim); padding: 10px; border-radius: 8px; margin-bottom: 8px; white-space: pre-wrap; }
+.sidechat-panel,
 .artifact-panel {
   width: clamp(320px, 30vw, 440px);
   flex: none;
@@ -1114,6 +1136,7 @@ textarea:disabled {
 
 @media (max-width: 1080px) {
   .inspector-panel,
+  .sidechat-panel,
   .artifact-panel {
     position: absolute;
     inset: 0 0 0 auto;

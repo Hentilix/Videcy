@@ -505,3 +505,106 @@ test("pinned sessions sort above unpinned sessions and favorite filter works", (
     store.close();
   }
 });
+
+test("compact keeps SQLite history and billing intact through branch, import and repeat", async () => {
+  const { contextHistory, formatSessionExportJson, validateSessionImportPayload } = await import("../src/core/context");
+  const store = new SessionStore(":memory:");
+  try {
+    const session = store.createSession({backendId:"test:a",cwd:"/work"});
+    const append = (content:string) => store.appendMessage({sessionId:session.id,role:"assistant",content,meta:{usage:{inputTokens:8}}});
+    for (let i=0;i<10;i++) append(String(i));
+    const command = store.appendMessage({sessionId:session.id,role:"user",content:"/compact"});
+    const original = store.listMessages(session.id);
+    const usage = store.getUsageStats();
+    expect(store.compactSession(session.id,{excludeMessageIds:[command.id]}).kind).toBe("compacted");
+    expect(store.compactSession(session.id).kind).toBe("skipped");
+    expect(store.listMessages(session.id).slice(0,-1)).toEqual(original);
+    expect(store.getUsageStats()).toEqual(usage);
+    const reply = append("done");
+    const child = store.branchSession(session.id,reply.id,"test:a");
+    if (typeof child === "string") throw Error(child);
+    const checked = validateSessionImportPayload(formatSessionExportJson(session,store.listMessages(session.id)));
+    if (!checked.ok) throw Error(checked.error);
+    const imported = store.importSession({...checked.data,session:{...checked.data.session,cwd:"/work"}});
+    for (const id of [session.id,child.id,imported.session.id]) {
+      const list = () => store.listMessages(id);
+      const active = () => contextHistory("test:a",list());
+      expect(active().slice(1).map(m=>m.content)).toEqual(["6","7","8","9","done"]);
+      if (id===child.id) expect(active()[0]!.meta?.compaction).toMatchObject({coveredUntilMessageId:list()[5]!.id,excludedMessageIds:[list()[10]!.id]});
+      expect(store.compactSession(id)).toMatchObject({kind:"compacted",stats:{coveredCount:2,totalCoveredMessages:7}});
+      expect(active().slice(1).map(m=>m.content)).toEqual(["7","8","9","done"]);
+      expect(store.compactSession(id,{keepRecent:0}).kind).toBe("compacted");
+      expect(active()).toHaveLength(1);
+    }
+  } finally { store.close(); }
+});
+
+test("immediate keep=0 compaction follows 500 imported messages without timestamps", async () => {
+  const { contextHistory, validateSessionImportPayload } = await import("../src/core/context");
+  const store = new SessionStore(":memory:");
+  try {
+    const parsed = validateSessionImportPayload({
+      schemaVersion: 1, session: { title: "batch", backendId: "test:a" },
+      messages: Array.from({ length: 500 }, (_, i) => ({ role: "user", content: String(i) })),
+    });
+    if (!parsed.ok) throw Error(parsed.error);
+    const { session } = store.importSession({ ...parsed.data, session: { ...parsed.data.session, cwd: "/tmp" } });
+    const result = store.compactSession(session.id, { keepRecent: 0 });
+    if (result.kind !== "compacted") throw Error(result.kind);
+    const history = store.listMessages(session.id);
+    expect(history).toHaveLength(501);
+    expect(history.at(-1)?.id).toBe(result.message.id);
+    expect(contextHistory(session.backendId, history).map(m => m.id)).toEqual([result.message.id]);
+  } finally { store.close(); }
+});
+
+test("future imported branch preserves inherited billing ranks through compaction and normal append", async () => {
+  const { validateSessionImportPayload } = await import("../src/core/context");
+  const store = new SessionStore(":memory:");
+  try {
+    const parsed = validateSessionImportPayload({
+      schemaVersion: 1, session: { title: "future", backendId: "test:a", createdAt: Date.now() + 86400000,
+        branch: { parentId: "parent", messageId: "fork", inheritedCount: 2 } },
+      messages: [
+        { role: "user", content: "original" },
+        { role: "assistant", content: "inherited", backendId: "test:a", meta: { usage: { inputTokens: 100 } } },
+        { role: "assistant", content: "child", backendId: "test:a", meta: { usage: { inputTokens: 5 } } },
+      ],
+    });
+    if (!parsed.ok) throw Error(parsed.error);
+    const { session } = store.importSession({ ...parsed.data, session: { ...parsed.data.session, cwd: "/tmp" } });
+    const before = store.getUsageStats();
+    expect(before.totals.inputTokens).toBe(5);
+    expect(store.compactSession(session.id, { keepRecent: 0 }).kind).toBe("compacted");
+    expect(store.getUsageStats()).toEqual(before);
+    const next = store.appendMessage({ sessionId: session.id, role: "assistant", content: "next",
+      backendId: "test:a", meta: { usage: { inputTokens: 7 } } });
+    expect(store.listMessages(session.id).at(-1)?.id).toBe(next.id);
+    expect(store.getUsageStats().totals.inputTokens).toBe(12);
+  } finally { store.close(); }
+});
+
+test("mixed timestamps keep an undated summary after a future inherited branch prefix", async () => {
+  const { contextHistory, formatSessionExportJson, validateSessionImportPayload } = await import("../src/core/context");
+  const store = new SessionStore(":memory:");
+  try {
+    const source = store.createSession({backendId:"test:a",cwd:"/tmp"});
+    store.appendMessage({sessionId:source.id,role:"user",content:"goal"});
+    const reply = store.appendMessage({sessionId:source.id,role:"assistant",content:"inherited",
+      backendId:"test:a",meta:{usage:{inputTokens:123}}});
+    const branch = store.branchSession(source.id,reply.id,"test:a");
+    if (typeof branch === "string") throw Error(branch);
+    expect(store.compactSession(branch.id,{keepRecent:0}).kind).toBe("compacted");
+    const payload = formatSessionExportJson(branch,store.listMessages(branch.id));
+    const future = Date.now()+86400000;
+    const messages = payload.messages.map((m,i)=>({...m,createdAt:i<2 ? future+i : undefined}));
+    const parsed = validateSessionImportPayload({...payload,messages});
+    if (!parsed.ok) throw Error(parsed.error);
+    const before = store.getUsageStats();
+    const {session} = store.importSession({...parsed.data,session:{...parsed.data.session,cwd:"/tmp"}});
+    const history = store.listMessages(session.id);
+    expect(history.map(m=>m.createdAt)).toEqual([future,future+1,future+2]);
+    expect(contextHistory(session.backendId,history).map(m=>m.role)).toEqual(["system"]);
+    expect(store.getUsageStats()).toEqual(before);
+  } finally { store.close(); }
+});

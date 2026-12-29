@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { usageTotals, type ValidatedSessionImport } from "./context";
-import { isCompletedReply, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
+import { isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
+import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
 
@@ -117,6 +117,16 @@ function parseMessageMeta(raw: string | null): MessageRecord["meta"] {
     if (error instanceof SyntaxError) return undefined;
     throw error;
   }
+}
+
+function remapCompaction(meta: Record<string, unknown> | undefined, ids: Map<string, string>) {
+  const compaction = meta?.compaction;
+  if (!isCompactionMeta(compaction)) return meta;
+  const remap = (id: string) => ids.get(id) ?? id;
+  return {...meta, compaction: {...compaction,
+    coveredUntilMessageId: remap(compaction.coveredUntilMessageId),
+    excludedMessageIds: compaction.excludedMessageIds?.map(remap),
+  }};
 }
 
 export class SessionStore {
@@ -337,6 +347,16 @@ export class SessionStore {
     return row ? this.mapSession(row) : null;
   }
 
+  compactSession(sessionId: string, options?: CompactSessionOptions) {
+    return this.db.transaction(() => {
+      if (!this.getSession(sessionId)) return {kind:"not_found" as const};
+      const plan = planSessionCompaction(this.listMessages(sessionId), options);
+      if (!plan.canCompact) return {kind:"skipped" as const, reason:plan.reason, stats:plan.stats};
+      const message = this.appendMessage({sessionId, role:"system", content:plan.summary, meta:{compaction:plan.meta}});
+      return {kind:"compacted" as const, message, stats:plan.stats};
+    })();
+  }
+
   branchSession(parentId: string, messageId: string, backendId: string): SessionRecord | "missing" | "invalid" {
     return this.db.transaction((): SessionRecord | "missing" | "invalid" => {
       const parent = this.getSession(parentId);
@@ -358,9 +378,13 @@ export class SessionStore {
         VALUES (?, ?, ?, ?)`).run(child.id, parentId, messageId, branch.inheritedCount);
       const copy = this.db.query(`INSERT INTO messages
         (id, session_id, role, content, backend_id, model, meta_json, created_at)
-        SELECT ?, ?, role, content, backend_id, model, meta_json, created_at FROM messages WHERE id = ?`);
+        SELECT ?, ?, role, content, backend_id, model, COALESCE(?, meta_json), created_at FROM messages WHERE id = ?`);
+      const ids = new Map<string, string>();
       for (const message of history.slice(0, branch.inheritedCount)) {
-        copy.run(crypto.randomUUID(), child.id, message.id);
+        const id = crypto.randomUUID();
+        ids.set(message.id, id);
+        const meta = remapCompaction(message.meta, ids);
+        copy.run(id, child.id, meta === message.meta ? null : JSON.stringify(meta), message.id);
       }
       return { ...child, branch };
     })();
@@ -413,15 +437,18 @@ export class SessionStore {
         `INSERT INTO messages (id, session_id, role, content, backend_id, model, meta_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
+      const ids = new Map<string, string>();
       for (const msg of input.messages) {
+        const id = crypto.randomUUID();
+        if (msg.sourceId) ids.set(msg.sourceId, id);
         insertMsg.run(
-          crypto.randomUUID(),
+          id,
           record.id,
           msg.role,
           msg.content,
           msg.backendId ?? null,
           msg.model ?? null,
-          msg.meta ? JSON.stringify(msg.meta) : null,
+          msg.meta ? JSON.stringify(remapCompaction(msg.meta, ids)) : null,
           msg.createdAt,
         );
       }
@@ -495,12 +522,14 @@ export class SessionStore {
       meta: input.meta,
       createdAt: now,
     };
-    this.db
-      .query(
+    // Imported timestamps may lead the clock. Equal timestamps retain insertion order via rowid.
+    record.createdAt = this.db
+      .query<{created_at: number}, [string,string,string,string,string|null,string|null,string|null,number,string]>(
         `INSERT INTO messages (id, session_id, role, content, backend_id, model, meta_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, MAX(?, COALESCE(MAX(created_at), 0))
+         FROM messages WHERE session_id = ? RETURNING created_at`,
       )
-      .run(
+      .get(
         record.id,
         record.sessionId,
         record.role,
@@ -508,8 +537,8 @@ export class SessionStore {
         record.backendId ?? null,
         record.model ?? null,
         record.meta ? JSON.stringify(record.meta) : null,
-        record.createdAt,
-      );
+        now, record.sessionId,
+      )!.created_at;
     this.db
       .query(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
       .run(now, record.sessionId);
