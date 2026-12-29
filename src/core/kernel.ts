@@ -1,0 +1,532 @@
+import { applyToolEvent, mergeUsage } from "./context";
+import type {
+  AfterRunContext,
+  MessageTraceMeta,
+  AgentBackend,
+  AgentPreset,
+  Disposable,
+  KernelEventMap,
+  KernelView,
+  PluginContext,
+  PluginStatus,
+  PluginWidget,
+  RunHookContext,
+  RunRequest,
+  SlashCommand,
+  UnifiedEvent,
+  VidecyPlugin,
+} from "./types";
+
+function snapshotToolInput(value: unknown, ancestors = new Set<object>()): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "function" || typeof value === "symbol") return undefined;
+  if (typeof value === "number" && !Number.isFinite(value)) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return value.toJSON();
+  if (ancestors.has(value)) return "[Circular]";
+
+  // Track the current path only. A shared child in two branches is not a cycle.
+  ancestors.add(value);
+  const result = Array.isArray(value)
+    ? Array.from(value, item => snapshotToolInput(item, ancestors) ?? null)
+    : Object.fromEntries(Object.entries(value)
+        .map(([key, item]) => [key, snapshotToolInput(item, ancestors)])
+        .filter(([, item]) => item !== undefined));
+  ancestors.delete(value);
+  return result;
+}
+
+function validDependencies(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(d => typeof d === "string" && d.trim().length > 0);
+}
+
+export function toSafeError(err: unknown): Error {
+  try {
+    if (err instanceof Error) return err;
+    return new Error(String(err));
+  } catch {
+    return new Error("Unknown non-stringifiable error");
+  }
+}
+
+interface RegistrationStage {
+  checks: Array<() => void>;
+  writes: Array<() => void>;
+  committed: boolean;
+}
+
+interface HookEntry<T> {
+  pluginName: string;
+  priority: number;
+  fn: (ctx: T) => void | Promise<void>;
+}
+
+/**
+ * Cordis-inspired disposable scope: every resource registered by a plugin
+ * is bound to its scope and automatically torn down in LIFO order on reload/unload.
+ */
+export class PluginScope {
+  private readonly disposables: Disposable[] = [];
+  private disposed = false;
+
+  constructor(public readonly name: string) {}
+
+  add(disposable: Disposable): void {
+    if (this.disposed) {
+      const report = (error: unknown) => console.error(`Late cleanup failed for "${this.name}"`, error);
+      try {
+        void Promise.resolve(disposable()).catch(report);
+      } catch (error) {
+        report(error);
+      }
+      return;
+    }
+    this.disposables.push(disposable);
+  }
+
+  get size(): number {
+    return this.disposables.length;
+  }
+
+  async dispose(timeoutMs = 5000): Promise<Error[]> {
+    if (this.disposed) return [];
+    this.disposed = true;
+    const errors: Error[] = [];
+    while (this.disposables.length > 0) {
+      const fn = this.disposables.pop()!;
+      try {
+        const result = fn();
+        if (!result || typeof result.then !== "function") continue;
+        const work = Promise.resolve(result);
+        work.catch(() => {}); // A timed-out cleanup may still reject later.
+        let timer: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Plugin "${this.name}" disposal timed out after ${timeoutMs}ms`)), timeoutMs);
+        });
+        try {
+          await Promise.race([work, timeout]);
+        } finally {
+          clearTimeout(timer!);
+        }
+      } catch (err) {
+        errors.push(toSafeError(err));
+      }
+    }
+    return errors;
+  }
+}
+
+export class VidecyKernel implements KernelView {
+  private readonly backends = new Map<string, AgentBackend>();
+  private readonly presets = new Map<string, AgentPreset>();
+  private readonly commands = new Map<string, SlashCommand>();
+  private readonly widgets = new Map<string, PluginWidget>();
+  private readonly services = new Map<string, unknown>();
+  private readonly scopes = new Map<string, PluginScope>();
+  private readonly pluginStatuses = new Map<string, PluginStatus>();
+  private readonly beforeRunHooks: Array<HookEntry<RunHookContext>> = [];
+  private readonly afterRunHooks: Array<HookEntry<AfterRunContext>> = [];
+  private readonly listeners = new Map<
+    keyof KernelEventMap,
+    Set<(payload: never) => void>
+  >();
+
+  private readonly disposeTimeoutMs: number;
+
+  constructor(options?: { disposeTimeoutMs?: number }) {
+    this.disposeTimeoutMs = options?.disposeTimeoutMs ?? 5000;
+  }
+
+  emitEvent<K extends keyof KernelEventMap>(event: K, payload: KernelEventMap[K]): void {
+    const handlers = this.listeners.get(event);
+    if (!handlers) return;
+    for (const handler of handlers) {
+      try {
+        (handler as (p: KernelEventMap[K]) => void)(payload);
+      } catch {
+        // Isolate listener failures so a faulty plugin cannot break kernel events
+      }
+    }
+  }
+
+  on<K extends keyof KernelEventMap>(
+    event: K,
+    handler: (payload: KernelEventMap[K]) => void,
+  ): Disposable {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(handler as (payload: never) => void);
+    return () => {
+      set?.delete(handler as (payload: never) => void);
+    };
+  }
+
+  createContext(scope: PluginScope, config: Record<string, unknown> = {}, stage?: RegistrationStage): PluginContext {
+    const baseConfig = structuredClone(config);
+    const owned = new Set<string>();
+    const localServices = new Map<string, unknown>();
+    function publish(write: () => void) {
+      if (stage && !stage.committed) stage.writes.push(write);
+      else write();
+    }
+    function register<T>(kind: string, registry: Map<string, T>, key: string, value: T) {
+      const id = kind + ":" + key;
+      const first = !owned.has(id);
+      if (first) {
+        const check = () => {
+          if (registry.has(key)) throw new Error(`Duplicate ${kind}: ${key}`);
+        };
+        check();
+        if (stage && !stage.committed) stage.checks.push(check);
+      } else if (kind === "preset") {
+        throw new Error("Duplicate preset: " + key);
+      }
+      publish(() => registry.set(key, value));
+      if (!first) return;
+      owned.add(id);
+      scope.add(() => {
+        owned.delete(id);
+        if (!stage || stage.committed) registry.delete(key);
+      });
+    }
+    return {
+      pluginName: scope.name,
+      kernel: this,
+      getConfig: <T>() => structuredClone(baseConfig) as T,
+      effect: (fn) => {
+        const cleanup = fn();
+        if (typeof cleanup === "function") {
+          scope.add(cleanup);
+        }
+      },
+      registerBackend: backend => register("backend", this.backends, backend.id, backend),
+      registerPreset: (preset) => {
+        if (!preset.id.trim() || this.presets.has(preset.id)) {
+          throw new Error("Invalid or duplicate preset: " + preset.id);
+        }
+        if (preset.model && !preset.backendId) throw new Error("Model requires a backend");
+        register("preset", this.presets, preset.id, preset);
+      },
+      registerCommand: (command) => {
+        const key = command.name.replace(/^\//, "");
+        register("command", this.commands, key, { ...command, name: key });
+      },
+      registerWidget: widget => register("widget", this.widgets, widget.id, widget),
+      onBeforeRun: (fn, priority = 100) => {
+        const entry: HookEntry<RunHookContext> = { pluginName: scope.name, priority, fn };
+        publish(() => {
+          this.beforeRunHooks.push(entry);
+          this.beforeRunHooks.sort((a, b) => a.priority - b.priority);
+        });
+        scope.add(() => {
+          const idx = this.beforeRunHooks.indexOf(entry);
+          if (idx >= 0) this.beforeRunHooks.splice(idx, 1);
+        });
+      },
+      onAfterRun: (fn, priority = 100) => {
+        const entry: HookEntry<AfterRunContext> = { pluginName: scope.name, priority, fn };
+        publish(() => {
+          this.afterRunHooks.push(entry);
+          this.afterRunHooks.sort((a, b) => a.priority - b.priority);
+        });
+        scope.add(() => {
+          const idx = this.afterRunHooks.indexOf(entry);
+          if (idx >= 0) this.afterRunHooks.splice(idx, 1);
+        });
+      },
+      provideService: (key, service) => {
+        register("service", this.services, key, service);
+        if (stage && !stage.committed) localServices.set(key, service);
+      },
+      getService: <T = unknown>(key: string) =>
+        (stage && !stage.committed && localServices.has(key) ? localServices : this.services).get(key) as T | undefined,
+      on: (event, handler) => {
+        let off: Disposable | undefined;
+        publish(() => { off = this.on(event, handler); });
+        scope.add(() => off?.());
+      },
+    };
+  }
+
+  private checkDependencies(pluginName: string, dependencies: string[]) {
+    for (const name of dependencies) {
+      if (name === pluginName) throw new Error(`Plugin "${name}" cannot depend on itself`);
+      const dependency = this.pluginStatuses.get(name);
+      if (dependency?.status !== "loaded") {
+        throw new Error(`Dependency "${name}" is ${dependency?.status ?? "missing"}`);
+      }
+    }
+    const pending = [...dependencies];
+    const visited = new Set<string>();
+    while (pending.length) {
+      const name = pending.pop()!;
+      if (name === pluginName) throw new Error(`Circular dependency involving "${name}"`);
+      if (visited.has(name)) continue;
+      visited.add(name);
+      const dependency = this.pluginStatuses.get(name);
+      if (dependency?.status === "loaded" && dependency.dependencies) pending.push(...dependency.dependencies);
+    }
+  }
+
+  async mountPlugin(
+    plugin: VidecyPlugin, filePath?: string, options?: { config?: Record<string, unknown>; canMount?: () => boolean },
+  ): Promise<PluginStatus> {
+    const name = plugin.name;
+    if (this.scopes.has(name)) await this.unmountPlugin(name);
+    const scope = new PluginScope(name);
+    const stage: RegistrationStage = { checks: [], writes: [], committed: false };
+    let description: string | undefined;
+    let dependencies: string[] | undefined;
+    try {
+      description = plugin.description;
+      if (description !== undefined && typeof description !== "string") {
+        description = undefined;
+        throw new Error("Invalid plugin description");
+      }
+      const declared = plugin.dependencies;
+      if (declared !== undefined) {
+        if (!validDependencies(declared)) throw new Error("Plugin dependencies must be an array of non-empty strings");
+        dependencies = [...declared];
+        Object.freeze(dependencies);
+      }
+      if (dependencies) this.checkDependencies(name, dependencies);
+      if (!options?.canMount || options.canMount()) {
+        const setup = plugin.setup(this.createContext(scope, options?.config, stage));
+        if (setup) await setup;
+      }
+      if (options?.canMount && !options.canMount()) {
+        await scope.dispose(this.disposeTimeoutMs);
+        return { name, filePath, description, dependencies, status: "disabled", loadedAt: Date.now(), disposablesCount: 0 };
+      }
+      if (dependencies) this.checkDependencies(name, dependencies);
+      // Every potentially conflicting registration is checked before publishing any of them.
+      for (const check of stage.checks) check();
+      stage.committed = true;
+      for (const write of stage.writes) write();
+      this.scopes.set(name, scope);
+      const status: PluginStatus = {
+        name, filePath, description, dependencies, status: "loaded",
+        loadedAt: Date.now(), disposablesCount: scope.size,
+      };
+      this.pluginStatuses.set(name, structuredClone(status));
+      this.emitEvent("plugin:loaded", { name, filePath });
+      return status;
+    } catch (err) {
+      await scope.dispose(this.disposeTimeoutMs);
+      return this.recordPluginError(name, filePath, toSafeError(err).message, description, dependencies);
+    } finally {
+      stage.checks.length = stage.writes.length = 0;
+    }
+  }
+
+  async markPluginDisabled(
+    name: string, filePath?: string, description?: string, dependencies?: string[], error?: string,
+  ): Promise<PluginStatus> {
+    await this.unmountPlugin(name);
+    const status: PluginStatus = {
+      name, filePath, description,
+      dependencies: validDependencies(dependencies) ? dependencies : undefined,
+      status: "disabled", error, loadedAt: Date.now(), disposablesCount: 0,
+    };
+    this.pluginStatuses.set(name, structuredClone(status));
+    this.emitEvent("plugin:disabled", { name, filePath });
+    return status;
+  }
+
+  recordPluginError(
+    name: string, filePath: string | undefined, error: string, description?: string, dependencies?: string[],
+  ): PluginStatus {
+    const status: PluginStatus = {
+      name, filePath, description,
+      dependencies: validDependencies(dependencies) ? dependencies : undefined,
+      status: "error",
+      error,
+      loadedAt: Date.now(),
+      disposablesCount: 0,
+    };
+    this.pluginStatuses.set(name, structuredClone(status));
+    this.emitEvent("plugin:error", { name, filePath, error });
+    return status;
+  }
+
+  async unmountPlugin(name: string, timeoutMs = this.disposeTimeoutMs): Promise<Error[]> {
+    const scope = this.scopes.get(name);
+    this.pluginStatuses.delete(name);
+    if (!scope) return [];
+    this.scopes.delete(name);
+    const errors = await scope.dispose(timeoutMs);
+    this.emitEvent("plugin:unloaded", { name });
+    return errors;
+  }
+
+  async disposeAll(timeoutMs?: number): Promise<void> {
+    const names = Array.from(this.scopes.keys()).reverse();
+    for (const name of names) {
+      await this.unmountPlugin(name, timeoutMs);
+    }
+  }
+
+  async listBackends(): Promise<
+    Array<Omit<AgentBackend, "available" | "run"> & { available: boolean }>
+  > {
+    const result = [];
+    for (const backend of this.backends.values()) {
+      let available = false;
+      try {
+        available = await backend.available();
+      } catch {
+        available = false;
+      }
+      result.push({
+        id: backend.id,
+        name: backend.name,
+        kind: backend.kind,
+        description: backend.description,
+        defaultModel: backend.defaultModel,
+        available,
+      });
+    }
+    return result;
+  }
+
+  getBackend(id: string): AgentBackend | undefined {
+    return this.backends.get(id);
+  }
+
+  listPresets(): AgentPreset[] {
+    return Array.from(this.presets.values());
+  }
+
+  listCommands(): SlashCommand[] {
+    return Array.from(this.commands.values());
+  }
+
+  listWidgets(): PluginWidget[] {
+    return Array.from(this.widgets.values());
+  }
+
+  listPlugins(): PluginStatus[] {
+    return Array.from(this.pluginStatuses.values(), status => structuredClone(status));
+  }
+
+  getService<T = unknown>(key: string): T | undefined {
+    return this.services.get(key) as T | undefined;
+  }
+
+  get hasBeforeRunHooks(): boolean {
+    return this.beforeRunHooks.length > 0;
+  }
+
+  async runTurn(
+    req: RunRequest,
+    emit: (event: UnifiedEvent) => void,
+  ): Promise<MessageTraceMeta & { assistantText: string; error?: string; durationMs: number; backendId: string; model?: string; finishReason?: string }> {
+    const startedAt = Date.now();
+    const hookCtx: RunHookContext = {
+      request: { ...req },
+      metadata: {},
+    };
+
+    let assistantText = "";
+    const trace: MessageTraceMeta = {};
+    let runError: string | undefined;
+    let finishReason: string | undefined;
+    let responder: string | undefined;
+
+    for (const hook of [...this.beforeRunHooks]) {
+      const { backendId, model } = hookCtx.request;
+      try {
+        await hook.fn(hookCtx);
+      } catch (err) {
+        emit({
+          type: "status",
+          message: `[plugin:${hook.pluginName}] beforeRun hook failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      if (backendId !== hookCtx.request.backendId && model === hookCtx.request.model) {
+        hookCtx.request.model = undefined;
+      }
+      if (hookCtx.shortCircuitResponse !== undefined) {
+        responder = `plugin:${hook.pluginName}`;
+        break;
+      }
+    }
+
+    const backendId = responder ?? hookCtx.request.backendId;
+    const backend = this.backends.get(backendId);
+    const model = responder ? undefined : hookCtx.request.model?.trim() || backend?.defaultModel;
+    this.emitEvent("run:start", { sessionId: req.sessionId, backendId });
+    emit({ type: "source", backendId, model });
+
+    try {
+      if (req.signal.aborted) {
+        finishReason = "aborted";
+        emit({ type: "done", finishReason });
+      } else if (hookCtx.shortCircuitResponse !== undefined) {
+        assistantText = hookCtx.shortCircuitResponse;
+        finishReason = "plugin_short_circuit";
+        emit({ type: "text_delta", text: assistantText });
+        emit({ type: "done", finishReason });
+      } else {
+        if (!backend) {
+          throw new Error(`Backend "${hookCtx.request.backendId}" is not registered.`);
+        }
+
+        await backend.run(hookCtx.request, (ev) => {
+          if (ev.type === "text_delta") {
+            assistantText += ev.text;
+          } else if (ev.type === "thinking_delta") {
+            trace.thinking = (trace.thinking ?? "") + ev.text;
+          } else if (ev.type === "tool_call" || ev.type === "tool_result") {
+            // Capture provider-owned input once, before both trace collection and SSE replay buffering.
+            if (ev.type === "tool_call") ev = { ...ev, input: snapshotToolInput(ev.input) ?? null };
+            trace.toolCalls = applyToolEvent(trace.toolCalls ?? [], ev);
+          } else if (ev.type === "usage") {
+            const usage = mergeUsage(trace.usage, ev);
+            if (Object.keys(usage).length) trace.usage = usage;
+          } else if (ev.type === "error") {
+            runError = ev.message;
+          } else if (ev.type === "done") {
+            finishReason = ev.finishReason;
+          }
+          emit(ev);
+        });
+      }
+    } catch (err) {
+      runError = err instanceof Error ? err.message : String(err);
+      emit({ type: "error", message: runError });
+      emit({ type: "done", finishReason: "error" });
+    }
+
+    const durationMs = Date.now() - startedAt;
+    if (!trace.thinking?.trim()) delete trace.thinking;
+    const afterCtx: AfterRunContext = {
+      ...structuredClone(trace),
+      request: hookCtx.request,
+      assistantText,
+      durationMs,
+      error: runError,
+      metadata: hookCtx.metadata,
+    };
+
+    for (const hook of [...this.afterRunHooks]) {
+      try {
+        await hook.fn(afterCtx);
+      } catch {
+        // Isolate afterRun hook errors
+      }
+    }
+
+    this.emitEvent("run:end", {
+      sessionId: req.sessionId,
+      backendId,
+      durationMs,
+      error: runError,
+    });
+
+    return { ...trace, assistantText, error: runError, durationMs, backendId, model, finishReason };
+  }
+}

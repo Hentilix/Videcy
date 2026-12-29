@@ -1,0 +1,218 @@
+import { Fragment, memo, useState, type ReactNode } from "react";
+
+export function sanitizeLinkUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
+}
+
+export function parseInlineNodes(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|\[([^[\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*)\)/g;
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    const [raw, code, strong, em, label, link] = match;
+    const key = match.index;
+    if (key > offset) nodes.push(text.slice(offset, key));
+    if (code) nodes.push(<code key={key}>{code}</code>);
+    else if (strong) nodes.push(<strong key={key}>{strong}</strong>);
+    else if (em) nodes.push(<em key={key}>{em}</em>);
+    else {
+      const href = sanitizeLinkUrl(link);
+      nodes.push(href ? <a key={key} href={href} target="_blank" rel="noopener noreferrer">{label}</a> : label);
+    }
+    offset = key + raw.length;
+  }
+  if (offset < text.length) nodes.push(text.slice(offset));
+  return nodes;
+}
+
+export type TableAlign = "left" | "center" | "right" | null;
+
+export type Block =
+  | { type: "p" | "blockquote" | "h1" | "h2" | "h3"; text: string }
+  | { type: "ul" | "ol"; items: string[] }
+  | { type: "code"; language: string; text: string }
+  | { type: "table"; headers: string[]; alignments: TableAlign[]; rows: string[][] };
+
+const FENCE_RE = /^ {0,3}```\s*(\S*)/;
+const HEADING_RE = /^(#{1,3})\s+(.+)/;
+const LIST_RE = /^\s*([-*+]|\d+\.)\s+(.+)/;
+const MAX_TABLE_CELLS = 10_000;
+
+function isNonTableBlockStart(line: string): boolean {
+  return FENCE_RE.test(line) || HEADING_RE.test(line) || LIST_RE.test(line) || line.startsWith(">");
+}
+
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const cells: string[] = [];
+  let cell = "";
+  let hasPipe = false, startedWithPipe = false, endedWithPipe = false;
+  for (let i = 0; i < trimmed.length;) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      cell += "|";
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      const close = trimmed.indexOf("`", i + 1);
+      if (close > i + 1) {
+        cell += trimmed.slice(i, close + 1).replace(/\\\|/g, "|");
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch === "|") {
+      hasPipe = true;
+      if (i === 0) startedWithPipe = true;
+      if (i === trimmed.length - 1) endedWithPipe = true;
+      cells.push(cell);
+      cell = "";
+    } else {
+      cell += ch;
+    }
+    i++;
+  }
+  if (!hasPipe) return null;
+  cells.push(cell);
+  if (startedWithPipe) cells.shift();
+  if (endedWithPipe) cells.pop();
+  return cells.length ? cells.map(value => value.trim()) : null;
+}
+
+function parseTableDelimiter(line: string, expectedCols: number): TableAlign[] | null {
+  const cells = splitTableRow(line);
+  if (!cells || cells.length !== expectedCols) return null;
+  const alignments: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-+:?$/.test(cell)) return null;
+    const left = cell.startsWith(":"), right = cell.endsWith(":");
+    alignments.push(left && right ? "center" : left ? "left" : right ? "right" : null);
+  }
+  return alignments;
+}
+
+function normalizeTableRow(cells: string[], colCount: number): string[] {
+  if (cells.length > colCount) return cells.slice(0, colCount);
+  while (cells.length < colCount) cells.push("");
+  return cells;
+}
+
+export function parseMarkdownBlocks(text: string): Block[] {
+  const blocks: Block[] = [];
+  const lines = text.split(/\r?\n/);
+  let previous: Block | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) {
+      previous = undefined;
+      continue;
+    }
+    const fence = FENCE_RE.exec(line);
+    const heading = HEADING_RE.exec(line);
+    const list = LIST_RE.exec(line);
+    if (fence) {
+      const start = ++i;
+      while (i < lines.length && !/^ {0,3}```\s*$/.test(lines[i]!)) i++;
+      blocks.push({ type: "code", language: fence[1]!.toLowerCase(), text: lines.slice(start, i).join("\n") });
+    } else if (heading) {
+      const type = (["h1","h2","h3"] as const)[heading[1]!.length - 1]!;
+      blocks.push({ type, text: heading[2]! });
+    } else if (list) {
+      const type = list[1]!.endsWith(".") ? "ol" : "ul";
+      if (previous?.type === type) previous.items.push(list[2]!);
+      else blocks.push({ type, items: [list[2]!] });
+    } else {
+      const type = line.startsWith(">") ? "blockquote" : "p";
+      const headers = type === "p" && i + 1 < lines.length ? splitTableRow(line) : null;
+      const alignments = headers && parseTableDelimiter(lines[i + 1]!, headers.length);
+      let content = line.replace(/^> ?/, "");
+      if (headers && alignments) {
+        const start = i;
+        let rows: string[][] | null = headers.length > MAX_TABLE_CELLS ? null : [];
+        i++;
+        while (i + 1 < lines.length) {
+          const next = lines[i + 1]!;
+          if (!next.trim() || isNonTableBlockStart(next)) break;
+          const cells = splitTableRow(next);
+          if (!cells) break;
+          // Keep scanning to the block boundary after overflow, without padding more rows.
+          if (rows && (rows.length + 1) * headers.length > MAX_TABLE_CELLS) rows = null;
+          if (rows) rows.push(normalizeTableRow(cells, headers.length));
+          i++;
+        }
+        if (rows) {
+          previous = {type: "table", headers, alignments, rows};
+          blocks.push(previous);
+          continue;
+        }
+        content = lines.slice(start, i + 1).join("\n");
+      }
+      if (previous?.type === type) previous.text += "\n" + content;
+      else blocks.push({ type, text: content });
+    }
+    previous = blocks.at(-1);
+  }
+  return blocks;
+}
+
+function diffClass(line: string) {
+  if (line.startsWith("+++")) return "diff-new";
+  if (line.startsWith("---")) return "diff-old";
+  if (line.startsWith("@@")) return "diff-hunk";
+  if (line.startsWith("+")) return "diff-add";
+  if (line.startsWith("-")) return "diff-del";
+}
+
+function CodeBlock({language, text}: {language: string; text: string}) {
+  const [copyLabel, setCopyLabel] = useState("复制");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyLabel("已复制");
+    } catch (error) {
+      setCopyLabel("复制失败");
+      console.error("Clipboard write failed", error);
+    }
+  }
+  const diff = language === "diff" || language === "patch";
+  return <div className="code-block">
+    <div className="code-bar"><span>{language || "text"}</span><button className="btn" onClick={copy}>{copyLabel}</button></div>
+    <pre><code>{diff ? text.split("\n").map((line, i) =>
+      <Fragment key={i}>{i > 0 && "\n"}<span className={diffClass(line)}>{line}</span></Fragment>
+    ) : text}</code></pre>
+  </div>;
+}
+
+export const Markdown = memo(function Markdown({text}: {text: string}) {
+  return <>{parseMarkdownBlocks(text).map((block, i) => {
+    if (block.type === "code") return <CodeBlock key={i} {...block} />;
+    if (block.type === "table") {
+      const renderCells = (cells: string[], Cell: "th" | "td") => cells.map((cell, j) => {
+        const align = block.alignments[j];
+        return <Cell key={j} style={align ? {textAlign: align} : undefined}>{parseInlineNodes(cell)}</Cell>;
+      });
+      return <div key={i} className="md-table-wrap">
+        <table className="md-table">
+          <thead><tr>{renderCells(block.headers, "th")}</tr></thead>
+          {block.rows.length > 0 && <tbody>{block.rows.map((row, j) =>
+            <tr key={j}>{renderCells(row, "td")}</tr>
+          )}</tbody>}
+        </table>
+      </div>;
+    }
+    if ("items" in block) {
+      const List = block.type;
+      return <List key={i}>{block.items.map((item, j) => <li key={j}>{parseInlineNodes(item)}</li>)}</List>;
+    }
+    const Tag = block.type;
+    return <Tag key={i}>{parseInlineNodes(block.text)}</Tag>;
+  })}</>;
+});

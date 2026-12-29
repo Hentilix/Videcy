@@ -1,0 +1,327 @@
+export type UnifiedEvent =
+  | { type: "source"; backendId: string; model?: string }
+  | { type: "status"; message: string }
+  | { type: "thinking_delta"; text: string }
+  | { type: "text_delta"; text: string }
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; id: string; name: string; output: string; isError?: boolean }
+  | ({ type: "usage" } & UsageInfo)
+  | { type: "error"; message: string }
+  | { type: "done"; finishReason?: string };
+
+export interface ToolCallTrace {
+  id: string;
+  name: string;
+  input: unknown;
+  output?: string;
+  isError?: boolean;
+  status: "running" | "ok" | "error";
+}
+
+export interface UsageInfo {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  costUsd?: number;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+export interface MessageTraceMeta {
+  thinking?: string;
+  toolCalls?: ToolCallTrace[];
+  usage?: UsageInfo;
+  durationMs?: number;
+}
+
+export interface BackendUsageStats {
+  backendId: string;
+  replies: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  costUsd: number;
+  avgDurationMs: number;
+}
+
+export interface UsageStatsSummary {
+  totals: Omit<BackendUsageStats, "backendId">;
+  byBackend: BackendUsageStats[];
+}
+
+export interface ContextMessageItem {
+  id: string;
+  role: MessageRecord["role"];
+  backendId?: string;
+  preview: string;
+  chars: number;
+  estimatedTokens: number;
+  included: boolean;
+}
+
+export interface SessionContextSnapshot {
+  sessionId: string;
+  backendId: string;
+  systemPromptChars: number;
+  systemPromptEstimatedTokens: number;
+  hasBeforeRunHooks: boolean;
+  messages: ContextMessageItem[];
+  estimatedTokens: number;
+  sessionTotals: UsageStatsSummary["totals"];
+  lastContextAnchor: {
+    messageId: string;
+    backendId?: string;
+    contextTokens: number;
+    contextWindow?: number;
+    isFallbackInputTokens: boolean;
+    deltaEstimatedTokensSinceAnchor: number;
+    projectedContextTokens: number;
+  } | null;
+}
+
+export interface MessageRecord {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  backendId?: string;
+  model?: string;
+  createdAt: number;
+  meta?: Record<string, unknown> & MessageTraceMeta;
+}
+
+export interface BranchOrigin {
+  parentId: string;
+  messageId: string;
+  inheritedCount: number;
+}
+
+export function isCompletedReply(message: MessageRecord): boolean {
+  return message.role === "assistant" && !!message.content.trim() && !message.meta?.error &&
+    !["aborted", "error"].includes(String(message.meta?.finishReason));
+}
+
+export type SessionArchiveFilter = "active" | "archived" | "all";
+
+export interface SessionListFilter {
+  q?: string;
+  archived?: SessionArchiveFilter;
+  group?: string;
+}
+
+export interface SessionUpdatePatch {
+  title?: string;
+  backendId?: string;
+  model?: string;
+  cwd?: string;
+  archived?: boolean;
+  groupName?: string | null;
+}
+
+export interface SessionRecord {
+  archivedAt?: number;
+  groupName?: string;
+  branch?: BranchOrigin;
+  id: string;
+  title: string;
+  backendId: string;
+  model?: string;
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AgentPreset {
+  id: string;
+  name: string;
+  instructions: string;
+  backendId?: string;
+  model?: string;
+}
+
+export interface RunRequest {
+  presetId?: string;
+  branch?: BranchOrigin;
+  sessionId: string;
+  prompt: string;
+  history: MessageRecord[];
+  systemPrompt: string;
+  cwd: string;
+  backendId: string;
+  model?: string;
+  signal: AbortSignal;
+}
+
+export interface RunHookContext {
+  request: RunRequest;
+  shortCircuitResponse?: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface AfterRunContext extends MessageTraceMeta {
+  request: RunRequest;
+  assistantText: string;
+  durationMs: number;
+  error?: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface AgentBackend {
+  id: string;
+  name: string;
+  kind: "cli" | "api" | "local" | "acp";
+  description: string;
+  defaultModel?: string;
+  available(): Promise<boolean> | boolean;
+  run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void>;
+}
+
+export interface WidgetAction {
+  label: string;
+  command: string;
+  args?: string;
+}
+
+export interface WidgetPayload {
+  actions?: WidgetAction[];
+  markdown?: string;
+  kv?: Array<{ label: string; value: string }>;
+  badge?: string;
+}
+
+export interface PluginWidget {
+  id: string;
+  title: string;
+  slot: "sidebar" | "header" | "inspector" | "composer";
+  render(ctx: { cwd: string; sessionId?: string }): Promise<WidgetPayload> | WidgetPayload;
+}
+
+export interface SlashCommand {
+  name: string;
+  description: string;
+  run(args: string, ctx: { sessionId: string; cwd: string; kernel: KernelView }): Promise<string> | string;
+}
+
+export type Disposable = () => void | Promise<void>;
+
+export interface PluginStatus {
+  name: string;
+  filePath?: string;
+  description?: string;
+  dependencies?: string[];
+  status: "loaded" | "error" | "disabled";
+  error?: string;
+  loadedAt: number;
+  disposablesCount: number;
+}
+
+export interface PluginVerifyCapabilities {
+  commands: string[];
+  presets: string[];
+  widgets: string[];
+  backends: string[];
+}
+
+export interface PluginVerifyResult {
+  ok: boolean;
+  pluginName?: string;
+  description?: string;
+  dependencies?: string[];
+  missingDependencies?: string[];
+  capabilities: PluginVerifyCapabilities;
+  disposablesCount?: number;
+  error?: string;
+  durationMs: number;
+}
+
+export interface KernelEventMap {
+  "plugin:loaded": { name: string; filePath?: string };
+  "plugin:disabled": { name: string; filePath?: string };
+  "plugin:unloaded": { name: string };
+  "plugin:error": { name: string; filePath?: string; error: string };
+  "run:start": { sessionId: string; backendId: string };
+  "run:end": { sessionId: string; backendId: string; durationMs: number; error?: string };
+}
+
+export interface KernelView {
+  listBackends(): Promise<Array<Omit<AgentBackend, "available" | "run"> & { available: boolean }>>;
+  getBackend(id: string): AgentBackend | undefined;
+  listPresets(): AgentPreset[];
+  listCommands(): SlashCommand[];
+  listWidgets(): PluginWidget[];
+  listPlugins(): PluginStatus[];
+  getService<T = unknown>(key: string): T | undefined;
+}
+
+export interface PluginContext {
+  readonly pluginName: string;
+  readonly kernel: KernelView;
+  getConfig<T = Record<string, unknown>>(): T;
+  effect(fn: () => Disposable | void): void;
+  registerBackend(backend: AgentBackend): void;
+  registerPreset(preset: AgentPreset): void;
+  registerCommand(command: SlashCommand): void;
+  registerWidget(widget: PluginWidget): void;
+  onBeforeRun(hook: (ctx: RunHookContext) => void | Promise<void>, priority?: number): void;
+  onAfterRun(hook: (ctx: AfterRunContext) => void | Promise<void>, priority?: number): void;
+  provideService<T>(key: string, service: T): void;
+  getService<T = unknown>(key: string): T | undefined;
+  on<K extends keyof KernelEventMap>(event: K, handler: (payload: KernelEventMap[K]) => void): void;
+}
+
+export interface VidecyPlugin {
+  name: string;
+  description?: string;
+  dependencies?: string[];
+  setup(ctx: PluginContext): void | Promise<void>;
+}
+
+export type RunStreamEvent =
+  | UnifiedEvent
+  | { type: "user_message"; message: MessageRecord }
+  | { type: "assistant_message"; message: MessageRecord };
+
+export interface QueuedTurn {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  backendId: string;
+  model?: string;
+  presetId?: string;
+  enqueuedAt: number;
+}
+
+export interface ActiveRunSummary {
+  runId: string;
+  sessionId: string;
+  backendId: string;
+  model?: string;
+  presetId?: string;
+  startedAt: number;
+  statusLine: string;
+  cancelling: boolean;
+}
+
+export interface SessionRunSnapshot {
+  sessionId: string;
+  running: boolean;
+  activeRun: ActiveRunSummary | null;
+  queue: QueuedTurn[];
+}
+
+export interface RunManagerEventMap {
+  "run:start": Omit<ActiveRunSummary, "statusLine" | "cancelling">;
+  "run:end": {
+    runId: string;
+    sessionId: string;
+    backendId: string;
+    durationMs: number;
+    error?: string;
+    finishReason?: string;
+    aborted: boolean;
+  };
+  "queue:updated": {
+    sessionId: string;
+    queue: QueuedTurn[];
+  };
+}

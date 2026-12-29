@@ -1,0 +1,1971 @@
+// Offline integration checks. Use the same DOMINO_PATH as workbench-smoke.ts.
+import { resolveObjectURL } from "node:buffer";
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { createVidecyApp } from "../src/server/app";
+
+const domino = require(process.env.DOMINO_PATH || "@mixmark-io/domino");
+const window = domino.createWindow('<div id="root"></div>', "http://localhost/");
+const document: Document = window.document;
+window.HTMLElement.prototype.scrollIntoView = () => {};
+// Domino has no single-select behavior. React sets option.selected directly.
+Object.defineProperty(window.HTMLOptionElement.prototype, "selected", {
+  get(this: HTMLOptionElement) { return this.hasAttribute("selected"); },
+  set(this: HTMLOptionElement, selected: boolean) {
+    if (!selected) {
+      this.removeAttribute("selected");
+      return;
+    }
+    this.parentElement!.querySelector("option[selected]")?.removeAttribute("selected");
+    this.setAttribute("selected", "");
+  },
+});
+Object.defineProperty(window.HTMLSelectElement.prototype, "value", {
+  get(this: HTMLSelectElement) { return this.querySelector("option[selected]")?.getAttribute("value") ?? ""; },
+});
+const storage = new Map<string, string>();
+const app = await createVidecyApp({
+  cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
+});
+const request = (path: string, init?: RequestInit) =>
+  app.fetch(new Request("http://localhost" + path, init));
+
+// Consume the kernel's actual SSE stream without opening a TCP port.
+let events!: LocalEvents;
+class LocalEvents {
+  onopen?: () => void;
+  onerror?: () => void;
+  controller = new AbortController();
+  onmessage?: (event: { data: string }) => void;
+  constructor(path: string) {
+    events = this;
+    void this.listen(path);
+  }
+  async listen(path: string) {
+    const res = await request(path, { signal: this.controller.signal });
+    this.onopen?.();
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    while (!this.controller.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const frame = decoder.decode(value);
+      if (frame.startsWith("data:")) this.onmessage?.({ data: frame.slice(5) });
+    }
+  }
+  close() { this.controller.abort(); }
+}
+
+Object.assign(globalThis, {
+  window, document, HTMLElement: window.HTMLElement, EventSource: LocalEvents,
+  sessionStorage: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  },
+});
+
+const runs: Array<{ model?: string; backendId: string; prompt: string; presetId?: string; enqueue?: boolean }> = [];
+const cancelPaths: string[] = [];
+const streamPaths: string[] = [];
+let patches = 0;
+let inspections = 0;
+let intercept: ((url: string, init?: RequestInit) => Promise<Response> | undefined) | undefined;
+globalThis.fetch = (async (url: string, init?: RequestInit) => {
+  if (url === "/api/stats" || url.includes("/context")) inspections++;
+  if (url.endsWith("/run")) {
+    const body = JSON.parse(String(init?.body));
+    runs.push(body);
+    assert.ok(["local:harness", "test:b"].includes(body.backendId), "offline runs only");
+  }
+  if (url.endsWith("/cancel") && init?.method === "POST") cancelPaths.push(url);
+  if (url.endsWith("/stream")) streamPaths.push(url);
+  if (init?.method === "PATCH") patches++;
+  return intercept?.(url, init) ?? request(url, init);
+}) as typeof fetch;
+
+const { createRoot } = await import("react-dom/client");
+const { createElement, StrictMode } = await import("react");
+const { App } = await import("../src/web/App");
+function mount(strict = false) {
+  const root = createRoot(document.getElementById("root")!);
+  root.render(strict ? createElement(StrictMode, null, createElement(App)) : createElement(App));
+  return root;
+}
+const all = (s: string) => Array.from(document.querySelectorAll<HTMLElement>(s));
+function get<T extends HTMLElement = HTMLElement>(s: string): T {
+  const element = document.querySelector<T>(s);
+  assert.ok(element, s);
+  return element;
+}
+const area = () => get<HTMLTextAreaElement>(".composer textarea");
+const row = (id: string) => all(".session-item")[app.store.listSessions().findIndex(s => s.id === id)]!;
+async function wait(check: () => unknown, label: string) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("Timeout: " + label + "\n" + document.body.textContent?.slice(-500));
+}
+async function type(value: string) {
+  Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(area(), value);
+  area().dispatchEvent(new window.Event("input", { bubbles: true }));
+  await Bun.sleep(15);
+}
+
+const buttons = (label: string) =>
+  (all("button") as HTMLButtonElement[]).filter(b => b.textContent?.trim() === label);
+function choose(selector: string, value: string) {
+  const select = get<HTMLSelectElement>(selector);
+  const option = get<HTMLOptionElement>(selector + ' option[value="' + value + '"]');
+  assert.ok(!select.disabled && !option.disabled, value);
+  option.selected = true;
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+}
+async function changeBackend(id: string, backendId: string) {
+  choose("#backend-select", backendId);
+  await wait(() => app.store.getSession(id)?.backendId === backendId && !area().disabled &&
+    get(".session-item.active .session-sub").textContent === backendId, "subscription " + backendId);
+}
+
+const preset = () => get<HTMLSelectElement>("#preset-select").value;
+const lastReply = () => all(".msg-assistant").at(-1)!;
+function assertHistory(id: string) {
+  const messages = app.store.listMessages(id);
+  const bodies = all(".msg-body");
+  assert.equal(bodies.length, messages.length);
+  messages.forEach((m,i) => {
+    const body = bodies[i]!;
+    if (m.role !== "assistant" || m.backendId !== "local:harness") {
+      assert.equal(body.textContent, m.content);
+      return;
+    }
+    const [intro, list, quote] = m.content.split("\n\n");
+    assert.equal(body.querySelector("p strong")?.textContent, "[Videcy Local Harness]");
+    assert.equal(body.querySelector("p")?.textContent, intro.replaceAll("**",""));
+    assert.deepEqual(Array.from(body.querySelectorAll("ul li"), li=>li.textContent),
+      list.split("\n").map(line=>line.slice(2).replaceAll("**","").replaceAll("`","")));
+    assert.equal(body.querySelector("ul li code")?.textContent, a.cwd);
+    assert.equal(body.querySelector("blockquote")?.textContent, quote.slice(2).replaceAll("`",""));
+    assert.equal(body.querySelectorAll("blockquote code").length, 5);
+  });
+}
+const deleteButton = (id: string) => row(id).querySelector<HTMLButtonElement>("button")!;
+async function send(prompt: string) {
+  await type(prompt);
+  const count = runs.length;
+  get(".composer .btn-primary").click();
+  await wait(() => runs.length === count + 1 && !area().disabled && !document.querySelector(".msg-streaming") &&
+    (!area().value || document.querySelector(".chat-error")), "send " + prompt);
+}
+async function expectError(detail: string) {
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes(detail) &&
+    !area().disabled, detail);
+  get(".chat-error button").click();
+  await wait(() => !document.querySelector(".chat-error"), "dismiss " + detail);
+}
+
+async function stopBeforeSave() {
+  finishAbort = Promise.withResolvers<void>();
+  const count = cancelPaths.length;
+  await type("hold");
+  get(".composer .btn-primary").click();
+  await wait(() => document.querySelector(".msg-streaming .msg-body")?.textContent === "response hold", "hold");
+  get(".composer .btn-danger").click();
+  await wait(() => cancelPaths.length === count + 1 && heldSignal?.aborted, "Stop sends explicit cancel");
+}
+
+// A registered offline provider controls stream timing, including real request cancellation.
+const release = Promise.withResolvers<void>();
+let finishAbort = Promise.withResolvers<void>();
+const nextTurn = Promise.withResolvers<void>();
+const beforeStart = Promise.withResolvers<void>();
+let heldSignal: AbortSignal | undefined;
+const background = Promise.withResolvers<void>();
+const queuedTurn = Promise.withResolvers<void>();
+const traceResult = Promise.withResolvers<void>();
+const traceEnd = Promise.withResolvers<void>();
+const firstStatsTurn = Promise.withResolvers<void>();
+const secondStatsTurn = Promise.withResolvers<void>();
+const provider = await app.kernel.mountPlugin({
+  name: "verify:provider",
+  setup(ctx) {
+    ctx.registerWidget({id:"probe", title:"Trace widget", slot:"inspector",
+      render: () => ({badge:"OK", markdown:"**verified**", kv:[{label:"Mode", value:"Offline"}]})});
+    ctx.registerBackend({
+      id: "test:b", name: "Offline B", kind: "local", description: "Controlled stream",
+      defaultModel: "model-b", available: () => true,
+      async run(req, emit) {
+        if (req.prompt === "**trace**") {
+          emit({type:"thinking_delta", text:"step "});
+          emit({type:"thinking_delta", text:"one"});
+          emit({type:"tool_call", id:"t", name:"read", input:{file:"a"}});
+          emit({type:"usage", inputTokens:40, outputTokens:2, contextTokens:40, contextWindow:100});
+          await traceResult.promise;
+          emit({type:"tool_result", id:"t", name:"read", output:"success"});
+          emit({type:"tool_call", id:"e", name:"write", input:"file"});
+          emit({type:"tool_result", id:"e", name:"write", output:"denied", isError:true});
+          emit({type:"usage", inputTokens:50, outputTokens:6, cachedInputTokens:5, contextTokens:50, contextWindow:100});
+          emit({type:"text_delta", text:"# Title\n- **bold**\n- second\n```diff\n@@ change\n-old\n+new\n```\n<script>bad</script> [x](javascript:alert(1))"});
+          await traceEnd.promise;
+          emit({type:"done",finishReason:"stop"});
+          return;
+        }
+        if (req.prompt !== "empty reply") emit({ type: "text_delta", text: "response " + req.prompt });
+        if (req.prompt === "stats first") await firstStatsTurn.promise;
+        if (req.prompt === "stats second") await secondStatsTurn.promise;
+        if (req.prompt === "background") await background.promise;
+        if (req.prompt === "queued survivor") await queuedTurn.promise;
+        if (req.prompt === "hold") heldSignal = req.signal;
+        if (req.prompt === "route") await release.promise;
+        if (req.prompt === "next") await nextTurn.promise;
+        if (req.prompt === "hold" && !req.signal.aborted) {
+          await new Promise<void>(resolve => req.signal.addEventListener("abort", () => resolve(), { once: true }));
+        }
+        if (req.prompt === "hold") await finishAbort.promise;
+        if (req.prompt === "fail") emit({ type: "error", message: "provider failed" });
+        emit({ type: "done", finishReason: req.signal.aborted ? "aborted" : "stop" });
+      },
+    });
+    ctx.onBeforeRun(async ({ request }) => {
+      if (request.prompt === "slow hook") await beforeStart.promise;
+      if (request.prompt === "route" || request.prompt === "hold" || request.prompt === "fail") {
+        request.backendId = "test:b";
+      }
+    });
+  },
+});
+assert.equal(provider.status, "loaded", provider.error);
+const a = app.store.createSession({ title: "A", backendId: "local:harness", cwd: process.cwd() });
+app.store.appendMessage({ sessionId: a.id, role: "assistant", content: "A only" });
+const b = app.store.createSession({ title: "B", backendId: "local:harness", cwd: process.cwd() });
+for (let i = 1; i <= 12; i++) {
+  app.store.appendMessage({
+    sessionId: b.id, role: i % 2 ? "user" : "assistant", content: "B " + i, backendId: "local:harness",
+  });
+}
+const readyB = () => all(".msg").length === 12 && !area().disabled;
+let root = mount();
+try {
+  await wait(readyB, "B bootstrap");
+  await type("draft B");
+  row(a.id).click();
+  await wait(() => all(".msg").length === 1 && !area().disabled, "switch to A");
+  assert.equal(area().value, "");
+  await type("draft A");
+  root.unmount();
+  root = mount();
+  await wait(readyB, "remount B");
+  assert.equal(area().value, "draft B");
+
+  const late = Promise.withResolvers<void>();
+  let delayed = false;
+  intercept = (url) => {
+    if (!url.endsWith(a.id + "/messages")) return;
+    delayed = true;
+    return request(url).then(async res => { await late.promise; return res; });
+  };
+  row(a.id).click();
+  await wait(() => delayed && area().disabled, "pending A");
+  assert.equal(area().value, "draft A");
+  row(b.id).click();
+  await wait(readyB, "B overtakes A");
+  late.resolve();
+  await Bun.sleep(30);
+  intercept = undefined;
+  assert.equal(all(".msg").length, 12);
+  assert.equal(get(".msg-body").textContent, "B 1");
+  assert.equal(area().value, "draft B");
+  assert.equal(all(".chat-error").length, 0);
+  console.log("PASS · independent drafts · remount · stale messages");
+
+  intercept = url => url.endsWith(b.id + "/messages") ? request("/api/sessions/missing/messages") : undefined;
+  row(b.id).click();
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("404"), "same session refresh failed");
+  assert.equal(all(".msg").length, 12);
+  assert.equal(get(".msg-body").textContent, "B 1");
+  assert.ok(get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  assert.ok(get<HTMLButtonElement>(".cmd-pill").disabled);
+  assert.ok(!get(".context-range").textContent!.includes("0 / 0"));
+  assert.equal(area().value, "draft B");
+  intercept = undefined;
+  buttons("重试")[0]!.click();
+  await wait(() => readyB() && !document.querySelector(".chat-error"), "retry same session");
+  assert.ok(get(".context-range").textContent!.includes("12 / 12"));
+  assert.ok(!get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  console.log("PASS · same-session refresh failure · 12 messages retained · send locked until retry");
+
+  buttons("从这里分支").at(-1)!.click();
+  await wait(() => all(".branch-panel").length, "branch preview");
+  assert.equal(get<HTMLSelectElement>(".branch-panel select").value, "local:harness");
+  assert.match(get(".branch-panel").textContent!, /复制 12 条/);
+  for (const backend of ["cli:codex", "cli:agy", "api:deepseek", "local:harness"]) {
+    const range = backend.startsWith("cli:") ? "10 / 12" : "12 / 12";
+    choose(".branch-panel select", backend);
+    await wait(() => get(".branch-panel").textContent?.includes(range), "branch " + backend);
+    await changeBackend(b.id, backend);
+    assert.ok(get(".context-range").textContent!.includes(range), backend);
+  }
+  assert.equal(runs.length, 0);
+  console.log("PASS · branch and composer history · CLI 10/12 · local/API 12/12");
+
+  choose(".branch-panel select", "test:b");
+  buttons("创建分支")[0]!.click();
+  await wait(() => document.querySelector(".branch-origin") && readyB(), "branch to B provider");
+  const child = app.store.listSessions().find(s => s.branch)!;
+  assert.equal(child.backendId, "test:b");
+  assert.equal(child.branch!.parentId, b.id);
+  assert.equal(area().value, "");
+  assert.equal(runs.length, 0);
+  assert.equal(buttons("带回原会话").length, 0);
+
+  const presetPlugin = await app.kernel.mountPlugin({
+    name: "verify:presets",
+    setup(ctx) {
+      ctx.registerPreset({ id: "only-b", name: "B only", backendId: "test:b", instructions: "review" });
+      ctx.registerPreset({ id: "local-mode", name: "Local", backendId: "local:harness", instructions: "explain", model: "preset-model" });
+    },
+  });
+  assert.equal(presetPlugin.status, "loaded", presetPlugin.error);
+  const restricted = '#preset-select option[value="only-b"]';
+  await wait(() => document.querySelector(restricted), "plugin loaded via SSE");
+  choose("#preset-select", "only-b");
+  await wait(() => preset() === "only-b", "compatible selection");
+  await changeBackend(child.id, "local:harness");
+  assert.equal(preset(), "");
+  assert.ok(get<HTMLOptionElement>(restricted).disabled);
+  assert.ok(get(restricted).textContent!.includes("[仅限 test:b]"));
+  const before = patches;
+  choose("#preset-select", "local-mode");
+  await send("preset request");
+  assert.equal(patches, before);
+  assert.equal(app.store.getSession(child.id)!.backendId, "local:harness");
+  assert.equal(runs.at(-1)!.presetId, "local-mode");
+  assert.equal(app.store.listMessages(child.id).at(-1)!.meta?.presetId, "local-mode");
+  assert.equal(lastReply().querySelector(".msg-model")!.textContent, "preset-model");
+  assert.equal(preset(), "local-mode");
+  const widgets = Promise.withResolvers<void>();
+  let waitingForWidgets = false;
+  intercept = url => {
+    if (url !== "/api/widgets") return;
+    waitingForWidgets = true;
+    return widgets.promise.then(() => request("/api/widgets-unavailable"));
+  };
+  await app.kernel.unmountPlugin("verify:presets");
+  await wait(() => waitingForWidgets && !document.querySelector(restricted) && preset() === "",
+    "unmount while widgets are still pending");
+  widgets.resolve();
+  await expectError("widgets-unavailable");
+  await wait(() => !document.querySelector(restricted) && preset() === "", "unmount despite widget failure");
+  assert.equal(document.querySelector('#preset-select option[value="local-mode"]'), null);
+  // Exercise the final SSE frame even when its trailing newlines are missing.
+  intercept = (url, init) => url.endsWith("/run") ? request(url, init).then(async res =>
+    new Response((await res.text()).trimEnd(), { status: res.status, headers: res.headers })) : undefined;
+  await send("/help");
+  intercept = undefined;
+  assert.ok(!("presetId" in runs.at(-1)!));
+  assert.equal(lastReply().querySelector(".msg-backend")!.textContent, "plugin:user:slash-commands");
+  assert.equal(lastReply().querySelector(".msg-model"), null);
+  console.log("PASS · cross-subscription branch · preset unload despite failed widgets · /help · SSE tail");
+
+  await type("route");
+  get(".composer .btn-primary").click();
+  await wait(() => document.querySelector(".msg-streaming .msg-model"), "routed stream");
+  assert.equal(get(".msg-streaming .msg-backend").textContent, "test:b");
+  assert.equal(get(".msg-streaming .msg-model").textContent, "model-b");
+  assert.equal(runs.at(-1)!.backendId, "local:harness");
+  release.resolve();
+  await wait(() => !document.querySelector(".msg-streaming") && !area().disabled, "routed completion");
+  row(b.id).click();
+  await wait(readyB, "return to B");
+  assert.equal(area().value, "draft B");
+  row(child.id).click();
+  await wait(() => all(".msg").length === 18 && !area().disabled, "reload persisted replies");
+  assert.equal(lastReply().querySelector(".msg-backend")!.textContent, "test:b");
+  assert.equal(lastReply().querySelector(".msg-model")!.textContent, "model-b");
+  assert.equal(buttons("带回原会话").length, 3);
+
+  buttons("从这里分支").at(-1)!.click();
+  await wait(() => buttons("创建分支").length, "open branch before run");
+  await stopBeforeSave();
+  assert.equal(cancelPaths.at(-1), "/api/sessions/" + child.id + "/cancel");
+  assert.ok(!area().disabled && !get<HTMLButtonElement>(".brand button").disabled);
+  assert.ok(deleteButton(child.id).disabled && !deleteButton(b.id).disabled);
+  assert.ok(!get<HTMLButtonElement>(".cmd-pill").disabled);
+  for (const selector of ["#backend-select", "#preset-select", ".branch-panel select"]) {
+    assert.ok(get<HTMLSelectElement>(selector).disabled, selector);
+  }
+  for (const label of ["从这里分支", "创建分支"]) {
+    assert.ok(buttons(label).length && buttons(label).every(button => button.disabled), label);
+  }
+  assert.equal(all(".session-item.disabled").length, 0);
+  assert.equal(buttons("加入队列").length, 1);
+  await type("draft before abort persisted");
+  finishAbort.resolve();
+  await wait(() => !area().disabled && !document.querySelector(".msg-streaming") &&
+    lastReply()?.querySelector(".msg-meta-badge"), "delayed abort persisted");
+  assert.equal(area().value, "draft before abort persisted");
+  assert.equal(all(".msg").length, app.store.listMessages(child.id).length);
+  assert.equal(app.store.listMessages(child.id).at(-1)!.meta?.finishReason, "aborted");
+  console.log("PASS · Stop explicitly cancels · interrupted reply synchronized · new draft preserved");
+  assert.equal(lastReply().querySelector(".msg-meta-badge")!.textContent, "已中断");
+  assert.equal(lastReply().querySelector("button"), null);
+  assert.equal(all(".session-item.disabled").length, 0);
+  const widgetFailure = Promise.withResolvers<void>();
+  let failedWidget = false;
+  intercept = url => url === "/api/widgets" ? widgetFailure.promise.then(() => {
+    failedWidget = true;
+    return request("/api/widgets-unavailable");
+  }) : undefined;
+  await send("fail");
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("provider failed"), "provider error");
+  widgetFailure.resolve();
+  await wait(() => failedWidget, "delayed widget failure");
+  await Bun.sleep(30);
+  assert.ok(get(".chat-error").textContent!.includes("provider failed"));
+  intercept = undefined;
+  await expectError("provider failed");
+  console.log("PASS · delayed metadata failure preserves provider error");
+  assert.equal(lastReply().querySelector(".msg-meta-badge")!.textContent, "错误");
+  assert.equal(lastReply().querySelector("button"), null);
+  console.log("PASS · routed live and persisted model · running locks · stop and reload · failed reply");
+
+  deleteButton(b.id).click();
+  await wait(() => document.querySelector(".branch-origin")?.textContent?.includes("原会话已删除"), "delete parent");
+  assert.equal(app.store.getSession(b.id), null);
+  assert.equal(all(".msg").length, 22);
+  assert.equal(buttons("带回原会话").length, 3);
+  assert.ok(buttons("带回原会话").every(button => button.disabled));
+  assert.ok(buttons("回到原会话")[0]!.disabled);
+  assert.equal(JSON.parse(storage.get("videcy:drafts")!)[b.id], undefined);
+  console.log("PASS · deleted parent · retained child · disabled return · removed draft");
+
+  // Send malformed or missing requests through the real API. Only transport loss throws locally.
+  const path = "/api/sessions/" + child.id;
+  const retry = "keep this draft";
+  for (const detail of ["400", "404", "offline"]) {
+    intercept = (url, init) => {
+      if (url !== path + "/run") return;
+      if (detail === "offline") throw new TypeError("offline");
+      if (detail === "404") return request("/api/sessions/missing/run", init);
+      return request(url, { ...init, body: JSON.stringify({ prompt: retry, presetId: "missing" }) });
+    };
+    await send(retry);
+    await expectError(detail);
+    assert.equal(area().value, retry);
+    assert.equal(JSON.parse(storage.get("videcy:drafts")!)[child.id], retry);
+  }
+  intercept = undefined;
+
+  // Hold a genuine second client open so run, PATCH, branch and DELETE all receive HTTP 409.
+  // Simulate missed events: this client still thinks the session is idle.
+  events.close();
+  events.onerror!();
+  const busy = await request(path + "/run", {
+    method: "POST",
+    body: JSON.stringify({ prompt: "hold" }),
+  });
+  assert.equal(busy.status, 200);
+  try {
+    await send(retry);
+    await expectError("会话正在运行 (409)");
+    assert.equal(area().value, retry);
+    choose("#backend-select", "test:b");
+    await expectError("409");
+    assert.equal(get<HTMLSelectElement>("#backend-select").value, "local:harness");
+    buttons("从这里分支")[0]!.click();
+    await wait(() => buttons("创建分支").length, "409 branch");
+    buttons("创建分支")[0]!.click();
+    await expectError("409");
+    deleteButton(child.id).click();
+    await expectError("409");
+    assert.equal(all(".session-item").length, 2);
+    assert.ok(row(child.id).classList.contains("active"));
+    assert.ok(app.store.getSession(child.id));
+    assert.equal(area().value, retry);
+  } finally {
+    assert.equal((await request(path + "/cancel", { method: "POST" })).status, 200);
+    await busy.text();
+    events.controller = new AbortController();
+    void events.listen("/api/events");
+  }
+
+  intercept = url => url.endsWith(a.id + "/messages") ? request("/api/sessions/missing/messages") : undefined;
+  row(a.id).click();
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("Session not found (404)"), "load A failed");
+  assert.equal(area().value, "draft A");
+  assert.equal(all(".msg").length, 0);
+  assert.ok(area().disabled && get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  assert.ok(!get(".context-range").textContent!.includes("0 / 0"));
+  assert.equal(all(".empty-state").length, 0);
+  get(".chat-error button").click();
+  await wait(() => !document.querySelector(".chat-error"), "dismiss history error");
+  assert.ok(area().disabled);
+  intercept = undefined;
+  buttons("重试")[0]!.click();
+  await wait(() => document.querySelector(".msg-body")?.textContent === "A only" && !area().disabled, "retry messages");
+  console.log("PASS · 400/404/409/network · draft retained · failed PATCH/branch/delete · retry messages");
+
+  // Forward the real user frame, then drop the connection while the backend continues.
+  const original = "  restore after stream failure  ";
+  intercept = (url, init) => {
+    if (!url.endsWith("/run")) return;
+    return request(url, init).then(res => {
+      const reader = res.body!.getReader();
+      return new Response(new ReadableStream({
+        async start(controller) {
+          const first = await reader.read();
+          assert.match(new TextDecoder().decode(first.value), /"type":"user_message"/);
+          controller.enqueue(first.value);
+          await wait(() => all(".msg-user").at(-1)?.textContent?.includes(original.trim()), "user frame");
+          controller.error(new TypeError("stream disconnected"));
+        },
+      }), { status: res.status, headers: res.headers });
+    });
+  };
+  await send(original);
+  await expectError("stream disconnected");
+  intercept = undefined;
+  assert.equal(area().value, original);
+  assert.equal(JSON.parse(storage.get("videcy:drafts")!)[a.id], original);
+  await wait(() => app.store.listMessages(a.id).length === 3 && all(".msg").length === 3, "stream recovery");
+  assertHistory(a.id);
+  console.log("PASS · stream disconnected after user_message · exact draft restored · history synchronized");
+
+  intercept = url => url === "/api/sessions" ? request("/api/sessions-list-unavailable") : undefined;
+  choose("#backend-select", "test:b");
+  await expectError("sessions-list-unavailable");
+  intercept = undefined;
+  assert.equal(app.store.getSession(a.id)!.backendId, "test:b");
+  assert.equal(get<HTMLSelectElement>("#backend-select").value, "test:b");
+  assert.equal(get(".session-item.active .session-sub").textContent, "test:b");
+  await send("keep confirmed backend");
+  assert.equal(runs.at(-1)!.backendId, "test:b");
+  assert.equal(app.store.getSession(a.id)!.backendId, "test:b");
+  assert.equal(lastReply().querySelector(".msg-backend")!.textContent, "test:b");
+  console.log("PASS · successful PATCH survives failed session list refresh and next send");
+
+  // Leave and re-enter while the first GET can still only see the user message.
+  await stopBeforeSave();
+  row(child.id).click();
+  await wait(() => document.querySelector(".branch-origin") && !area().disabled, "switch after Stop");
+  row(a.id).click();
+  await wait(() => !document.querySelector(".branch-origin") && !area().disabled &&
+    document.querySelector(".msg-streaming .msg-body")?.textContent === "response hold", "return before abort persisted");
+  finishAbort.resolve();
+  await wait(() => app.store.listMessages(a.id).at(-1)?.meta?.finishReason === "aborted", "abort saved after switch");
+  await wait(() => !area().disabled && lastReply()?.querySelector(".msg-meta-badge")?.textContent === "已中断",
+    "recover interrupted session after switching back");
+  assertHistory(a.id);
+  console.log("PASS · Stop · switch away and back before run:end · interrupted reply restored");
+
+  // Delay the actual run:end frame until the next stream is writing messages.
+  await stopBeforeSave();
+  const oldSnapshot = Promise.withResolvers<void>();
+  const deliver = events.onmessage!;
+  let delayedEnd: { data: string } | undefined;
+  events.onmessage = frame => {
+    if (JSON.parse(frame.data).event === "run:end") delayedEnd = frame;
+    else deliver(frame);
+  };
+  finishAbort.resolve();
+  await wait(() => delayedEnd && app.store.listMessages(a.id).at(-1)?.meta?.finishReason === "aborted", "old run:end");
+  events.onmessage = deliver;
+  await type("next");
+  get(".composer .btn-primary").click();
+  await wait(() => document.querySelector(".msg-streaming .msg-body")?.textContent === "response next", "next turn");
+  intercept = url => url.endsWith(a.id + "/messages") ?
+    request(url).then(async res => { await oldSnapshot.promise; return res; }) : undefined;
+  deliver(delayedEnd!);
+  await Bun.sleep(30);
+  intercept = undefined;
+  nextTurn.resolve();
+  await wait(() => !document.querySelector(".msg-streaming") &&
+    lastReply()?.querySelector(".msg-body")?.textContent === "response next", "next reply displayed");
+  oldSnapshot.resolve();
+  await Bun.sleep(30);
+  assert.equal(lastReply().querySelector(".msg-body")!.textContent, "response next");
+  assertHistory(a.id);
+  console.log("PASS · old recovery snapshot cannot overwrite a newer SSE reply");
+
+  await stopBeforeSave();
+  const slowMetadata = Promise.withResolvers<void>();
+  const pendingPaths = new Set<string>();
+  intercept = url => {
+    if (!["/api/backends", "/api/plugins", "/api/widgets"].includes(url)) return;
+    pendingPaths.add(url);
+    return slowMetadata.promise.then(() => request(url));
+  };
+  finishAbort.resolve();
+  await wait(() => pendingPaths.size === 3 && !area().disabled &&
+    lastReply()?.querySelector(".msg-body")?.textContent === "response hold", "run:end without metadata");
+  assert.equal(lastReply().querySelector(".msg-meta-badge")!.textContent, "已中断");
+  intercept = undefined;
+  slowMetadata.resolve();
+  console.log("PASS · run:end synchronizes interrupted turn while all metadata requests are pending");
+
+  await stopBeforeSave();
+  events.close();
+  events.onerror!();
+  finishAbort.resolve();
+  await wait(() => app.store.listMessages(a.id).at(-1)?.meta?.finishReason === "aborted", "missed run:end");
+  await wait(() => !document.querySelector(".msg-streaming") && lastReply().querySelector(".msg-meta-badge"), "POST stream remains live without EventSource");
+  events.controller = new AbortController();
+  void events.listen("/api/events");
+  await wait(() => !area().disabled && all(".msg").length === app.store.listMessages(a.id).length,
+    "reconnect reloads interrupted turn");
+  assert.equal(lastReply().querySelector(".msg-meta-badge")!.textContent, "已中断");
+  console.log("PASS · EventSource reconnect recovers missed run:end");
+
+  // The manager accepts the run before plugin hooks finish.
+  const previousCancels = cancelPaths.length;
+  await type("slow hook");
+  get(".composer .btn-primary").click();
+  await wait(() => all(".msg-user .msg-body").at(-1)?.textContent === "slow hook", "user accepted before hook");
+  get(".composer .btn-danger").click();
+  await wait(() => cancelPaths.length > previousCancels && app.runManager.getSessionRun(a.id)?.activeRun?.cancelling, "stop during hook");
+  intercept = undefined;
+  beforeStart.resolve();
+  await wait(() => !app.runManager.isRunning(a.id) && !document.querySelector(".msg-streaming") &&
+    !area().disabled, "cancelled before backend start");
+  assert.equal(app.store.listMessages(a.id).at(-1)!.content, "slow hook");
+  assert.equal(all(".msg").at(-1)!.querySelector(".msg-body")!.textContent, "slow hook");
+  assert.equal(all(".msg").at(-1)!.classList.contains("msg-user"), true);
+  console.log("PASS · Stop during beforeRun skips backend · no fabricated reply");
+
+  const truncated = "  missing terminal frame  ";
+  let eofReloads = 0;
+  intercept = (url, init) => {
+    if (url.endsWith(a.id + "/messages")) eofReloads++;
+    if (!url.endsWith("/run")) return;
+    return request(url, init).then(async res => {
+      const frames = (await res.text()).split("\n").filter(line => line.startsWith("data:"));
+      const partial = frames.filter(line => ["user_message", "source", "text_delta"].includes(JSON.parse(line.slice(5)).type));
+      return new Response(partial.join("\n\n"), { status: res.status, headers: res.headers });
+    });
+  };
+  await send(truncated);
+  await expectError("提前结束");
+  intercept = undefined;
+  assert.ok(eofReloads > 0);
+  assert.equal(area().value, truncated);
+  assert.equal(JSON.parse(storage.get("videcy:drafts")!)[a.id], truncated);
+  assertHistory(a.id);
+  console.log("PASS · early EOF without terminal frame · draft restored and history synchronized");
+
+  await send("empty reply");
+  assert.equal(all(".chat-error").length, 0);
+  assert.equal(area().value, "");
+  assert.ok(all(".msg").at(-1)!.classList.contains("msg-user"));
+  intercept = (url, init) => url.endsWith("/run") ? request(url, init).then(async res => {
+    const frames = (await res.text()).split("\n").filter(line => !line.includes('"type":"done"'));
+    return new Response(frames.join("\n"), { status: res.status, headers: res.headers });
+  }) : undefined;
+  await send("assistant terminal");
+  intercept = undefined;
+  assert.equal(all(".chat-error").length, 0);
+  assert.equal(area().value, "");
+  assert.equal(lastReply().querySelector(".msg-body")!.textContent, "response assistant terminal");
+  console.log("PASS · done alone and assistant_message alone both terminate SSE successfully");
+
+  await app.kernel.mountPlugin({ name: "verify:session-presets", setup(ctx) {
+    for (const id of ["agent-a", "agent-b"]) ctx.registerPreset({ id, name: id, instructions: id });
+  } });
+  await wait(() => document.querySelector('#preset-select option[value="agent-a"]'), "shared presets");
+  choose("#preset-select", "agent-a");
+  const previousStops = cancelPaths.length;
+  const startCount = runs.length;
+  await type("background");
+  get(".composer .btn-primary").click();
+  const inBackground = () => document.querySelector(".msg-streaming .msg-body")?.textContent === "response background";
+  await wait(() => inBackground() && row(a.id).querySelector(".session-run-dot"), "A running");
+  get(".brand button").click();
+  await wait(() => !area().disabled && all(".msg").length === 0 && all(".session-item").length === 3, "New during A");
+  const parallel = app.store.listSessions()[0]!;
+  assert.equal(preset(), "");
+  choose("#preset-select", "agent-b");
+  await send("parallel B");
+  assert.equal(runs.at(-1)!.presetId, "agent-b");
+  assert.equal(lastReply().querySelector(".msg-body")!.textContent, "response parallel B");
+  assert.ok(app.runManager.isRunning(a.id));
+  assert.equal(all(".msg-user").length, 1);
+  assert.ok(!deleteButton(parallel.id).disabled);
+  console.log("PASS · background A · new session B completes independently");
+
+  const replayCount = () => streamPaths.filter(path => path.endsWith(a.id + "/stream")).length;
+  const beforeReturn = replayCount();
+  row(a.id).click();
+  await wait(() => replayCount() > beforeReturn && inBackground() && !area().disabled, "return to A");
+  const checkReplay = () => {
+    assert.equal(all(".msg-user .msg-body").filter(el => el.textContent === "background").length, 1);
+    assert.equal(area().value, "");
+    assert.equal(all(".chat-error").length, 0);
+    assert.equal(cancelPaths.length, previousStops);
+  };
+  checkReplay();
+  assert.equal(preset(), "agent-a");
+  await type("queued drop");
+  buttons("加入队列")[0]!.click();
+  await wait(() => all(".queue-item").length === 1 && !area().value, "queue with restored preset");
+  assert.equal(runs.at(-1)!.enqueue, true);
+  assert.equal(runs.at(-1)!.presetId, "agent-a");
+  assert.equal(app.runManager.getSessionRun(a.id)!.queue[0]!.presetId, "agent-a");
+  console.log("PASS · per-session preset survives switching · queue uses original selection");
+  deleteButton(parallel.id).click();
+  await wait(() => all(".session-item").length === 2 && !area().disabled, "delete idle B during A");
+  assert.equal(app.store.getSession(parallel.id), null);
+  root.unmount();
+  Object.assign(globalThis, { EventSource: undefined });
+  const beforeFailure = replayCount();
+  intercept = url => url.endsWith(a.id + "/stream") ? request("/api/sessions/missing/stream") : undefined;
+  root = mount();
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("404") && !area().disabled,
+    "first replay fails without EventSource");
+  assert.equal(replayCount(), beforeFailure + 1);
+  intercept = undefined;
+  assert.equal(buttons("重试续订")[0]?.disabled, false);
+  buttons("重试续订")[0]!.click();
+  await wait(() => replayCount() === beforeFailure + 2 && inBackground() && !area().disabled, "manual stream recovery");
+  checkReplay();
+  console.log("PASS · failed replay without EventSource · manual retry rejoins the same turn");
+  Object.assign(globalThis, { EventSource: LocalEvents });
+  const beforeMount = replayCount();
+  root.unmount();
+  intercept = url => url.endsWith(a.id + "/stream") ? request("/api/sessions/missing/stream") : undefined;
+  root = mount();
+  await wait(() => buttons("重试续订").length && !area().disabled, "replay failed with EventSource");
+  events.close();
+  events.onerror!();
+  intercept = undefined;
+  events.controller = new AbortController();
+  void events.listen("/api/events");
+  await wait(() => replayCount() === beforeMount + 2 && inBackground() && !area().disabled,
+    "EventSource reconnect retries interrupted replay");
+  checkReplay();
+  console.log("PASS · switch and remount replay · one user message · no implicit cancel");
+
+  assert.equal(all(".queue-item").length, 1);
+  await type("queued survivor");
+  buttons("加入队列")[0]!.click();
+  await wait(() => all(".queue-item").length === 2 && !area().value, "queued survivor");
+  assert.equal(runs.at(-1)!.enqueue, true);
+  assert.equal(get(".session-queue-badge").textContent, "+2");
+  assert.ok(get(".queue-bar").textContent!.includes("queued survivor"));
+  assert.equal(app.store.listMessages(a.id).at(-1)!.content, "background");
+  get(".queue-item button").click();
+  await wait(() => all(".queue-item").length === 1 && get(".session-queue-badge").textContent === "+1", "remove one");
+  assert.ok(!get(".queue-bar").textContent!.includes("queued drop"));
+  background.resolve();
+  await wait(() => document.querySelector(".msg-streaming .msg-body")?.textContent === "response queued survivor", "FIFO replay");
+  assert.equal(all(".queue-bar").length, 0);
+  assert.equal(all(".session-queue-badge").length, 0);
+  queuedTurn.resolve();
+  await wait(() => all(".msg-streaming").length === 0 && !area().disabled &&
+    lastReply().querySelector(".msg-body")?.textContent === "response queued survivor", "queue drained");
+  assert.equal(runs.length, startCount + 4);
+  assert.equal(cancelPaths.length, previousStops);
+  assertHistory(a.id);
+  assert.deepEqual(app.store.listMessages(a.id).slice(-4).map(m => m.content),
+    ["background", "response background", "queued survivor", "response queued survivor"]);
+  console.log("PASS · +2 queue · remove one · automatic next stream · persisted order");
+
+  // A fast queued turn can finish before React can attach its reader, even with no event feed.
+  events.close();
+  events.onerror!();
+  await stopBeforeSave();
+  await type("instant queued reply");
+  buttons("加入队列")[0]!.click();
+  await wait(() => all(".queue-item").length === 1, "queued without EventSource");
+  const instantFinished = Promise.withResolvers<void>();
+  const offInstant = app.runManager.on("run:end", () => {
+    if (app.store.listMessages(a.id).at(-1)?.content === "response instant queued reply") instantFinished.resolve();
+  });
+  intercept = url => url === "/api/runs" ? instantFinished.promise.then(() => request(url)) : undefined;
+  finishAbort.resolve();
+  await wait(() => !document.querySelector(".msg-streaming") && !area().disabled &&
+    lastReply().querySelector(".msg-body")?.textContent === "response instant queued reply", "instant queued reply");
+  assertHistory(a.id);
+  offInstant();
+  intercept = undefined;
+  events.controller = new AbortController();
+  void events.listen("/api/events");
+  console.log("PASS · fast queued turn completes before reattach without EventSource");
+
+  // The active turn completes while an enqueue request is still in transit.
+  await stopBeforeSave();
+  const deliverQueueRequest = Promise.withResolvers<void>();
+  let racedStatus = 0;
+  intercept = (url, init) => url.endsWith("/run") ? deliverQueueRequest.promise.then(async () => {
+    const response = await request(url, init);
+    racedStatus = response.status;
+    return response;
+  }) : undefined;
+  await type("race to idle");
+  buttons("加入队列")[0]!.click();
+  await wait(() => runs.at(-1)?.prompt === "race to idle" && runs.at(-1)?.enqueue, "enqueue request pending");
+  finishAbort.resolve();
+  await wait(() => !app.runManager.isRunning(a.id), "session becomes idle");
+  deliverQueueRequest.resolve();
+  await wait(() => !document.querySelector(".msg-streaming") && !area().disabled &&
+    lastReply().querySelector(".msg-body")?.textContent === "response race to idle", "enqueue runs immediately");
+  assert.equal(racedStatus, 200);
+  assert.equal(all(".queue-bar").length, 0);
+  assertHistory(a.id);
+  intercept = undefined;
+  console.log("PASS · enqueue request reaches idle session · 200 SSE consumed once");
+
+  for (const nextDraft of ["", "unsent edit"]) {
+    const responseReady = Promise.withResolvers<void>();
+    const deliverResponse = Promise.withResolvers<void>();
+    intercept = (url, init) => url.endsWith("/run") ? request(url, init).then(async response => {
+      responseReady.resolve();
+      await deliverResponse.promise;
+      return response;
+    }) : undefined;
+    await type("  hold  ");
+    get(".composer .btn-primary").click();
+    await responseReady.promise;
+    await wait(() => app.runManager.isRunning(a.id) && app.store.listMessages(a.id).at(-1)?.content === "hold" &&
+      document.querySelector(".session-run-dot"), "POST accepted with headers withheld");
+    if (nextDraft) await type(nextDraft);
+    root.unmount();
+    intercept = undefined;
+    root = mount();
+    await wait(() => document.querySelector(".msg-streaming .msg-body")?.textContent === "response hold" && !area().disabled,
+      "remount while POST is pending");
+    deliverResponse.resolve();
+    assert.equal(area().value, nextDraft);
+    assert.equal(JSON.parse(storage.get("videcy:drafts") ?? "{}")[a.id] ?? "", nextDraft);
+    get(".composer .btn-danger").click();
+    await wait(() => !document.querySelector(".msg-streaming") && !area().disabled &&
+      lastReply().querySelector(".msg-meta-badge")?.textContent === "已中断", "delayed POST stopped");
+    assert.equal(area().value, nextDraft);
+  }
+  console.log("PASS · accepted POST delayed across remount · sent text cleared and later edits retained");
+
+  await type("hold");
+  get(".composer .btn-primary").click();
+  const holding = () => document.querySelector(".msg-streaming .msg-body")?.textContent === "response hold";
+  await wait(holding, "running before delayed queue response");
+  for (const nextDraft of ["", "edited during enqueue"]) {
+    const queued = Promise.withResolvers<number>();
+    const deliver = Promise.withResolvers<void>();
+    intercept = (url, init) => url.endsWith("/run") ? request(url, init).then(async response => {
+      queued.resolve(response.status);
+      await deliver.promise;
+      return response;
+    }) : undefined;
+    events.close();
+    events.onerror!();
+    await type("  accepted queue item  ");
+    buttons("加入队列")[0]!.click();
+    assert.equal(await queued.promise, 202);
+    if (nextDraft) await type(nextDraft);
+    root.unmount();
+    intercept = undefined;
+    root = mount();
+    await wait(() => holding() && all(".queue-item").length === 1 && !area().disabled, "remount before 202");
+    assert.equal(area().value, nextDraft);
+    assert.equal(JSON.parse(storage.get("videcy:drafts") ?? "{}")[a.id] ?? "", nextDraft);
+    deliver.resolve();
+    get(".queue-item button").click();
+    await wait(() => !all(".queue-item").length, "remove accepted item");
+    assert.equal(area().value, nextDraft);
+  }
+  intercept = (url, init) => url.endsWith("/run") ? request(url, {
+    ...init, body: JSON.stringify({ prompt: "failed", enqueue: true, backendId: "missing" }),
+  }) : undefined;
+  await type("  rejected queue item  ");
+  buttons("加入队列")[0]!.click();
+  await expectError("400");
+  assert.equal(area().value, "  rejected queue item  ");
+  assert.equal(all(".queue-item").length, 0);
+  intercept = undefined;
+  console.log("PASS · delayed 202 across remount · later edits and rejected drafts preserved");
+
+  // Another client queues a subscription change while this view watches a different session.
+  events.close();
+  events.onerror!();
+  row(child.id).click();
+  await wait(() => document.querySelector(".branch-origin") && !area().disabled &&
+    row(a.id).querySelector(".session-run-dot") && deleteButton(a.id).disabled, "A in background without events");
+  const queuedBackend = await request("/api/sessions/" + a.id + "/run", {
+    method: "POST", body: JSON.stringify({
+      prompt: "background backend change", backendId: "local:harness", model: "queued-model", enqueue: true,
+    }),
+  });
+  assert.equal(queuedBackend.status, 202);
+  let polls = 0;
+  intercept = url => {
+    if (url === "/api/runs") polls++;
+    return undefined;
+  };
+  await request("/api/sessions/" + a.id + "/cancel", { method: "POST" });
+  await wait(() => !app.runManager.isRunning(a.id) &&
+    app.store.getSession(a.id)?.backendId === "local:harness", "background subscription updated");
+  await wait(() => polls > 0 && !row(a.id).querySelector(".session-run-dot") && !deleteButton(a.id).disabled,
+    "background pulse and lock cleared without EventSource");
+  const idlePolls = polls;
+  await Bun.sleep(1650);
+  assert.equal(polls, idlePolls);
+  intercept = undefined;
+  console.log("PASS · offline background completion unlocks sidebar · polling stops at idle");
+
+  row(a.id).click();
+  await wait(() => !document.querySelector(".branch-origin") && !area().disabled &&
+    lastReply().querySelector(".msg-body")?.textContent?.includes("background backend change"), "return to changed A");
+  assert.equal(get<HTMLSelectElement>("#backend-select").value, "local:harness");
+  assert.equal(get(".session-item.active .session-sub").textContent, "local:harness");
+  await send("use current model");
+  assert.equal(runs.at(-1)!.backendId, "local:harness");
+  assert.equal(runs.at(-1)!.model, "queued-model");
+  await changeBackend(a.id, "test:b");
+  events.controller = new AbortController();
+  void events.listen("/api/events");
+  console.log("PASS · messages refreshes queued backend and model before next send");
+
+  const sessionCount = app.store.listSessions().length;
+  const sendsBeforeCreate = runs.length;
+  let createRequests = 0;
+  intercept = (url, init) => {
+    if (init?.method === "POST") createRequests++;
+    if (url === "/api/sessions" && !init?.method) return request("/api/session-list-failed");
+  };
+  buttons("从这里分支").at(-1)!.click();
+  await wait(() => buttons("创建分支").length, "branch panel before list failure");
+  buttons("创建分支")[0]!.click();
+  await expectError("session-list-failed");
+  const createdBranch = app.store.listSessions()[0]!;
+  assert.equal(createdBranch.branch?.parentId, a.id);
+  assert.equal(all(".branch-panel").length, 0);
+  assert.equal(all(".session-item").length, sessionCount + 1);
+  assert.ok(row(createdBranch.id).classList.contains("active"));
+  assert.ok(document.querySelector(".branch-origin"));
+  assert.equal(all(".msg").length, createdBranch.branch!.inheritedCount);
+  assert.equal(createRequests, 1);
+  get(".brand button").click();
+  await expectError("session-list-failed");
+  const createdSession = app.store.listSessions()[0]!;
+  assert.equal(createdSession.branch, undefined);
+  assert.equal(all(".session-item").length, sessionCount + 2);
+  assert.ok(row(createdSession.id).classList.contains("active"));
+  assert.equal(all(".branch-origin").length, 0);
+  assert.equal(all(".msg").length, 0);
+  assert.equal(createRequests, 2);
+  assert.equal(runs.length, sendsBeforeCreate);
+  assert.equal(app.store.listSessions().length, sessionCount + 2);
+  intercept = undefined;
+  console.log("PASS · branch and new session 201 retained after list failure · one POST each");
+
+  // Never issue a real DELETE against the workspace plugin directory.
+  intercept = (url, init) => {
+    if (!url.startsWith("/api/plugins/file/")) return;
+    return init?.method === "DELETE" ? request("/api/unknown", init) : request("/api/plugins/file/missing.ts");
+  };
+  get(".tabs button:last-child").click();
+  await wait(() => document.querySelector(".notice-err")?.textContent?.includes("404"), "file load failure");
+  assert.equal(get<HTMLTextAreaElement>(".code-editor").value, "");
+  intercept = (url, init) => init?.method === "DELETE" ? request("/api/unknown", init) : undefined;
+  get(".file-item").click();
+  await wait(() => get<HTMLTextAreaElement>(".code-editor").value, "read plugin");
+  const source = get<HTMLTextAreaElement>(".code-editor").value;
+  get(".editor-actions .btn-danger").click();
+  await wait(() => document.querySelector(".notice-err")?.textContent?.includes("404"), "file delete failure");
+  assert.equal(get<HTMLTextAreaElement>(".code-editor").value, source);
+  console.log("PASS · Plugin Studio read/delete errors · editor retained");
+
+  root.unmount();
+  const staleList = Promise.withResolvers<void>();
+  let listRequests = 0;
+  intercept = (url, init) => {
+    if (url === "/api/sessions" && !init?.method && ++listRequests === 1) {
+      return request(url).then(async res => { await staleList.promise; return res; });
+    }
+  };
+  root = mount(true);
+  await wait(() => listRequests >= 2 && all(".session-item").length === sessionCount + 2 &&
+    !area().disabled, "StrictMode second bootstrap");
+  deleteButton(createdSession.id).click();
+  await wait(() => all(".session-item").length === sessionCount + 1 && !area().disabled, "delete before stale list");
+  assert.equal(app.store.getSession(createdSession.id), null);
+  staleList.resolve();
+  await Bun.sleep(50);
+  assert.deepEqual(all(".session-title").map(el => el.textContent), app.store.listSessions().map(s => s.title));
+  assert.ok(row(createdBranch.id).classList.contains("active"));
+  assert.equal(all(".chat-error").length, 0);
+  console.log("PASS · StrictMode stale bootstrap cannot resurrect a deleted session");
+
+  intercept = undefined;
+  const traceId = createdBranch.id;
+  await type("**trace**");
+  get(".composer .btn-primary").click();
+  const liveTrace = () => document.querySelector(".msg-streaming .trace-thinking pre")?.textContent === "step one" &&
+    document.querySelector('.msg-streaming details[data-status="running"]') &&
+    document.querySelector(".msg-streaming .msg-usage")?.textContent?.includes("40");
+  await wait(liveTrace, "stream thinking, running tool and usage");
+  assert.equal(all(".msg-user .msg-body").at(-1)?.textContent, "**trace**");
+  row(a.id).click();
+  await wait(() => row(a.id).classList.contains("active") && !area().disabled, "away from trace");
+  assert.equal(all(".msg-streaming details").length, 0);
+  const streamsBeforeTrace = streamPaths.length;
+  row(traceId).click();
+  await wait(() => liveTrace() && streamPaths.length > streamsBeforeTrace, "trace replay");
+  assert.equal(all(".msg-streaming .trace-tool").length, 1);
+  traceResult.resolve();
+  await wait(() => document.querySelector('.msg-streaming details[data-status="error"]'), "live tool results");
+  assert.match(get('.msg-streaming details[data-status="ok"]').textContent!, /success/);
+  assert.match(get(".msg-streaming .msg-usage").textContent!, /90/);
+  traceEnd.resolve();
+  await wait(() => !document.querySelector(".msg-streaming") && lastReply()?.querySelector(".msg-duration") && !area().disabled, "saved trace");
+  assert.equal(lastReply().querySelectorAll("details summary").length, 3);
+  assert.equal(lastReply().querySelector("details button"), null);
+  assert.match(lastReply().querySelector(".msg-usage")!.textContent!, /90/);
+  assert.equal(lastReply().querySelector(".trace-thinking pre")?.textContent, "step one");
+  assert.match(lastReply().querySelector('[data-status="error"]')!.textContent!, /denied/);
+  console.log("PASS · thinking, usage and tool states · switch and replay · persisted trace");
+  const rich = lastReply().querySelector(".msg-body")!;
+  assert.equal(rich.querySelector("h1")?.textContent, "Title");
+  assert.equal(rich.querySelector("ul li strong")?.textContent, "bold");
+  assert.equal(rich.querySelector("pre code .diff-hunk")?.textContent, "@@ change");
+  assert.equal(rich.querySelector(".diff-add")?.textContent, "+new");
+  assert.equal(rich.querySelector(".diff-del")?.textContent, "-old");
+  assert.equal(rich.querySelector("script, a"), null);
+  assert.match(rich.textContent!, /<script>bad/);
+  console.log("PASS · user literal · semantic Markdown and Diff · inert XSS payload");
+  let copied = "";
+  Object.defineProperty(navigator, "clipboard", {configurable:true, value:{writeText:async (text:string)=>{copied=text;}}});
+  rich.querySelector<HTMLButtonElement>(".code-block button")!.click();
+  await wait(() => copied === "@@ change\n-old\n+new", "copy raw diff");
+  Reflect.deleteProperty(navigator, "clipboard");
+  assert.equal(inspections, 0);
+  assert.equal(document.querySelector(".inspector-panel"), null);
+  assert.equal(document.querySelector(".tabs .inspector-toggle"), null);
+  const toggle = () => get(".topbar .inspector-toggle").click();
+  toggle();
+  await wait(() => document.querySelector(".inspector-anchor")?.textContent?.includes("50 / 100"), "context anchor");
+  assert.match(get(".inspector-session").textContent!, /输入 90/);
+  assert.match(get(".inspector-session").textContent!, /输出 8/);
+  assert.equal(get(".inspector-panel .widget-card strong").textContent, "verified");
+  assert.match(get(".inspector-panel .widget-card").textContent!, /Offline/);
+  const statsRow = () => document.querySelector('.inspector-stats [data-backend="test:b"]');
+  const replies = app.store.getUsageStats().byBackend.find(b=>b.backendId==="test:b")!.replies;
+  assert.match(statsRow()!.textContent!, new RegExp(replies+" 条回复"));
+  await send("stats refresh");
+  await wait(() => statsRow()?.textContent?.includes((replies+1)+" 条回复"), "stats refresh after reply");
+  await changeBackend(traceId,"cli:codex");
+  await wait(() => all('.inspector-list [data-included="true"]').length === 10, "CLI cutoff");
+  assert.equal(all('.inspector-list [data-included="false"]').length,app.store.listMessages(traceId).length-10);
+  await changeBackend(traceId,"test:b");
+  await wait(() => all('.inspector-list [data-included="true"]').length === app.store.listMessages(traceId).length, "full context restored");
+  console.log("PASS · copy Diff · lazy Inspector · distinct pressure, usage and live stats · widget · cutoff");
+  const staleContext = Promise.withResolvers<void>();
+  let contextDelayed = false;
+  intercept = url => url.endsWith(a.id+"/context") ? request(url).then(async res => {
+    contextDelayed=true; await staleContext.promise; return res;
+  }) : undefined;
+  row(a.id).click();
+  await wait(() => contextDelayed && !area().disabled, "delay previous session context");
+  row(traceId).click();
+  await wait(() => document.querySelector(".inspector-anchor")?.textContent?.includes("50 / 100") && !area().disabled, "newer inspection");
+  staleContext.resolve();
+  await Bun.sleep(40);
+  assert.match(get(".inspector-session").textContent!, /输入 90/);
+
+  // Track both a FIFO handoff and the final idle transition using only /api/runs polling.
+  intercept = undefined;
+  const startStatsRun = (prompt: string) => request("/api/sessions/" + a.id + "/run", {
+    method: "POST", body: JSON.stringify({prompt, backendId:"test:b", enqueue:true}),
+  });
+  const firstStatsStream = await startStatsRun("stats first");
+  assert.equal(firstStatsStream.status, 200);
+  assert.equal((await startStatsRun("stats second")).status, 202);
+  await wait(() => document.querySelector(".session-queue-badge"), "background queue visible");
+  events.close();
+  events.onerror!();
+  const statsBeforePoll = inspections;
+  firstStatsTurn.resolve();
+  await firstStatsStream.text();
+  await wait(() => !document.querySelector(".session-queue-badge") && document.querySelector(".session-run-dot"),
+    "poll detects new run id");
+  await wait(() => statsRow()?.textContent?.includes((replies+2)+" 条回复"), "offline FIFO stats refresh");
+  assert.ok(inspections > statsBeforePoll);
+  secondStatsTurn.resolve();
+  await wait(() => !document.querySelector(".session-run-dot"), "poll detects background idle");
+  await wait(() => statsRow()?.textContent?.includes((replies+3)+" 条回复"), "offline idle stats refresh");
+  assert.match(get(".inspector-session").textContent!, /输入 90/);
+  assert.equal(app.store.getUsageStats().byBackend.find(b=>b.backendId==="test:b")!.replies, replies+3);
+  console.log("PASS · offline Inspector refreshes background FIFO handoff and idle stats");
+  toggle();
+  await wait(() => !document.querySelector(".inspector-panel"), "close Inspector");
+  events.controller = new AbortController();
+  void events.listen("/api/events");
+  intercept = url => url === "/api/stats" ? request("/api/stats-unavailable") : undefined;
+  toggle();
+  await wait(() => document.querySelector(".inspector-error")?.textContent?.includes("404"), "isolated Inspector error");
+  assert.equal(document.querySelector(".chat-error"), null);
+  assert.equal(area().disabled, false);
+  toggle();
+  intercept = undefined;
+  await wait(() => !document.querySelector(".inspector-panel"), "close failed Inspector");
+  const closedRequests = inspections;
+  console.log("PASS · stale inspection ignored · stats failure isolated · chat preserved");
+  const countBeforeUnload = runs.length;
+  const patchesBeforeUnload = patches;
+  assert.equal(app.store.getSession(createdBranch.id)!.backendId, "test:b");
+  await type("draft during unload");
+  await app.kernel.unmountPlugin("verify:provider");
+  const oldBackend = '#backend-select option[value="test:b"]';
+  await wait(() => document.querySelector<HTMLOptionElement>(oldBackend)?.disabled, "unmounted backend option");
+  assert.equal(get(oldBackend).textContent, "✗ test:b (已卸载)");
+  assert.equal(get<HTMLSelectElement>("#backend-select").value, "test:b");
+  assert.equal(patches, patchesBeforeUnload);
+  assert.ok(get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  assert.equal(area().value, "draft during unload");
+  assert.equal(runs.length, countBeforeUnload);
+  await changeBackend(createdBranch.id, "local:harness");
+  assert.equal(document.querySelector(oldBackend), null);
+  assert.ok(!get<HTMLButtonElement>(".composer .btn-primary").disabled);
+  await send("draft during unload");
+  assert.equal(runs.at(-1)!.backendId, "local:harness");
+  assert.equal(runs.length, countBeforeUnload + 1);
+  assert.equal(inspections, closedRequests);
+  console.log("PASS · unloaded backend shown and blocked until explicit subscription change");
+
+  root.unmount();
+  const legacy = app.store.createSession({title:"Legacy traces", backendId:"local:harness", cwd:process.cwd()});
+  app.store.appendMessage({sessionId:legacy.id, role:"assistant", content:"intact body",
+    meta:{thinking:{text:"bad"}, toolCalls:{}, durationMs:{}, usage:{inputTokens:{}, outputTokens:8}}});
+  const validTool = {id:"good", name:"read", input:{file:"ok"}, output:"kept", status:"ok"};
+  app.store.appendMessage({sessionId:legacy.id, role:"assistant", content:"mixed tools",
+    meta:{thinking:"kept reasoning", toolCalls:[
+      null, "invalid", 9, [], {}, {...validTool, id:{}}, {...validTool, name:{}},
+      {...validTool, output:{}}, {...validTool, status:"invalid"}, validTool,
+    ]}});
+  root = mount();
+  await wait(() => all(".msg-assistant").length === 2 && !area().disabled, "legacy traces load");
+  assert.deepEqual(all(".msg-body").map(el=>el.textContent), ["intact body","mixed tools"]);
+  assert.equal(all(".msg-assistant")[0]!.querySelector("details, .msg-duration"), null);
+  assert.equal(get(".msg-usage").textContent?.trim(), "输出 8 Token");
+  assert.equal(get(".trace-thinking pre").textContent, "kept reasoning");
+  assert.equal(all(".trace-tool").length, 1);
+  assert.equal(get(".trace-tool pre:last-child").textContent, "kept");
+  assert.equal(document.querySelector(".chat-error"), null);
+  console.log("PASS · malformed legacy traces ignored · valid tools, usage and bodies retained");
+
+  const sessionRow = `.session-item[data-session-id="${legacy.id}"]`;
+  const action = (name: string) => get<HTMLButtonElement>(sessionRow + ` [data-action="${name}"]`);
+  const filterTab = (name: string) => get<HTMLButtonElement>(`.session-filter-tab[data-filter="${name}"]`);
+  async function input(selector: string, value: string) {
+    const field = get<HTMLInputElement>(selector);
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new window.Event("input", {bubbles:true}));
+    await Bun.sleep(15);
+  }
+  function press(selector: string, key: string, modifiers: Partial<KeyboardEvent> = {}) {
+    const event = new window.Event("keydown", {bubbles:true, cancelable:true});
+    Object.assign(event,{key,...modifiers});
+    get(selector).dispatchEvent(event);
+    return event;
+  }
+  async function editRow(name: string, value: string, key = "Enter") {
+    action(name).click();
+    const field = sessionRow + " input";
+    await wait(() => document.querySelector(field), "open " + name);
+    await input(field,value);
+    press(field,key);
+    await wait(() => !document.querySelector(field) && !action(name).disabled, "close " + name);
+  }
+  assert.equal(get(sessionRow).querySelector("button"), action("delete"));
+  await editRow("rename","discard","Escape");
+  assert.equal(app.store.getSession(legacy.id)?.title,"Legacy traces");
+  await editRow("rename","Studio_75%");
+  await editRow("group"," Team 甲 ");
+  assert.equal(get(sessionRow+" .session-title").textContent,"Studio_75%");
+  assert.equal(get(sessionRow+" .session-sub").textContent,"local:harness");
+  assert.equal(get(sessionRow+" .session-group-tag").textContent,"Team 甲");
+  choose(".session-group-filter","Team 甲");
+  await wait(() => all(".session-item").length === 1, "exact group");
+  // Domino cannot match an empty value attribute with [value=""].
+  const allGroups = get<HTMLOptionElement>(".session-group-filter option");
+  assert.equal(allGroups.getAttribute("value"),"");
+  allGroups.selected = true;
+  get(".session-group-filter").dispatchEvent(new window.Event("change",{bubbles:true}));
+  await wait(() => all(".session-item").length > 1, "all groups");
+  await editRow("group","");
+  assert.equal(app.store.getSession(legacy.id)?.groupName,undefined);
+  assert.equal(document.querySelector(".session-group-tag"),null);
+  console.log("PASS · rename and Escape · set, filter and clear group · row DOM contract");
+
+  const beforeSearch = app.store.listSessions({archived:"all"}).length;
+  await input(".session-search","no-matching-session");
+  await wait(() => !document.querySelector(".session-item") && area().disabled, "empty search");
+  assert.equal(app.store.listSessions({archived:"all"}).length,beforeSearch);
+  const staleSearch = Promise.withResolvers<void>();
+  let staleStarted = false;
+  intercept = url => {
+    if (url !== "/api/sessions?q=older") return;
+    staleStarted = true;
+    return staleSearch.promise.then(() => request(url));
+  };
+  await input(".session-search","older");
+  await wait(() => staleStarted, "pending search");
+  await input(".session-search","studio_75%");
+  await wait(() => all(".session-item").length === 1 && document.querySelector(sessionRow+".active") && !area().disabled, "search selects match");
+  staleSearch.resolve();
+  intercept = undefined;
+  await Bun.sleep(30);
+  assert.equal(get(sessionRow + ".active .session-title").textContent, "Studio_75%");
+  action("archive").click();
+  await wait(() => !document.querySelector(sessionRow) && !filterTab("archived").disabled, "archive");
+  assert.ok(app.store.getSession(legacy.id)?.archivedAt);
+  filterTab("archived").click();
+  await wait(() => document.querySelector(sessionRow+".active") && !area().disabled, "archived results");
+  action("archive").click();
+  await wait(() => !document.querySelector(sessionRow) && !filterTab("active").disabled, "restore");
+  assert.equal(app.store.getSession(legacy.id)?.archivedAt,undefined);
+  filterTab("active").click();
+  await wait(() => document.querySelector(sessionRow+".active") && !area().disabled, "back to active");
+  console.log("PASS · empty search creates nothing · literal search · archive and restore");
+
+  const workspaceButton = () => get<HTMLButtonElement>(".workspace-bar button");
+  assert.equal(get(".workspace-cwd").textContent,process.cwd());
+  workspaceButton().click();
+  await wait(() => document.querySelector(".workspace-cwd-input"), "open cwd");
+  await input(".workspace-cwd-input","package.json");
+  buttons("保存目录")[0]!.click();
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("400") && !area().disabled, "file rejected");
+  assert.equal(get<HTMLInputElement>(".workspace-cwd-input").value,"package.json");
+  assert.equal(app.store.getSession(legacy.id)?.cwd,process.cwd());
+  events.close();
+  events.onerror!();
+  const blocked = Promise.withResolvers<void>();
+  await app.kernel.mountPlugin({name:"verify:cwd-lock", setup(ctx) {
+    ctx.onBeforeRun(async () => { await blocked.promise; });
+  }});
+  const otherRun = await request("/api/sessions/" + legacy.id + "/run", {
+    method:"POST",body:JSON.stringify({prompt:"another client",backendId:"local:harness"}),
+  });
+  assert.equal(otherRun.status,200);
+  try {
+    await input(".workspace-cwd-input","./src");
+    buttons("保存目录")[0]!.click();
+    await wait(() => document.querySelector(".chat-error")?.textContent?.includes("409") && !area().disabled, "cwd conflict");
+    assert.equal(get<HTMLInputElement>(".workspace-cwd-input").value,"./src");
+    assert.equal(app.store.getSession(legacy.id)?.cwd,process.cwd());
+  } finally {
+    blocked.resolve();
+    await otherRun.text();
+    await app.kernel.unmountPlugin("verify:cwd-lock");
+    events.controller = new AbortController();
+    void events.listen("/api/events");
+  }
+  await input(".workspace-cwd-input"," ./tests ");
+  buttons("保存目录")[0]!.click();
+  await wait(() => document.querySelector(".workspace-cwd")?.textContent === resolve("tests") && !workspaceButton().disabled, "switch cwd");
+  assert.equal(document.querySelector(".workspace-cwd-input"),null);
+  assert.equal(document.querySelector(".chat-error"),null);
+  assert.equal(app.store.getSession(legacy.id)?.cwd,resolve("tests"));
+  await type("workspace lock");
+  get(".composer .btn-primary").click();
+  await wait(() => document.querySelector(".msg-streaming"), "running in workspace");
+  assert.ok(action("archive").disabled && action("delete").disabled && workspaceButton().disabled);
+  await wait(() => !action("archive").disabled && !workspaceButton().disabled, "release workspace lock");
+  assert.ok(lastReply().textContent?.includes(resolve("tests")));
+  console.log("PASS · cwd 400/409 retain input · next turn uses new directory · running locks workspace/archive/delete");
+
+  await editRow("group","New group");
+  action("archive").click();
+  await wait(() => !document.querySelector(sessionRow) && !filterTab("archived").disabled,"hide before New");
+  filterTab("archived").click();
+  await wait(() => document.querySelector(sessionRow+".active") && !area().disabled,"show before New");
+  choose(".session-group-filter","New group");
+  await Bun.sleep(15);
+  buttons("+ New")[0]!.click();
+  await wait(() => get<HTMLInputElement>(".session-search").value === "" && !area().disabled &&
+    document.querySelector(".session-item.active .session-title")?.textContent === "New Session", "New resets filters");
+  assert.equal(get<HTMLSelectElement>(".session-group-filter").value,"");
+  assert.equal(filterTab("active").getAttribute("aria-pressed"),"true");
+  assert.equal(all(".session-item").length,app.store.listSessions().length);
+  console.log("PASS · New resets keyword, group and archive filters and selects the new session");
+
+  const freshId = get(".session-item.active").getAttribute("data-session-id")!;
+  const freshRow = `.session-item[data-session-id="${freshId}"]`;
+  const archiveFresh = () => get<HTMLButtonElement>(freshRow+' [data-action="archive"]').click();
+  const failList = (url:string,init?:RequestInit) =>
+    !init?.method && url.split("?")[0] === "/api/sessions" ? request("/api/list-failed") : undefined;
+  intercept = failList;
+  archiveFresh();
+  await expectError("list-failed");
+  assert.ok(app.store.getSession(freshId)?.archivedAt);
+  assert.equal(document.querySelector(freshRow),null);
+  assert.equal(get(".session-item.active").getAttribute("data-session-id"),app.store.listSessions()[0]!.id);
+  intercept = undefined;
+  filterTab("archived").click();
+  await wait(() => document.querySelector(freshRow+".active") && !area().disabled,"archived new thread");
+  intercept = failList;
+  archiveFresh();
+  await expectError("list-failed");
+  assert.equal(app.store.getSession(freshId)?.archivedAt,undefined);
+  assert.equal(document.querySelector(freshRow),null);
+  assert.ok(document.querySelector(sessionRow+".active"));
+  intercept = undefined;
+  console.log("PASS · archive and restore retain correct membership and selection after list refresh failure");
+
+  root.unmount();
+  const origin = app.store.createSession({title:"Origin R4",cwd:process.cwd(),backendId:"local:harness"});
+  const point = app.store.appendMessage({sessionId:origin.id,role:"assistant",content:"seed"});
+  const fork = app.store.branchSession(origin.id,point.id,"local:harness");
+  if (typeof fork === "string") throw new Error(fork);
+  app.store.updateSession(fork.id,{title:"Filtered fork"});
+  app.store.appendMessage({sessionId:fork.id,role:"assistant",content:"return this"});
+  const originRow = `.session-item[data-session-id="${origin.id}"]`;
+  const forkRow = `.session-item[data-session-id="${fork.id}"]`;
+  root = mount();
+  await wait(() => document.querySelector(forkRow+".active") && buttons("带回原会话").length && !area().disabled,"select fork");
+  await input(".session-search","Filtered fork");
+  await wait(() => !document.querySelector(originRow) && buttons("回到原会话")[0]?.disabled === false,"filtered parent reachable");
+  assert.ok(get(".branch-origin").textContent?.includes("Origin R4"));
+  assert.equal(buttons("带回原会话")[0]!.disabled,false);
+  buttons("回到原会话")[0]!.click();
+  await wait(() => document.querySelector(originRow+".active") && !area().disabled,"return to filtered parent");
+  assert.equal(get<HTMLInputElement>(".session-search").value,"");
+  get(forkRow).click();
+  await wait(() => document.querySelector(forkRow+".active") && !area().disabled,"fork again");
+  get(originRow+' [data-action="archive"]').click();
+  await wait(() => !document.querySelector(originRow) && buttons("带回原会话")[0]?.disabled === false,"archived parent reachable");
+  assert.ok(get(".branch-origin").textContent?.includes("Origin R4"));
+  buttons("带回原会话")[0]!.click();
+  await wait(() => document.querySelector(originRow+".active") && area().value.includes("> return this") && !area().disabled,"quote into archive");
+  assert.equal(filterTab("archived").getAttribute("aria-pressed"),"true");
+  assert.equal(document.querySelector(forkRow),null);
+  console.log("PASS · filtered and archived parents stay reachable · return resets filters · quote opens archived draft");
+
+  assert.ok(all(".session-group-filter option").some(o => o.textContent === "New group"));
+  intercept = failList;
+  buttons("+ New")[0]!.click();
+  await expectError("list-failed");
+  intercept = undefined;
+  assert.equal(filterTab("active").getAttribute("aria-pressed"), "true");
+  assert.deepEqual(all(".session-item").map(row => row.getAttribute("data-session-id")), [app.store.listSessions()[0]!.id]);
+  assert.equal(get(".session-item.active .session-title").textContent, "New Session");
+  assert.deepEqual(all(".session-group-filter option").map(o => o.textContent), ["全部分组"]);
+  console.log("PASS · New from archive clears incompatible rows and groups even when refresh fails");
+
+  root.unmount();
+  const paletteGate = Promise.withResolvers<void>();
+  await app.kernel.mountPlugin({name:"verify:palette", setup(ctx) {
+    ctx.registerPreset({id:"only-local",name:"agent-local",instructions:"local",backendId:"local:harness"});
+    ctx.registerPreset({id:"only-cli",name:"CLI agent",instructions:"cli",backendId:"cli:codex"});
+    ctx.onBeforeRun(async ({request}) => {
+      if (request.prompt === "palette lock") await paletteGate.promise;
+    });
+  }});
+  const paletteSource = app.store.createSession({title:"导出 Bravo",groupName:"Studio",cwd:process.cwd(),backendId:"local:harness"});
+  app.store.appendMessage({sessionId:paletteSource.id,role:"assistant",content:"**portable**",meta:{thinking:"trace sample"}});
+  root = mount(true);
+  const sourceRow = `.session-item[data-session-id="${paletteSource.id}"]`;
+  await wait(() => document.querySelector(sourceRow+".active") && !area().disabled && all("#preset-select option").length > 2,
+    "palette fixture");
+  const paletteRuns = runs.length;
+  const exportButton = () => get<HTMLButtonElement>('.workspace-bar [data-action="export-md"]');
+  const trigger = ".topbar-actions .command-palette-trigger";
+  const search = ".command-palette-input";
+  const dialog = '.command-palette[role="dialog"][aria-modal="true"]';
+  const item = (id:string) => get<HTMLButtonElement>(`.command-palette-item[data-item-id="${id}"]`);
+  const selected = () => get('.command-palette-item[role="option"][data-active="true"][aria-selected="true"]');
+  async function openPalette() {
+    get(trigger).click();
+    await wait(() => document.querySelector(dialog), "open palette");
+    assert.equal(get<HTMLInputElement>(search).value,"");
+    assert.equal(selected(),all(".command-palette-item")[0]);
+  }
+  async function closedPalette() {
+    await wait(() => !document.querySelector(dialog), "close palette");
+    assert.equal(get(trigger).getAttribute("aria-expanded"),"false");
+  }
+  async function pick(id:string) {
+    await openPalette();
+    item(id).click();
+    await closedPalette();
+  }
+
+  const downloads: Array<{url:string; filename:string; blob:Blob}> = [];
+  const captureDownload = (event:MouseEvent) => {
+    const link = event.target as HTMLElement;
+    if (!link.matches("a[download]")) return;
+    event.preventDefault();
+    const url = link.getAttribute("href")!;
+    downloads.push({url,filename:link.getAttribute("download")!,blob:resolveObjectURL(url)!});
+  };
+  document.addEventListener("click",captureDownload);
+  const exportCalls: string[] = [];
+  const pendingExport = Promise.withResolvers<void>();
+  const exportPath = "/api/sessions/"+paletteSource.id+"/export";
+  intercept = (url,init) => {
+    if (!url.endsWith("/export")) return;
+    exportCalls.push((init?.method ?? "GET")+" "+url);
+    return pendingExport.promise.then(() => request(url,init));
+  };
+  assert.equal(workspaceButton().textContent?.trim(),"切换目录");
+  exportButton().click();
+  await wait(() => exportButton().disabled, "pending export");
+  await openPalette();
+  assert.equal(item("action:export").disabled,true);
+  press(search,"Escape");
+  await closedPalette();
+  pendingExport.resolve();
+  await wait(() => downloads.length === 1 && !resolveObjectURL(downloads[0]!.url) && !exportButton().disabled,"download cleanup");
+  assert.deepEqual(exportCalls,["GET "+exportPath]);
+  const download = downloads[0]!;
+  assert.equal(download.filename,"导出 Bravo-"+paletteSource.id.slice(0,8)+".md");
+  assert.equal(download.blob.type,"text/markdown; charset=utf-8");
+  assert.equal(await download.blob.text(),await (await request(exportPath)).text());
+  assert.match(await download.blob.text(),/trace sample[\s\S]*\*\*portable\*\*/);
+  assert.equal(document.querySelector("a[download]"),null);
+  await pick("action:export");
+  await wait(() => downloads.length === 2 && !resolveObjectURL(downloads[1]!.url),"palette download");
+  assert.deepEqual(exportCalls,["GET "+exportPath,"GET "+exportPath]);
+  intercept = url => url === exportPath ? Promise.resolve(Response.json({error:"export failed"},{status:500})) : undefined;
+  exportButton().click();
+  await expectError("export failed (500)");
+  assert.equal(exportButton().disabled,false);
+  assert.equal(downloads.length,2);
+  assert.equal(runs.length,paletteRuns);
+  document.removeEventListener("click",captureDownload);
+  intercept = undefined;
+  console.log("PASS · real Markdown GET, Blob, attachment click, revoke, busy state and 500 recovery · zero runs");
+
+  assert.equal(all(".tabs button").length,2);
+  assert.equal(get(trigger).getAttribute("aria-haspopup"),"dialog");
+  const ctrl = {ctrlKey:true};
+  const cmd = {metaKey:true};
+  for (const modifier of [ctrl,cmd]) {
+    assert.ok(press(trigger,"K",modifier).defaultPrevented);
+    await wait(() => document.querySelector(dialog),"toggle on");
+    assert.equal(get(trigger).getAttribute("aria-expanded"),"true");
+    assert.ok(press(search,"k",modifier).defaultPrevented);
+    await closedPalette();
+  }
+  for (const modifier of [{...ctrl,isComposing:true},{...cmd,altKey:true},{...ctrl,shiftKey:true}]) {
+    assert.equal(press(trigger,"k",modifier).defaultPrevented,false);
+  }
+  get(sourceRow+' [data-action="rename"]').click();
+  const rename = sourceRow+" .session-edit-input";
+  await wait(() => document.querySelector(rename),"rename before palette");
+  await input(rename,"pending rename");
+  press(rename,"k",ctrl);
+  await wait(() => document.querySelector(dialog),"open over inline edit");
+  press(search,"Escape",{isComposing:true});
+  await Bun.sleep(15);
+  assert.ok(document.querySelector(dialog));
+  assert.ok(press(rename,"Escape").defaultPrevented);
+  await closedPalette();
+  assert.equal(get<HTMLInputElement>(rename).value,"pending rename");
+  assert.equal(press(rename,"Escape").defaultPrevented,false);
+  await wait(() => !document.querySelector(rename),"normal edit cancellation");
+  assert.equal(app.store.getSession(paletteSource.id)?.title,"导出 Bravo");
+  console.log("PASS · Ctrl/Cmd+K · ignore IME and extra modifiers · Escape closes only the top layer");
+
+  await openPalette();
+  const options = all(".command-palette-item");
+  assert.equal(all(".command-palette-group").length,5);
+  press(search,"ArrowUp");
+  await wait(() => selected() === options.at(-1),"wrap to last");
+  press(search,"ArrowDown");
+  await wait(() => selected() === options[0],"wrap to first");
+  press(search,"ArrowDown");
+  await wait(() => selected() === options[1],"move down");
+  await input(search,"  bRaVo ");
+  assert.equal(all(".command-palette-group").length,1);
+  assert.equal(selected(),item("session:"+paletteSource.id));
+  assert.match(selected().textContent!,/导出 Bravo.*local:harness.*Studio/);
+  await input(search,"no-such-optionzzz");
+  assert.equal(all(".command-palette-group").length,0);
+  press(search,"ArrowDown");
+  press(search,"Enter");
+  await Bun.sleep(15);
+  get(dialog).click();
+  await Bun.sleep(15);
+  get(".command-palette-backdrop").click();
+  await closedPalette();
+  await pick("action:plugins");
+  assert.ok(document.querySelector(".plugin-editor"));
+  await pick("action:chat");
+  assert.ok(document.querySelector(".workbench"));
+  await pick("action:inspector");
+  await wait(() => document.querySelector(".inspector-panel"),"Inspector action");
+  press(trigger,"I",{...ctrl,shiftKey:true});
+  await wait(() => !document.querySelector(".inspector-panel"),"Ctrl+Shift+I");
+  await pick("action:plugins");
+  assert.ok(press(trigger,"i",{...cmd,shiftKey:true}).defaultPrevented);
+  await wait(() => document.querySelector(".workbench .inspector-panel"),"Cmd+Shift+I from Studio");
+  await pick("action:inspector");
+  assert.equal(document.querySelector(".inspector-panel"),null);
+  console.log("PASS · palette filter, reset, arrows, empty results, backdrop · tabs and Inspector shortcuts");
+
+  const commandCalls: string[] = [];
+  const pendingCommand = Promise.withResolvers<void>();
+  intercept = (url,init) => {
+    if (!url.startsWith("/api/commands/")) return;
+    commandCalls.push(init?.method+" "+url);
+    return pendingCommand.promise.then(() => request(url,init));
+  };
+  await openPalette();
+  await input(search,"/HeLp");
+  assert.equal(selected(),item("command:help"));
+  press(search,"Enter",{isComposing:true});
+  await Bun.sleep(15);
+  assert.equal(commandCalls.length,0);
+  press(search,"Enter");
+  await closedPalette();
+  await openPalette();
+  assert.ok(item("command:help").disabled);
+  pendingCommand.resolve();
+  await wait(() => document.querySelector(".command-output-bar")?.textContent?.includes("Mounted Slash Commands") &&
+    !item("command:help").disabled,"real help command");
+  item("command:plugins").click();
+  await closedPalette();
+  await wait(() => document.querySelector(".command-output-bar")?.textContent?.includes("Mounted Plugins"),"click plugins command");
+  assert.deepEqual(commandCalls,["POST /api/commands/help","POST /api/commands/plugins"]);
+  intercept = undefined;
+  assert.equal(runs.length,paletteRuns);
+  console.log("PASS · Enter and click dispatch real slash commands, pending lock and rendered output · zero runs");
+
+  const palettePatches = patches;
+  await pick("backend:local:harness");
+  await openPalette();
+  assert.equal(document.querySelector('[data-item-id="preset:only-cli"]'),null);
+  item("preset:only-local").click();
+  await closedPalette();
+  assert.equal(preset(),"only-local");
+  await pick("preset:");
+  assert.equal(preset(),"");
+  assert.equal(patches,palettePatches);
+  await pick("backend:cli:codex");
+  await wait(() => app.store.getSession(paletteSource.id)?.backendId === "cli:codex" && !area().disabled,"palette PATCH");
+  await openPalette();
+  assert.equal(document.querySelector('[data-item-id="preset:only-local"]'),null);
+  item("preset:only-cli").click();
+  await closedPalette();
+  assert.equal(preset(),"only-cli");
+  assert.equal(patches,palettePatches+1);
+  await pick("backend:local:harness");
+  await wait(() => preset() === "" && !area().disabled && app.store.getSession(paletteSource.id)?.backendId === "local:harness",
+    "restore local and drop incompatible preset");
+  assert.equal(patches,palettePatches+2);
+  await pick("preset:only-local");
+  const beforeNew = app.store.listSessions().length;
+  await pick("action:new");
+  await wait(() => app.store.listSessions().length === beforeNew+1 && !area().disabled,"new from palette");
+  const targetId = get(".session-item.active").getAttribute("data-session-id")!;
+  assert.notEqual(targetId,paletteSource.id);
+  await pick("session:"+paletteSource.id);
+  await wait(() => document.querySelector(sourceRow+".active") && !area().disabled,"jump to source");
+  assert.equal(preset(),"only-local");
+  console.log("PASS · new and jump · backend PATCH only on change · compatible presets and clear never PATCH");
+
+  const lateExport = Promise.withResolvers<Response>();
+  intercept = url => url === exportPath ? lateExport.promise : url === "/api/commands/help"
+    ? Promise.resolve(Response.json({error:"current command failed"},{status:500})) : undefined;
+  exportButton().click();
+  await wait(() => exportButton().disabled, "export pending before switching sessions");
+  await pick("session:"+targetId);
+  await wait(() => get(".session-item.active").getAttribute("data-session-id") === targetId && !area().disabled,"switch during export");
+  await pick("command:help");
+  await wait(() => document.querySelector(".chat-error")?.textContent?.includes("current command failed"),"current error");
+  lateExport.resolve(Response.json({error:"previous export failed"},{status:500}));
+  await wait(() => !exportButton().disabled,"release export lock after stale failure");
+  assert.match(get(".chat-error").textContent!,/current command failed \(500\)/);
+  intercept = undefined;
+  await pick("session:"+paletteSource.id);
+  await wait(() => document.querySelector(sourceRow+".active") && !area().disabled,"return after stale export");
+  console.log("PASS · late export failure preserves the other session's error and releases the export lock");
+
+  for (const {roundTrip, newerError} of [
+    {roundTrip:true,newerError:true}, {roundTrip:true,newerError:false}, {roundTrip:false,newerError:true},
+  ]) {
+    const scenario = (roundTrip ? "A → B → A" : "A") + (newerError ? " with new error" : " without error");
+    const pending = Promise.withResolvers<Response>();
+    intercept = url => url === exportPath ? pending.promise : url === "/api/commands/help"
+      ? Promise.resolve(Response.json({error:"newer error"},{status:500})) : undefined;
+    exportButton().click();
+    await wait(() => exportButton().disabled, "pending export: "+scenario);
+    if (roundTrip) {
+      await pick("session:"+targetId);
+      await wait(() => get(".session-item.active").getAttribute("data-session-id") === targetId && !area().disabled,"switch to B");
+      await pick("session:"+paletteSource.id);
+      await wait(() => document.querySelector(sourceRow+".active") && !area().disabled,"switch back to A");
+    }
+    if (newerError) {
+      await pick("command:help");
+      await wait(() => document.querySelector(".chat-error")?.textContent?.includes("newer error"),"newer error in A");
+    }
+    const before = document.querySelector(".chat-error")?.textContent;
+    if (!newerError) assert.equal(before,undefined);
+    pending.resolve(Response.json({error:"stale export"},{status:500}));
+    await wait(() => !exportButton().disabled,"export lock released: "+scenario);
+    assert.equal(document.querySelector(".chat-error")?.textContent,before,scenario);
+    intercept = undefined;
+  }
+  await expectError("newer error");
+  console.log("PASS · export failures expire on A → B → A and on newer errors in A");
+
+  const lockedRun = await request("/api/sessions/"+paletteSource.id+"/run",{
+    method:"POST",body:JSON.stringify({prompt:"palette lock",backendId:"local:harness"}),
+  });
+  try {
+    assert.equal(lockedRun.status,200);
+    await wait(() => workspaceButton().disabled && document.querySelector(sourceRow+" .session-run-dot"),"active run locks cwd");
+    assert.equal(exportButton().disabled,false);
+    await openPalette();
+    assert.equal(item("action:export").disabled,false);
+    assert.match(item("session:"+paletteSource.id).textContent!,/运行中/);
+    for (const [query,id] of [["cli:codex","backend:cli:codex"],["清除预设","preset:"],["agent-a","preset:agent-a"]] as const) {
+      await input(search,query);
+      assert.equal(selected(),item(id));
+      assert.ok(item(id).disabled);
+      assert.match(selected().textContent!,/运行中不可切换/);
+      press(search,"Enter");
+      item(id).click();
+      await Bun.sleep(15);
+      assert.ok(document.querySelector(dialog));
+      assert.equal(preset(),"only-local");
+      assert.equal(patches,palettePatches+2);
+    }
+    await input(search,"");
+    item("session:"+targetId).click();
+    await closedPalette();
+    await wait(() => get(".session-item.active").getAttribute("data-session-id") === targetId && !workspaceButton().disabled,
+      "jump away from running session");
+    assert.ok(app.runManager.isRunning(paletteSource.id));
+    assert.equal(runs.length,paletteRuns);
+  } finally {
+    paletteGate.resolve();
+    await lockedRun.text();
+  }
+  console.log("PASS · live running badge · no Enter/click bypass of backend and preset locks · jump without cancelling");
+
+  await openPalette();
+  await input(search,"agent-");
+  await wait(() => all(".command-palette-item").length === 3,"live preset entries");
+  press(search,"ArrowUp");
+  await wait(() => selected() === item("preset:only-local"),"select last agent");
+  await app.kernel.unmountPlugin("verify:session-presets");
+  await wait(() => all(".command-palette-item").length === 1,"live preset removal");
+  assert.equal(selected(),item("preset:only-local"));
+  press(search,"Escape");
+  await closedPalette();
+  console.log("PASS · palette clamps selection as live plugin removal shrinks the filtered list");
+
+  const tableProvider = await app.kernel.mountPlugin({
+    name: "verify:table",
+    setup(ctx) {
+      ctx.registerBackend({
+        id: "test:b", name: "Offline B", kind: "local", description: "Markdown table",
+        available: () => true,
+        async run(_, emit) {
+          emit({type: "text_delta", text: [
+            "| 默认 | 左 | 中 | 右 |", "| --- | :--- | :---: | ---: |",
+            "| a \\| b | `a | b` | [安全](https://example.org/) | 42 |",
+            "| 短行 | 空 |",
+            "| <script>alert(1)</script> | [危险](javascript:alert(1)) | 中 | 右 | 截断 |",
+            "", "尾随 | 普通段落",
+          ].join("\n")});
+        },
+      });
+    },
+  });
+  assert.equal(tableProvider.status, "loaded");
+  try {
+    await send("/compare local:harness,test:b 表格验收");
+    const reply = lastReply();
+    assert.equal(reply.querySelector(".msg-backend")!.textContent, "plugin:user:slash-commands");
+    const body = reply.querySelector(".msg-body")!;
+    const tables = body.querySelectorAll(".md-table-wrap > table.md-table");
+    assert.equal(tables.length, 2);
+    const [summary, detail] = Array.from(tables);
+    assert.deepEqual(Array.from(summary.querySelectorAll("thead th"), th => th.textContent), ["后端", "状态", "耗时", "Token"]);
+    assert.deepEqual(Array.from(summary.querySelectorAll("tbody td:first-child"), td => td.textContent), ["local:harness", "test:b"]);
+    const headers = detail.querySelectorAll<HTMLElement>("thead th");
+    const rows = detail.querySelectorAll("tbody tr");
+    assert.equal(rows.length, 3);
+    assert.deepEqual(Array.from(headers, th => th.textContent), ["默认", "左", "中", "右"]);
+    for (const cells of [headers, ...Array.from(rows, tr => tr.querySelectorAll<HTMLElement>("td"))]) {
+      assert.equal(cells.length, 4);
+      assert.equal(cells[0]!.hasAttribute("style"), false);
+      assert.deepEqual(Array.from(cells, cell => cell.style.textAlign), ["", "left", "center", "right"]);
+    }
+    assert.equal(rows[0]!.querySelector("td")!.textContent, "a | b");
+    assert.equal(rows[0]!.querySelector("code")!.textContent, "a | b");
+    assert.deepEqual(Array.from(rows[1]!.children, td => td.textContent), ["短行", "空", "", ""]);
+    assert.deepEqual(Array.from(rows[2]!.children, td => td.textContent), ["<script>alert(1)</script>", "危险", "中", "右"]);
+    assert.equal(body.querySelector("script"), null);
+    assert.deepEqual(Array.from(body.querySelectorAll("a"), a => a.getAttribute("href")), ["https://example.org/"]);
+    assert.equal(body.querySelector("p:last-child")!.textContent, "尾随 | 普通段落");
+  } finally {
+    await app.kernel.unmountPlugin("verify:table");
+  }
+  console.log("PASS · /compare summary and aligned Markdown table · literal pipes · safe links · normalized rows");
+} finally {
+  root.unmount();
+  for (const gate of [release, finishAbort, nextTurn, beforeStart, background, queuedTurn, traceResult, traceEnd, firstStatsTurn, secondStatsTurn]) gate.resolve();
+  await app.close();
+}
+
+// Keep all Studio writes and lifecycle changes in an isolated, real app.
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+const pluginDir = await mkdtemp(resolve(tmpdir(), "videcy-studio-"));
+await Bun.write(resolve(pluginDir, "probe.ts"), `export default {
+  name: "user:probe", dependencies: ["core:backends"],
+  setup(ctx) {
+    ctx.registerCommand({name:"probe", description:"probe", run(args) {return "**result " + args + "**";}});
+    for (const slot of ["header","composer","sidebar","inspector"]) {
+      ctx.registerWidget({id:slot,title:"Probe " + slot,slot,render:() => ({
+        badge:ctx.getConfig().badge ?? "LIVE",
+        actions:[{label:"Run " + slot,command:"probe",args:slot}]
+      })});
+    }
+  }
+};`);
+const studio = await createVidecyApp({cwd:process.cwd(),pluginsDir:pluginDir,dbPath:":memory:",watchPlugins:false});
+const actions: string[] = [];
+let configWrites = 0;
+const verifications: Array<{config?: unknown}> = [];
+let holdVerify: Promise<void> | undefined;
+intercept = (url,init) => {
+  if (url.startsWith("/api/commands/")) actions.push(init?.method + " " + url);
+  if (url.endsWith("/config")) configWrites++;
+  if (url === "/api/plugins/verify") {
+    assert.equal(init?.method,"POST");
+    verifications.push(JSON.parse(String(init.body)));
+    const gate = holdVerify;
+    return studio.fetch(new Request("http://localhost" + url,init)).then(async res => {
+      await gate;
+      return res;
+    });
+  }
+  return studio.fetch(new Request("http://localhost" + url,init));
+};
+Object.assign(globalThis, {EventSource: class extends LocalEvents {
+  async listen(path: string) {
+    const response = await fetch(path, {signal:this.controller.signal});
+    this.onopen?.();
+    for await (const chunk of response.body!) {
+      const frame = new TextDecoder().decode(chunk);
+      if (frame.startsWith("data:")) this.onmessage?.({data:frame.slice(5)});
+    }
+  }
+}});
+async function editStudio(selector: string, value: string) {
+  const field = get(selector);
+  const prototype = field.tagName === "INPUT" ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(field, value);
+  field.dispatchEvent(new window.Event("input", {bubbles:true}));
+  await Bun.sleep(15);
+}
+const studioRoot = mount();
+try {
+  const sends = runs.length;
+  await wait(() => document.querySelector(".topbar > .header-widgets .widget-action-btn") &&
+    !get<HTMLButtonElement>(".inspector-toggle").disabled, "header widget");
+  get(".inspector-toggle").click();
+  await wait(() => document.querySelector(".inspector-panel .widget-action-btn"), "inspector action");
+  for (const [slot, selector] of [
+    ["header",".topbar > .header-widgets"], ["composer",".composer-wrap > .composer-widgets"],
+    ["sidebar",".sidebar .widget-slot"], ["inspector",".inspector-panel"],
+  ]) {
+    const button = get(selector + " .widget-actions .widget-action-btn");
+    assert.equal(button.textContent, "Run " + slot);
+    button.click();
+    await wait(() => document.querySelector(".command-output-bar strong")?.textContent === "result " + slot, slot + " output");
+    get(".command-output-bar button").click();
+    await wait(() => !document.querySelector(".command-output-bar"), "close output");
+  }
+  assert.deepEqual(actions,Array(4).fill("POST /api/commands/probe"));
+  assert.equal(runs.length,sends);
+  assert.equal(studio.store.listMessages(studio.store.listSessions()[0]!.id).length,0);
+  console.log("PASS · four widget slots dispatch registered commands · Markdown feedback closes · zero runs");
+
+  get(".tabs button:last-child").click();
+  await wait(() => document.querySelector(".plugin-editor .config-editor"), "load config");
+  const card = (name:string) => all(".plugin-card").find(c => c.querySelector("strong")?.textContent === name)!;
+  const toggle = () => card("user:probe").querySelector<HTMLButtonElement>('[data-action="toggle-plugin"]')!;
+  assert.equal(card("core:backends").querySelector('[data-action="toggle-plugin"]'),null);
+  assert.ok(card("core:backends").textContent?.includes("内置核心"));
+  assert.ok(card("user:probe").textContent?.includes("core:backends"));
+  assert.equal(toggle().textContent,"禁用");
+  toggle().click();
+  await wait(() => card("user:probe")?.matches(".disabled") && card("user:probe").querySelector(".badge-disabled") &&
+    !document.querySelector(".header-widgets") && !toggle().disabled, "disabled");
+  assert.equal(toggle().textContent,"启用");
+  assert.equal(studio.kernel.listCommands().length,0);
+  toggle().click();
+  await wait(() => card("user:probe")?.matches(".loaded") && document.querySelector(".header-widgets") && !toggle().disabled, "enabled");
+  console.log("PASS · core protected · local plugin disables and remounts with dependency metadata");
+
+  const saveConfig = () => get<HTMLButtonElement>('[data-action="save-config"]');
+  for (const invalid of ["{bad","[]","null","123"]) {
+    await editStudio(".config-editor",invalid);
+    saveConfig().click();
+    await wait(() => document.querySelector(".notice-err"),"invalid JSON " + invalid);
+    assert.equal(get<HTMLTextAreaElement>(".config-editor").value,invalid);
+    assert.equal(configWrites,0);
+  }
+  await editStudio(".config-editor",'{"badge":"SAVED"}');
+  saveConfig().click();
+  await wait(() => document.querySelector(".notice-ok") && document.querySelector(".header-widgets .badge")?.textContent === "SAVED", "config applied");
+  assert.equal(configWrites,1);
+  assert.deepEqual(studio.pluginHost.getPluginConfig("user:probe"),{badge:"SAVED"});
+  console.log("PASS · malformed or non-object config stays local · saved JSON updates live widgets");
+
+  const verify = () => get<HTMLButtonElement>('.editor-actions [data-action="verify-plugin"]');
+  const live = studio.kernel.listPlugins();
+  const disk = await Bun.file(resolve(pluginDir,"probe.ts")).text();
+  await editStudio(".config-editor","[]");
+  verify().click();
+  await wait(() => document.querySelector(".notice-err"),"local JSON validation");
+  assert.equal(verifications.length,0);
+  await editStudio(".config-editor",'{"badge":"DRAFT"}');
+  await editStudio(".code-editor",`export default {name:"user:probe", setup(ctx){
+    ctx.registerCommand({name:ctx.getConfig().badge,run:()=>"ok"});
+  }}`);
+  verify().click();
+  await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("DRAFT"),"verify draft config");
+  assert.deepEqual(verifications[0]?.config,{badge:"DRAFT"});
+  assert.deepEqual(studio.pluginHost.getPluginConfig("user:probe"),{badge:"SAVED"});
+  assert.equal(configWrites,1);
+  console.log("PASS · Verify validates JSON locally and runs with unsaved config without persisting it");
+
+  await editStudio(".new-plugin-row input","verify.ts");
+  buttons("+ Draft")[0]!.click();
+  await wait(() => get(".editor-toolbar strong").textContent === "verify.ts","unsaved draft");
+  await editStudio(".code-editor",`export default {name:"user:verify", dependencies:["absent"], setup(ctx){
+    ctx.registerCommand({name:"hello",run:()=>"ok"});
+    ctx.registerPreset({id:"review"});
+    ctx.registerBackend({id:"offline",available:()=>true});
+    ctx.registerWidget({id:"panel"});
+  }}`);
+  verify().click();
+  await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("user:verify"),"verify draft");
+  assert.equal(Object.hasOwn(verifications.at(-1)!,"config"),false);
+  const summary = get(".notice-ok").textContent!;
+  for (const token of ["hello","review","offline","panel","absent","4 disposables","ms"]) assert.ok(summary.includes(token),summary);
+  for (const [code, error] of [
+    ["export default {", /.+/],
+    ['export default {name:"core:x",setup(){}}', /core:/],
+    ['export default {name:"x",setup(){throw Error("draft setup failed")}}', /draft setup failed/],
+  ] as const) {
+    await editStudio(".code-editor",code);
+    const count = verifications.length;
+    verify().click();
+    await wait(() => verifications.length > count && !verify().disabled &&
+      document.querySelector(".notice-err")?.textContent?.match(error),"verify error " + code);
+    assert.match(get(".notice-err").textContent!,/ms/);
+    assert.equal(get<HTMLTextAreaElement>(".code-editor").value,code);
+  }
+  assert.deepEqual(await readdir(pluginDir),["probe.ts"]);
+  assert.equal(await Bun.file(resolve(pluginDir,"probe.ts")).text(),disk);
+  assert.deepEqual(studio.kernel.listPlugins(),live);
+  assert.deepEqual(studio.kernel.listCommands().map(c => c.name),["probe"]);
+  console.log("PASS · Verify reports capabilities, missing deps and failures without changing live plugins or files");
+
+  const pending = Promise.withResolvers<void>();
+  holdVerify = pending.promise;
+  verify().click();
+  await wait(() => verify().disabled && verify().textContent === "Verifying...","verify in flight");
+  get(".file-item").click();
+  await wait(() => get(".editor-toolbar strong").textContent === "probe.ts" && !verify().disabled,"switch while verifying");
+  holdVerify = undefined;
+  verify().click();
+  await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("user:probe"),"verify current file");
+  pending.resolve();
+  await Bun.sleep(30);
+  assert.ok(get(".notice-ok").textContent?.includes("user:probe"));
+  console.log("PASS · late Verify failure cannot replace another file's result");
+
+  const templates = all(".template-select option") as HTMLOptionElement[];
+  assert.deepEqual(templates.map(o=>o.textContent),["自定义命令","智能路由策略","UI 插槽挂件"]);
+  for (const [index, option] of templates.entries()) {
+    choose(".template-select",option.value);
+    const filename = "example-" + index + ".ts";
+    await editStudio(".new-plugin-row input",filename);
+    buttons("+ Draft")[0]!.click();
+    await wait(() => get(".editor-toolbar strong").textContent === filename,"draft " + filename);
+    const code = get<HTMLTextAreaElement>(".code-editor").value;
+    assert.ok(code.includes(["registerCommand","onBeforeRun","registerWidget"][index]!));
+    get(".editor-actions .btn-primary").click();
+    await wait(() => card("user:example-" + index)?.matches(".loaded") && document.querySelector(".notice-ok"),"mount " + filename);
+  }
+  assert.ok(studio.kernel.listCommands().some(c => c.name === "ping"));
+  assert.ok(studio.kernel.hasBeforeRunHooks);
+  assert.ok(studio.kernel.listWidgets().length > 4);
+  assert.equal(runs.length,sends);
+  console.log("PASS · command, routing and widget drafts all hot-load in the temporary plugins directory");
+
+  await editStudio(".config-editor",'{"private":"old draft"}');
+  const oldSource = get<HTMLTextAreaElement>(".code-editor").value;
+  await editStudio(".code-editor",oldSource.replace("user:example-2","user:renamed"));
+  get(".editor-actions .btn-primary").click();
+  await wait(() => card("user:renamed")?.matches(".loaded") &&
+    document.querySelector(".plugin-config-box label")?.textContent?.includes("user:renamed"), "renamed plugin");
+  assert.deepEqual(JSON.parse(get<HTMLTextAreaElement>(".config-editor").value),{});
+  saveConfig().click();
+  await wait(() => configWrites === 2 && !saveConfig().disabled,"save renamed config");
+  assert.deepEqual(studio.pluginHost.getPluginConfig("user:renamed"),{});
+  console.log("PASS · renaming a plugin discards the previous name's unsaved config");
+
+  await studio.pluginHost.deletePlugin("example-0.ts");
+  for (const ext of ["js","mjs","mts"]) {
+    for (const [index,option] of templates.entries()) {
+      choose(".template-select",option.value);
+      const stem = "template-" + ext + "-" + index;
+      const filename = stem + "." + ext;
+      await editStudio(".new-plugin-row input",filename);
+      buttons("+ Draft")[0]!.click();
+      await wait(() => get(".editor-toolbar strong").textContent === filename,filename);
+      const code = get<HTMLTextAreaElement>(".code-editor").value;
+      if (ext === "mts") assert.match(code,/import type/);
+      else assert.doesNotMatch(code,/import type|: VidecyPlugin|satisfies VidecyPlugin/);
+      get(".editor-actions .btn-primary").click();
+      await wait(() => card("user:" + stem)?.matches(".loaded") && document.querySelector(".notice-ok"),"save " + filename);
+      await studio.pluginHost.deletePlugin(filename);
+    }
+  }
+  console.log("PASS · JS, MJS and MTS drafts preserve extension and hot-load all three templates");
+
+  get(".tabs button:first-child").click();
+  await wait(() => document.querySelector(".inspector-panel"),"reopen inspector");
+  await studio.pluginHost.saveAndReloadPlugin("malformed.ts",`export default {
+    name:"malformed",
+    setup(ctx) {
+      for (const slot of ["sidebar","header","composer","inspector"]) {
+        ctx.registerWidget({id:"bad-"+slot,title:"Mixed "+slot,slot,render:() => ({
+          badge:{color:"blue"},markdown:{text:"ignored"},
+          kv:[null,{label:"bad",value:{}},{label:"Good",value:"kept"}],
+          actions:[null,{label:{},command:"probe"},{label:"bad",command:{}},{label:"bad",command:"probe",args:{}},
+                   {label:"Safe",command:"probe",args:"safe"}]
+        })});
+        ctx.registerWidget({id:"invalid-"+slot,title:"Invalid "+slot,slot,render:() => ({
+          badge:[],markdown:123,kv:{},actions:"invalid"
+        })});
+      }
+    }
+  };`);
+  await wait(() => buttons("Safe").length === 4,"healthy rows and actions survive malformed payloads");
+  for (const section of [".sidebar",".header-widgets",".composer-widgets",".inspector-panel"]) {
+    const mixed = all(section + " .widget-card").find(c => c.textContent?.includes("Mixed "))!;
+    assert.equal(mixed.querySelectorAll(".kv-row").length,1);
+    assert.ok(mixed.textContent?.includes("kept"));
+    assert.equal(mixed.querySelectorAll(".widget-action-btn").length,1);
+    assert.equal(mixed.querySelector(".badge, .widget-md"),null);
+  }
+  buttons("Safe")[0]!.click();
+  await wait(() => document.querySelector(".command-output-bar strong")?.textContent === "result safe","healthy action still works");
+  assert.equal(runs.length,sends);
+  console.log("PASS · malformed plugin payloads stay isolated across all slots · valid actions still run");
+} finally {
+  studioRoot.unmount();
+  await studio.close();
+  await rm(pluginDir,{recursive:true,force:true});
+}

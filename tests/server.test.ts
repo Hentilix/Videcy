@@ -1,0 +1,1461 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import { resolve } from "node:path";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { createVidecyApp, type VidecyApp } from "../src/server/app";
+
+describe("Videcy HTTP/SSE App", () => {
+  test("creates session, runs slash command via hot-loaded plugin, and streams local harness SSE", async () => {
+    const app = await createVidecyApp({
+      cwd: process.cwd(),
+      pluginsDir: resolve(process.cwd(), "plugins"),
+      dbPath: ":memory:",
+      watchPlugins: false,
+    });
+
+    try {
+      const healthRes = await app.fetch(new Request("http://localhost/api/health"));
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { ok: boolean; pluginsCount: number };
+      expect(health.ok).toBe(true);
+      expect(health.pluginsCount).toBeGreaterThanOrEqual(4);
+
+      const createRes = await app.fetch(
+        new Request("http://localhost/api/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backendId: "local:harness" }),
+        }),
+      );
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      // 1. Run slash command intercepted by plugins/slash-commands.ts
+      const cmdRes = await app.fetch(
+        new Request(`http://localhost/api/sessions/${session.id}/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: "/help" }),
+        }),
+      );
+      expect(cmdRes.status).toBe(200);
+      const cmdBody = await cmdRes.text();
+      expect(cmdBody).toContain("Mounted Slash Commands");
+      expect(cmdBody).toContain("/plugins");
+
+      // 2. Run normal prompt through local:harness backend with system-prompt plugin active
+      const runRes = await app.fetch(
+        new Request(`http://localhost/api/sessions/${session.id}/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: "Hello Videcy" }),
+        }),
+      );
+      expect(runRes.status).toBe(200);
+      const runBody = await runRes.text();
+      expect(runBody).toContain("[Videcy Local Harness]");
+      expect(runBody).toContain("Hello Videcy");
+
+      // 3. Verify sidebar widget registered by plugins/workspace-widget.ts
+      const widgetRes = await app.fetch(new Request("http://localhost/api/widgets"));
+      const { widgets } = (await widgetRes.json()) as {
+        widgets: Array<{ id: string; slot: string }>;
+      };
+      expect(widgets.some((w) => w.id === "workspace-telemetry" && w.slot === "sidebar")).toBe(
+        true,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+import { isCompletedReply, type RunRequest } from "../src/core/types";
+
+async function fixture() {
+  const app = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
+  });
+  const calls: RunRequest[] = [];
+  await app.kernel.mountPlugin({
+    name: "test:routes",
+    setup(ctx) {
+      for (const id of ["test:a", "test:b"]) {
+        ctx.registerBackend({
+          id, name: id, kind: "local", description: "test", available: () => true,
+          async run(request, emit) {
+            calls.push(request);
+            emit({ type: "text_delta", text: "reply " + request.prompt });
+            emit({ type: "done", finishReason: "stop" });
+          },
+        });
+      }
+      ctx.onBeforeRun(({request}) => {
+        if (request.prompt === "route") request.backendId = "test:b";
+        if (request.prompt === "custom") {
+          request.backendId = "test:b";
+          request.model = "new";
+        }
+      });
+    },
+  });
+  return { app, calls };
+}
+
+function api(app: VidecyApp, path: string, body: unknown, method = "POST") {
+  return app.fetch(new Request("http://localhost/api/sessions/" + path, {
+    method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  }));
+}
+
+test("model belongs to one backend across PATCH, run, hook routing and local commands", async () => {
+  const {app, calls} = await fixture();
+  try {
+    const {id} = app.store.createSession({cwd: "/tmp", backendId: "test:a", model: "old"});
+    await api(app, id, {backendId: "test:b"}, "PATCH");
+    expect(app.store.getSession(id)?.model).toBeUndefined();
+    await api(app, id, {model: "b-model"}, "PATCH");
+    await (await api(app, id + "/run", {prompt:"switch", backendId:"test:a"})).text();
+    expect(calls[0]?.model).toBeUndefined();
+    await api(app, id, {model:"old"}, "PATCH");
+    const starts: string[] = [], ends: string[] = [];
+    app.kernel.on("run:start", e => starts.push(e.backendId));
+    app.kernel.on("run:end", e => ends.push(e.backendId));
+    for (const prompt of ["route","custom","/help"]) {
+      await (await api(app, id + "/run", {prompt})).text();
+    }
+    expect(calls.map(r=>r.model)).toEqual([undefined,undefined,"new"]);
+    expect(starts).toEqual(["test:b","test:b","plugin:user:slash-commands"]);
+    expect(ends).toEqual(starts);
+    const replies = app.store.listMessages(id).filter(m=>m.role==="assistant").slice(1);
+    expect(replies.map(m=>m.backendId)).toEqual(starts);
+    expect(replies.map(m=>m.model)).toEqual([undefined,"new",undefined]);
+    expect(app.store.getSession(id)).toMatchObject({backendId:"test:a", model:"old"});
+  } finally { await app.close(); }
+});
+
+test("branch validates the boundary, runs only on explicit send and carries the prefix into hooks", async () => {
+  const {app,calls} = await fixture();
+  try {
+    const {id} = app.store.createSession({cwd:"/work",backendId:"test:a",model:"custom"});
+    const msg = (content:string,meta?:Record<string,unknown>) =>
+      app.store.appendMessage({sessionId:id,role:"assistant",content,meta}).id;
+    const user = app.store.appendMessage({sessionId:id,role:"user",content:"Q"});
+    const messageId = msg("A");
+    const request = {messageId,backendId:"test:b"};
+    const branch = (body:unknown) => api(app,id+"/branch",body);
+    expect((await api(app,"unknown/branch",request)).status).toBe(404);
+    expect((await branch(null)).status).toBe(400);
+    expect((await branch({...request,backendId:"missing"})).status).toBe(400);
+    expect((await branch({...request,messageId:"missing"})).status).toBe(404);
+    for(const invalid of [user.id,msg("partial",{error:"boom"}),msg("half",{finishReason:"aborted"})]){
+      expect((await branch({...request,messageId:invalid})).status).toBe(400);
+    }
+    expect(app.store.listSessions()).toHaveLength(1);
+    const response = await branch(request);
+    expect(response.status).toBe(201);
+    const {session} = await response.json();
+    expect(calls).toHaveLength(0);
+    expect(session.branch).toEqual({parentId:id,messageId,inheritedCount:2});
+    await app.kernel.mountPlugin({name:"test:review", setup(ctx) {
+      ctx.onBeforeRun(({request})=>{if(request.branch) request.systemPrompt += "BRANCH_ONLY";});
+    }});
+    await (await api(app,session.id+"/run",{prompt:"review"})).text();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.backendId).toBe("test:b");
+    expect(calls[0]?.history.map(m=>m.content)).toEqual(["Q","A"]);
+    expect(calls[0]?.systemPrompt).toContain("BRANCH_ONLY");
+  } finally { await app.close(); }
+});
+
+test("running session rejects concurrent modification and releases on completion", async ()=>{
+  const {app} = await fixture();
+  try {
+    const {id} = app.store.createSession({cwd:"/work",backendId:"local:harness"});
+    const run = await api(app,id+"/run",{prompt:"working"});
+    for (const [suffix,method] of [["/run","POST"],["/branch","POST"],["","PATCH"],["","DELETE"]]) {
+      expect((await api(app,id+suffix,{prompt:"other"},method)).status).toBe(409);
+    }
+    await run.text();
+    expect((await api(app,id,{},"DELETE")).status).toBe(200);
+  } finally { await app.close(); }
+});
+
+test("personal presets apply only on request, reject stale or incompatible selections and clean up", async()=>{
+  const {app,calls} = await fixture();
+  try {
+    const {id} = app.store.createSession({cwd:"/work",backendId:"test:a"});
+    const mount = (instructions:string) => app.kernel.mountPlugin({
+      name:"test:presets",
+      setup(ctx) {
+        ctx.registerPreset({id:"audit", name:"Audit", instructions, backendId:"test:b", model:"special"});
+      },
+    });
+    expect((await mount("first")).status).toBe("loaded");
+    const turn = {prompt:"check",presetId:"audit"};
+    expect((await api(app,id+"/run",turn)).status).toBe(400);
+    expect(app.store.listMessages(id)).toHaveLength(0);
+    await mount("fresh");
+    await (await api(app,id+"/run",{...turn,backendId:"test:b"})).text();
+    expect(calls[0]?.systemPrompt).toContain("fresh");
+    expect(calls[0]?.systemPrompt).not.toContain("first");
+    expect(calls[0]?.model).toBe("special");
+    expect(app.store.getSession(id)?.model).toBeUndefined();
+    expect(app.store.listMessages(id).at(-1)?.meta?.presetId).toBe("audit");
+    await app.kernel.unmountPlugin("test:presets");
+    expect((await api(app,id+"/run",turn)).status).toBe(400);
+    await (await api(app,id+"/run",{prompt:"normal"})).text();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.model).toBeUndefined();
+    expect(calls[1]?.systemPrompt).not.toContain("fresh");
+  } finally {await app.close();}
+});
+
+async function controlledRuns() {
+  const { app, calls } = await fixture();
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<RunRequest>();
+  await app.kernel.mountPlugin({
+    name: "test:controlled",
+    setup(ctx) {
+      ctx.registerBackend({
+        id: "controlled", name: "Controlled", kind: "local", description: "", available: () => true,
+        async run(req, emit) {
+          emit({ type: "thinking_delta", text: "1" });
+          emit({ type: "thinking_delta", text: "2" });
+          emit({ type: "tool_call", id:"a", name:"read", input:"file" });
+          emit({ type: "tool_result", id:"a", name:"read", output:"contents" });
+          emit({ type: "usage", inputTokens:10, outputTokens:1, cachedInputTokens:2, costUsd:0.5, contextTokens:10, contextWindow:64 });
+          emit({ type: "tool_call", id:"b", name:"write", input:"file" });
+          emit({ type: "tool_result", id:"b", name:"write", output:"denied", isError:true });
+          emit({ type: "usage", inputTokens:15, outputTokens:2, cachedInputTokens:4, costUsd:0.25, contextTokens:15, contextWindow:128 });
+          emit({ type: "text_delta", text: req.prompt });
+          emit({ type: "text_delta", text: "!" });
+          started.resolve(req);
+          if (!req.signal.aborted) {
+            await Promise.race([release.promise, new Promise<void>(resolve =>
+              req.signal.addEventListener("abort", () => resolve(), { once: true }))]);
+          }
+          if (!req.signal.aborted) emit({ type: "text_delta", text: " finished" });
+          emit({ type: "done", finishReason: req.signal.aborted ? "aborted" : "stop" });
+        },
+      });
+    },
+  });
+  const create = () => app.store.createSession({ cwd: "/work", backendId: "controlled" }).id;
+  const id = create();
+  const get = (path: string, signal?: AbortSignal) =>
+    app.fetch(new Request("http://localhost/api/" + path, { signal }));
+  const run = (prompt: string, extra = {}) => api(app, id + "/run", { prompt, ...extra });
+  const enqueue = (prompt: string, extra = {}) => run(prompt, { enqueue: true, backendId: "test:a", ...extra });
+  return { app, calls, release, started: started.promise, create, id, get, run, enqueue };
+}
+
+function frames(text: string) {
+  return text.split("\n").filter(line => line.startsWith("data:")).map(line => JSON.parse(line.slice(5)));
+}
+
+test("running session locks only itself while another session runs and is deleted", async () => {
+  const { app, id, run, started, get, release } = await controlledRuns();
+  try {
+    const a = await run("blocked");
+    await started;
+    const created = await app.fetch(new Request("http://localhost/api/sessions", {
+      method: "POST", body: JSON.stringify({ backendId: "test:a" }),
+    }));
+    expect(created.status).toBe(201);
+    const b = (await created.json()).session.id;
+    for (const [suffix, method] of [["/run", "POST"], ["/branch", "POST"], ["", "PATCH"], ["", "DELETE"]]) {
+      expect((await api(app, id + suffix, { prompt: "other" }, method)).status).toBe(409);
+    }
+    const other = await api(app, b + "/run", { prompt: "parallel" });
+    expect(other.status).toBe(200);
+    expect(await other.text()).not.toContain("blocked");
+    expect(app.store.listMessages(b).map(m => m.content)).toEqual(["parallel", "reply parallel"]);
+    expect((await api(app, b, { title: "done" }, "PATCH")).status).toBe(200);
+    expect((await api(app, b, {}, "DELETE")).status).toBe(200);
+    const snapshot = await get("runs");
+    expect(snapshot.status).toBe(200);
+    expect((await snapshot.json()).runs.map((r: {sessionId: string}) => r.sessionId)).toEqual([id]);
+    release.resolve();
+    expect(await a.text()).not.toContain("parallel");
+    expect(await (await get("runs")).json()).toEqual({ runs: [] });
+  } finally { await app.close(); }
+});
+
+test("detached POST and GET leave execution alive, replay merges deltas before live frames", async () => {
+  const { app, id, started, get, release } = await controlledRuns();
+  try {
+    const postSignal = new AbortController();
+    const res = await app.fetch(new Request("http://localhost/api/sessions/" + id + "/run", {
+      method: "POST", body: JSON.stringify({ prompt: "hello", enqueue: true }), signal: postSignal.signal,
+    }));
+    expect(res.status).toBe(200);
+    const req = await started;
+    const runId = res.headers.get("X-Videcy-Run-Id");
+    expect(runId).toBeTruthy();
+    await res.body!.cancel();
+    postSignal.abort();
+    const path = "sessions/" + id + "/stream";
+    await (await get(path)).body!.cancel();
+    const disconnect = new AbortController();
+    const detached = await get(path, disconnect.signal);
+    disconnect.abort();
+    await detached.text();
+    expect(req.signal.aborted).toBe(false);
+    const stream = await get(path);
+    expect(stream.headers.get("X-Videcy-Run-Id")).toBe(runId);
+    const reader = stream.body!.getReader();
+    const read = async () => frames(new TextDecoder().decode((await reader.read()).value))[0];
+    expect((await read()).type).toBe("user_message");
+    expect((await read()).type).toBe("source");
+    expect(await read()).toEqual({ type: "thinking_delta", text: "12" });
+    for (const id of ["a","b"]) {
+      expect(await read()).toMatchObject({type:"tool_call", id, input:"file"});
+      expect(await read()).toMatchObject({type:"tool_result", id, output:id==="a"?"contents":"denied"});
+      expect(await read()).toMatchObject({type:"usage", contextTokens:id==="a"?10:15});
+    }
+    expect(await read()).toEqual({ type: "text_delta", text: "hello!" });
+    release.resolve();
+    expect(await read()).toEqual({ type: "text_delta", text: " finished" });
+    expect((await read()).type).toBe("done");
+    const reply = (await read()).message;
+    expect(reply.content).toBe("hello! finished");
+    expect(reply.meta).toMatchObject({thinking:"12", durationMs:expect.any(Number),
+      toolCalls:[{id:"a",status:"ok",output:"contents"},{id:"b",status:"error",output:"denied",isError:true}],
+      usage:{inputTokens:25, outputTokens:3, cachedInputTokens:6, costUsd:0.75, contextTokens:15, contextWindow:128}});
+    expect(app.store.listMessages(id).at(-1)).toEqual(reply);
+    expect((await reader.read()).done).toBe(true);
+    expect((await get(path)).status).toBe(204);
+    expect((await get("sessions/missing/stream")).status).toBe(404);
+  } finally { await app.close(); }
+});
+
+test("explicit cancel preserves partial reply and optionally clears waiting turns", async () => {
+  for (const clearQueue of [false, true]) {
+    const { app, id, run, started, enqueue, calls } = await controlledRuns();
+    try {
+      const res = await run("partial");
+      const req = await started;
+      expect((await enqueue("later")).status).toBe(202);
+      const cancel = (body?: unknown) => api(app, id + "/cancel", body);
+      expect(await (await cancel({ clearQueue })).json()).toEqual({
+        ok: true, cancelled: true, runId: res.headers.get("X-Videcy-Run-Id"), clearedQueueCount: Number(clearQueue),
+      });
+      expect(req.signal.aborted).toBe(true);
+      await res.text();
+      const next = app.runManager.subscribe(id);
+      if (next.kind === "stream") await new Response(next.stream).text();
+      expect(app.store.listMessages(id)[1]?.meta?.finishReason).toBe("aborted");
+      expect(calls.map(r => r.prompt)).toEqual(clearQueue ? [] : ["later"]);
+      expect(await (await cancel()).json()).toEqual({ ok: true, cancelled: false, clearedQueueCount: 0 });
+      expect((await api(app, "missing/cancel", {})).status).toBe(404);
+    } finally { await app.close(); }
+  }
+});
+
+test("FIFO revalidates unloaded presets, removes one item and reads history at execution", async () => {
+  const { app, id, run, started, enqueue, calls, get, release } = await controlledRuns();
+  const events = await get("events");
+  try {
+    await app.kernel.mountPlugin({ name: "temporary", setup(ctx) {
+      ctx.registerPreset({ id: "temp", name: "temp", instructions: "" });
+    } });
+    const first = await run("first");
+    await started;
+    for (const bad of [{ prompt: " " }, { backendId: "missing" }, { presetId: "missing" }]) {
+      expect((await enqueue("bad", bad)).status).toBe(400);
+    }
+    const removed = await enqueue("drop");
+    expect(removed.status).toBe(202);
+    const { item } = await removed.json();
+    await enqueue("stale", { presetId: "temp" });
+    await enqueue("second");
+    await enqueue("third");
+    const remove = () => api(app, id + "/queue/" + item.id, undefined, "DELETE");
+    expect((await (await remove()).json()).removedId).toBe(item.id);
+    expect((await remove()).status).toBe(404);
+    expect(app.store.getSession(id)?.backendId).toBe("controlled");
+    expect(app.store.listMessages(id).map(m => m.content)).toEqual(["first"]);
+    await app.kernel.unmountPlugin("temporary");
+    const complete = Promise.withResolvers<void>();
+    const lastAtEnd: string[] = [];
+    app.runManager.on("run:end", () => {
+      lastAtEnd.push(app.store.listMessages(id).at(-1)!.content);
+      if (calls.length === 2) complete.resolve();
+    });
+    release.resolve();
+    await first.text();
+    await complete.promise;
+    expect(lastAtEnd).toEqual(["first! finished", "first! finished", "reply second", "reply third"]);
+    expect(calls.map(r => r.prompt)).toEqual(["second", "third"]);
+    expect(calls[1]!.history.map(m => m.content)).toEqual(["first", "first! finished", "second", "reply second"]);
+    expect(app.runManager.listRuns()).toEqual([]);
+  } finally { await app.close(); }
+  const log = frames(await events.text());
+  const ends = log.filter(e => e.event === "run:end");
+  expect(ends).toHaveLength(4);
+  expect(ends[1].payload.error).toContain("预设");
+  expect(log.filter(e => e.event === "run:start")).toHaveLength(4);
+  expect(log.filter(e => e.event === "queue:updated").map(e => e.payload.queue.length)).toEqual([1, 2, 3, 4, 3, 2, 1, 0]);
+});
+
+test("close aborts concurrent sessions, discards queues and closes every stream", async () => {
+  const { app, id, run, create, get, enqueue, calls } = await controlledRuns();
+  const intervals = spyOn(globalThis, "setInterval");
+  const events = await get("events");
+  const heartbeat = intervals.mock.results[0]!.value as ReturnType<typeof setInterval>;
+  intervals.mockRestore();
+  expect(heartbeat.hasRef()).toBe(true);
+  const first = await run("first");
+  const second = await api(app, create() + "/run", { prompt: "second" });
+  const replay = await get("sessions/" + id + "/stream");
+  const queued = await enqueue("never");
+  const aborted: string[] = [];
+  app.runManager.on("run:end", e => { if (e.aborted) aborted.push(e.runId); });
+  await app.close();
+  expect(queued.status).toBe(202);
+  expect(calls).toHaveLength(0);
+  expect(app.runManager.listRuns()).toEqual([]);
+  for (const response of [first, second, replay]) expect(await response.text()).toContain('"finishReason":"aborted"');
+  expect(aborted.sort()).toEqual([first, second].map(res => res.headers.get("X-Videcy-Run-Id")!).sort());
+  const log = frames(await events.text());
+  expect(log.filter(e => e.event === "run:start")).toHaveLength(2);
+  expect(heartbeat.hasRef()).toBe(false);
+  expect(log.filter(e => e.event === "queue:updated").map(e => e.payload.queue.length)).toEqual([1, 0]);
+  expect(log.filter(e => e.event === "run:end" && e.payload.aborted).map(e => e.payload.runId).sort()).toEqual(aborted);
+}, 2000);
+
+test("run:end reentrant submit stays behind the existing FIFO without overlap", async () => {
+  const { app, id, run, enqueue, started, release, calls } = await controlledRuns();
+  const done = Promise.withResolvers<void>();
+  try {
+    const first = await run("first");
+    await started;
+    expect((await enqueue("second")).status).toBe(202);
+    let submitted: string | undefined;
+    const handoff: unknown[] = [];
+    const inspect = () => {
+      const manager = app.runManager;
+      const subscription = manager.subscribe(id);
+      const cancellation = manager.cancel(id);
+      handoff.push([subscription.kind, cancellation.kind === "ok" && cancellation.cancelled,
+        manager.getSessionRun(id)?.activeRun, manager.listRuns().some(r => r.activeRun !== null)]);
+    };
+    app.runManager.on("queue:updated", ({ queue }) => {
+      if (queue.length === 1) inspect();
+    });
+    const order: string[] = [];
+    app.runManager.on("run:end", () => {
+      order.push("end");
+      if (order.length === 1) {
+        inspect();
+        submitted = app.runManager.submit({
+          sessionId: id, backendId: "test:a", prompt: "third", enqueue: true,
+        }).kind;
+      }
+      if (order.length === 5) done.resolve();
+    });
+    app.runManager.on("run:start", () => order.push("start"));
+    release.resolve();
+    await first.text();
+    await done.promise;
+    expect(submitted).toBe("queued");
+    expect(handoff).toEqual([["idle", false, null, false], ["idle", false, null, false]]);
+    expect(order).toEqual(["end", "start", "end", "start", "end"]);
+    expect(calls.map(r => r.prompt)).toEqual(["second", "third"]);
+    expect(calls[1]!.history.at(-1)?.content).toBe("reply second");
+    expect(app.runManager.isRunning(id)).toBe(false);
+  } finally { await app.close(); }
+});
+
+test("cancel or close during beforeRun never invokes the backend", async () => {
+  for (const close of [false, true]) {
+    const { app, calls } = await fixture();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { id } = app.store.createSession({ backendId: "test:a", cwd: "/tmp" });
+    await app.kernel.mountPlugin({ name: "slow", setup(ctx) {
+      ctx.onBeforeRun(async () => { entered.resolve(); await resume.promise; });
+    } });
+    const response = await api(app, id + "/run", { prompt: "cancel in hook" });
+    await entered.promise;
+    const closing = close ? app.close() : undefined;
+    if (!close) await api(app, id + "/cancel", {});
+    resume.resolve();
+    const log = frames(await response.text());
+    await (closing ?? app.close());
+    expect(calls).toHaveLength(0);
+    expect(log.at(-1)).toEqual({ type: "done", finishReason: "aborted" });
+  }
+}, 2000);
+
+test("pre-aborted CLI calls finish without starting either executable", async () => {
+  const { app } = await fixture();
+  try {
+    for (const backendId of ["cli:codex", "cli:agy"]) {
+      const log: unknown[] = [];
+      await app.kernel.getBackend(backendId)!.run({
+        sessionId: "aborted", backendId, prompt: "unused", systemPrompt: "", history: [],
+        cwd: "/nonexistent/" + crypto.randomUUID(), signal: AbortSignal.abort(),
+      }, event => log.push(event));
+      expect(log.at(-1)).toEqual({ type: "done", finishReason: "aborted" });
+    }
+  } finally { await app.close(); }
+});
+
+test("closing rejects new event streams and requests whose bodies arrive after disposal", async () => {
+  const { app, get, id } = await controlledRuns();
+  const gate = Promise.withResolvers<void>();
+  const requests = [["sessions", "POST"], ["sessions/" + id, "PATCH"], ["sessions/" + id + "/branch", "POST"],
+    ["sessions/" + id + "/run", "POST"], ["sessions/" + id + "/cancel", "POST"]];
+  const delayed = Promise.allSettled(requests.map(([path, method]) =>
+    app.fetch(new Request("http://localhost/api/" + path, {
+      method,
+      body: new ReadableStream({
+        async start(controller) {
+          await gate.promise;
+          controller.enqueue(new TextEncoder().encode("{}"));
+          controller.close();
+        },
+      }),
+    }))));
+  const closing = app.close();
+  const incoming = await get("events");
+  await closing;
+  gate.resolve();
+  const results = await delayed;
+  expect(incoming.status).toBe(503);
+  expect((await get("events")).status).toBe(503);
+  expect((await get("sessions")).status).toBe(503);
+  expect(results.map(r => r.status === "fulfilled" ? r.value.status : r.reason)).toEqual([503, 503, 503, 503, 503]);
+});
+
+test("throwing listeners cannot strand a run, prevent FIFO advancement or hang close", async () => {
+  const { app, run, enqueue, started, release, calls } = await controlledRuns();
+  const events: string[] = [];
+  const complete = Promise.withResolvers<void>();
+  for (const name of ["run:start", "run:end", "queue:updated"] as const) {
+    app.runManager.on(name, () => { throw new Error("injected listener failure"); });
+    app.runManager.on(name, () => {
+      events.push(name);
+      if (name === "run:end" && calls.length === 1) complete.resolve();
+    });
+  }
+  const first = await run("first");
+  await started;
+  expect((await enqueue("second")).status).toBe(202);
+  release.resolve();
+  await first.text();
+  await complete.promise;
+  await app.close();
+  expect(events).toEqual(["run:start", "queue:updated", "run:end", "queue:updated", "run:start", "run:end"]);
+  expect(app.runManager.listRuns()).toEqual([]);
+}, 2000);
+
+test("thousands of consecutive invalidated queue entries drain without stack growth", async () => {
+  const { app, id, run, started, release, calls } = await controlledRuns();
+  const count = 10000;
+  try {
+    await app.kernel.mountPlugin({ name: "temporary", setup(ctx) {
+      ctx.registerPreset({ id: "evicted", name: "evicted", instructions: "" });
+    } });
+    const first = await run("first");
+    await started;
+    const enqueue = (prompt: string, presetId?: string) => app.runManager.submit({
+      sessionId: id, prompt, backendId: "test:a", presetId, enqueue: true,
+    });
+    for (let i = 0; i < count; i++) expect(enqueue("stale", "evicted").kind).toBe("queued");
+    expect(enqueue("last").kind).toBe("queued");
+    await app.kernel.unmountPlugin("temporary");
+    const drained = Promise.withResolvers<void>();
+    let rejected = 0;
+    app.runManager.on("run:end", event => {
+      if (event.error?.includes("预设")) rejected++;
+      if (calls.length) drained.resolve();
+    });
+    release.resolve();
+    await first.text();
+    await drained.promise;
+    expect(rejected).toBe(count);
+    expect(calls.map(call => call.prompt)).toEqual(["last"]);
+    expect(app.store.listMessages(id).map(m => m.content)).toEqual(["first", "first! finished", "last", "reply last"]);
+    expect(app.runManager.listRuns()).toEqual([]);
+  } finally { await app.close(); }
+}, 45000);
+
+test("aborted trace-only turns persist without becoming branch points, usage alone never creates a reply", async () => {
+  const {app} = await fixture();
+  try {
+    await app.kernel.mountPlugin({name:"partial", setup(ctx) {
+      ctx.registerBackend({id:"partial", name:"partial", kind:"local", description:"", available:()=>true,
+        async run(req,emit) {
+          if (req.prompt==="think") emit({type:"thinking_delta",text:"partial"});
+          if (req.prompt==="tool") emit({type:"tool_call",id:"t",name:"read",input:"file"});
+          emit({type:"usage",inputTokens:-1,costUsd:Infinity,outputTokens:NaN});
+          app.runManager.cancel(req.sessionId);
+        },
+      });
+    }});
+    const {id} = app.store.createSession({backendId:"partial", cwd:"/tmp"});
+    for (const prompt of ["think","tool","empty"]) await (await api(app,id+"/run",{prompt})).text();
+    const replies = app.store.listMessages(id).filter(m=>m.role==="assistant");
+    expect(replies).toHaveLength(2);
+    expect(replies[0]!.meta?.thinking).toBe("partial");
+    expect(replies[1]!.meta?.toolCalls).toEqual([{id:"t",name:"read",input:"file",status:"running"}]);
+    for (const reply of replies) {
+      expect(reply.content).toBe("");
+      expect(reply.meta?.usage).toBeUndefined();
+      expect(reply.meta?.finishReason).toBe("aborted");
+      expect(isCompletedReply(reply)).toBe(false);
+      expect(app.store.branchSession(id,reply.id,"partial")).toBe("invalid");
+    }
+  } finally { await app.close(); }
+});
+
+test("stats deduplicate inherited replies and context reads compatible presets without running hooks", async () => {
+  const {app,id,get,run,release} = await controlledRuns();
+  const path = "sessions/"+id+"/context";
+  try {
+    expect((await get("sessions/unknown/context")).status).toBe(404);
+    expect(await (await get("stats")).json()).toMatchObject({totals:{replies:0,inputTokens:0},byBackend:[]});
+    release.resolve();
+    await (await run("real")).text();
+    let invoked = false;
+    await app.kernel.mountPlugin({name:"read-only", setup(ctx) {
+      ctx.registerPreset({id:"中文", name:"test",instructions:"你好",backendId:"controlled"});
+      ctx.onBeforeRun(()=>{invoked=true;});
+    }});
+    const last = app.store.listMessages(id).at(-1)!;
+    const child = app.store.branchSession(id,last.id,"cli:codex");
+    if (typeof child==="string") throw new Error(child);
+    for (let i=0;i<10;i++) app.store.appendMessage({sessionId:child.id, role:"user",content:"abcd"});
+    const stats = await get("stats");
+    expect(stats.status).toBe(200);
+    expect(await stats.json()).toMatchObject({totals:{replies:1, inputTokens:25, outputTokens:3},
+      byBackend:[{backendId:"controlled", cachedInputTokens:6,costUsd:0.75}]});
+    const res = await get(path+"?presetId=中文");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({systemPromptChars:2,systemPromptEstimatedTokens:3,hasBeforeRunHooks:true,
+      lastContextAnchor:{contextTokens:15,contextWindow:128, projectedContextTokens:15},sessionTotals:{inputTokens:25}});
+    const branch = await (await get("sessions/"+child.id+"/context?presetId=中文")).json();
+    expect(branch).toMatchObject({systemPromptChars:0,sessionTotals:{replies:0,inputTokens:0},
+      lastContextAnchor:{deltaEstimatedTokensSinceAnchor:10, projectedContextTokens:25}});
+    expect(branch.messages.map((m:{included:boolean})=>m.included)).toEqual([false,false,...Array(10).fill(true)]);
+    expect(invoked).toBe(false);
+  } finally { await app.close(); }
+  expect((await get(path)).status).toBe(503);
+  expect((await get("stats")).status).toBe(503);
+});
+
+test("afterRun mutations cannot change persisted tools or billing", async () => {
+  const {app, id, run, release, get} = await controlledRuns();
+  let mutated = false;
+  try {
+    await app.kernel.mountPlugin({name:"mutating-hook", setup(ctx) {
+      ctx.onAfterRun(({usage, toolCalls}) => {
+        usage!.inputTokens = 999;
+        toolCalls![0]!.output = "changed";
+        toolCalls!.pop();
+        mutated = true;
+      });
+    }});
+    release.resolve();
+    const events = frames(await (await run("test hook")).text());
+    expect(mutated).toBe(true);
+    const meta = app.store.listMessages(id).at(-1)!.meta!;
+    expect(meta.usage?.inputTokens).toBe(25);
+    expect(meta.toolCalls).toHaveLength(2);
+    expect(meta.toolCalls![0]!.output).toBe("contents");
+    expect(events.at(-1).message.meta).toEqual(meta);
+    expect((await (await get("stats")).json()).totals.inputTokens).toBe(25);
+  } finally { await app.close(); }
+});
+
+test("tool input snapshot matches live SSE, replay and disk after provider and hook edits", async () => {
+  const {app} = await fixture();
+  const ready = Promise.withResolvers<void>();
+  const emitCall = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const input = {files:[{path:"initial"}]};
+  try {
+    await app.kernel.mountPlugin({name:"tool-input", setup(ctx) {
+      ctx.registerBackend({
+        id:"tools", name:"tools", description:"", kind:"local", available:()=>true,
+        async run(_, emit) {
+          await emitCall.promise;
+          emit({type:"tool_call", id:"t", name:"read", input});
+          input.files[0]!.path = "provider edit";
+          ready.resolve();
+          await finish.promise;
+          emit({type:"tool_result", id:"t", name:"read", output:"done"});
+          emit({type:"done", finishReason:"stop"});
+        },
+      });
+      ctx.onAfterRun(({toolCalls}) => {
+        (toolCalls![0]!.input as typeof input).files[0]!.path = "hook edit";
+      });
+    }});
+    const {id} = app.store.createSession({cwd:"/tmp",backendId:"tools"});
+    const live = await api(app,id+"/run",{prompt:"read"});
+    emitCall.resolve();
+    await ready.promise;
+    const replay = await app.fetch(new Request("http://localhost/api/sessions/"+id+"/stream"));
+    finish.resolve();
+    const expected = {files:[{path:"initial"}]};
+    const streams = [frames(await live.text()), frames(await replay.text())];
+    for (const events of streams) expect(events.find(e=>e.type==="tool_call").input).toEqual(expected);
+    for (const events of streams) expect(events.at(-1).message.meta.toolCalls[0].input).toEqual(expected);
+    expect(app.store.listMessages(id).at(-1)!.meta?.toolCalls![0]!.input).toEqual(expected);
+    expect(input.files[0]!.path).toBe("provider edit");
+  } finally {
+    emitCall.resolve();
+    finish.resolve();
+    await app.close();
+  }
+});
+
+test("corrupt and non-object metadata preserve history and context without rewriting SQLite", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "videcy-meta-"));
+  const dbPath = resolve(dir, "store.db");
+  const app = await createVidecyApp({cwd:process.cwd(), pluginsDir:resolve("plugins"), watchPlugins:false, dbPath});
+  const db = new Database(dbPath);
+  try {
+    const {id} = app.store.createSession({cwd:"/tmp",backendId:"local:harness"});
+    const invalid = ["{", "null", "[]", "42", "false", '"text"'];
+    for (const raw of invalid) {
+      const reply = app.store.appendMessage({sessionId:id, role:"assistant", content:"body "+raw});
+      db.query("UPDATE messages SET meta_json=? WHERE id=?").run(raw,reply.id);
+    }
+    const get = (route:string) => app.fetch(new Request("http://localhost/api/sessions/"+id+"/"+route));
+    const context = await get("context");
+    expect(context.status).toBe(200);
+    const snapshot = await context.json();
+    expect(snapshot.lastContextAnchor).toBeNull();
+    expect(snapshot.sessionTotals.replies).toBe(invalid.length);
+    expect(snapshot.messages.map((m:{preview:string})=>m.preview)).toEqual(invalid.map(s=>"body "+s));
+    const history = app.store.listMessages(id);
+    expect(history.map(m=>m.content)).toEqual(invalid.map(s=>"body "+s));
+    for (const m of history) expect(m.meta).toBeUndefined();
+    expect((await (await get("messages")).json()).messages).toEqual(history);
+    const legacy = app.store.appendMessage({sessionId:id,role:"assistant",content:"legacy body"});
+    const malformed = JSON.stringify({thinking:{},toolCalls:[null,{status:"bad"}],usage:{inputTokens:{},outputTokens:7}});
+    db.query("UPDATE messages SET meta_json=? WHERE id=?").run(malformed,legacy.id);
+    const exported = await get("export");
+    expect(exported.status).toBe(200);
+    const text = await exported.text();
+    for (const raw of invalid) expect(text).toContain("body "+raw);
+    expect(text).toContain("legacy body");
+    expect(text).toContain("输出 7 Token");
+    expect(text).not.toContain("<details>");
+    invalid.push(malformed);
+    expect(db.query("SELECT meta_json FROM messages ORDER BY rowid").values()).toEqual(invalid.map(s=>[s]));
+  } finally {
+    db.close();
+    await app.close();
+    rmSync(dir,{recursive:true});
+  }
+});
+
+test("non-JSON tool inputs preserve live SSE, replay, final text and persisted usage", async () => {
+  const {app} = await fixture();
+  const start = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  try {
+    await app.kernel.mountPlugin({name:"json-tools", setup(ctx) {
+      ctx.registerBackend({
+        id:"json-tools", name:"JSON tools", kind:"local", description:"", available:()=>true,
+        async run(_, emit) {
+          await start.promise;
+          const shared = {n:9007199254740993n};
+          const input: Record<string,unknown> = {left:shared, right:shared, skip:()=>1, symbol:Symbol("s"),
+            array:[undefined, Symbol("a"), 5n]};
+          input.self = input;
+          try {
+            emit({type:"tool_call", id:"mixed", name:"inspect", input});
+            emit({type:"tool_call", id:"big", name:"inspect", input:123n});
+            emit({type:"tool_call", id:"fn", name:"inspect", input:()=>1});
+          } finally { sent.resolve(); }
+          shared.n = 8n;
+          await finish.promise;
+          emit({type:"usage", inputTokens:13});
+          emit({type:"text_delta", text:"still here"});
+          emit({type:"done", finishReason:"stop"});
+        },
+      });
+    }});
+    const {id} = app.store.createSession({cwd:"/tmp",backendId:"json-tools"});
+    const live = await api(app,id+"/run",{prompt:"inspect"});
+    start.resolve();
+    await sent.promise;
+    const replay = await app.fetch(new Request("http://localhost/api/sessions/"+id+"/stream"));
+    finish.resolve();
+    const expected = [
+      {left:{n:"9007199254740993"},right:{n:"9007199254740993"},array:[null,null,"5"],self:"[Circular]"},
+      "123", null,
+    ];
+    for (const response of [live, replay]) {
+      const events = frames(await response.text());
+      expect(events.filter(e=>e.type==="error")).toEqual([]);
+      expect(events.filter(e=>e.type==="tool_call").map(e=>e.input)).toEqual(expected);
+      expect(events.at(-1).message.content).toBe("still here");
+      expect(events.at(-1).message.meta.toolCalls.map((tool:{input:unknown})=>tool.input)).toEqual(expected);
+    }
+    const reply = app.store.listMessages(id).at(-1)!;
+    expect(reply.content).toBe("still here");
+    expect(reply.meta?.toolCalls?.map(tool=>tool.input)).toEqual(expected);
+    expect(app.store.getUsageStats().totals.inputTokens).toBe(13);
+  } finally {
+    start.resolve();
+    finish.resolve();
+    await app.close();
+  }
+});
+
+test("session organization validates POST/PATCH and filters sessions independently of the group list", async () => {
+  const { app, get, id, started, run, release } = await controlledRuns();
+  const post = (body: unknown) => app.fetch(new Request("http://localhost/api/sessions", {
+    method:"POST", body:JSON.stringify(body),
+  }));
+  const patch = (body: unknown) => api(app,id,body,"PATCH");
+  const list = async (query = "") => {
+    const res = await get("sessions"+query);
+    expect(res.status).toBe(200);
+    const {sessions,groups} = await res.json();
+    return {ids:sessions.map((s:{id:string})=>s.id),groups};
+  };
+  try {
+    const malformed = await app.fetch(new Request("http://localhost/api/sessions", {method:"POST",body:'{"cwd":'}));
+    expect(malformed.status).toBe(400);
+    for (const body of [{cwd:" "},{cwd:false},{cwd:null},{cwd:"package.json"},{cwd:"./missing-folder"},{groupName:5}]) {
+      expect((await post(body)).status).toBe(400);
+      expect((await patch(body)).status).toBe(400);
+    }
+    for (const body of [{title:" "},{title:1},{archived:1},{archived:null}]) {
+      expect((await patch(body)).status).toBe(400);
+    }
+    expect((await api(app,"missing",{title:""},"PATCH")).status).toBe(404);
+    expect((await get("sessions?archived=")).status).toBe(400);
+    expect((await get("sessions?archived=maybe")).status).toBe(400);
+    const created = await post({cwd:" ./tests ",groupName:" Beta "});
+    expect(created.status).toBe(201);
+    const other = (await created.json()).session;
+    expect(other).toMatchObject({cwd:resolve("tests"),groupName:"Beta"});
+    expect((await patch({title:"  Task_25%  ",groupName:" Alpha ",cwd:" src/../plugins "})).status).toBe(200);
+    expect(app.store.getSession(id)).toMatchObject({title:"Task_25%",groupName:"Alpha",cwd:resolve("plugins")});
+    for (const q of ["task","_","%","ALPHA","/PLUGINS"]) {
+      expect(await list("?q="+encodeURIComponent(q))).toEqual({ids:[id],groups:["Alpha","Beta"]});
+    }
+    expect(await list("?group=Beta")).toEqual({ids:[other.id],groups:["Alpha","Beta"]});
+    expect(await list("?group=Be")).toEqual({ids:[],groups:["Alpha","Beta"]});
+    expect(await list("?group=%20Beta")).toEqual({ids:[],groups:["Alpha","Beta"]});
+    const archived = (await (await patch({archived:true})).json()).session;
+    expect(archived.archivedAt).toBeNumber();
+    expect((await (await patch({archived:true})).json()).session.archivedAt).toBe(archived.archivedAt);
+    expect(await list()).toEqual({ids:[other.id],groups:["Beta"]});
+    expect(await list("?archived=archived")).toEqual({ids:[id],groups:["Alpha"]});
+    const all = await list("?archived=all");
+    expect(all.ids.sort()).toEqual([id,other.id].sort());
+    expect(all.groups).toEqual(["Alpha","Beta"]);
+    for (const groupName of [null,""]) {
+      await patch({groupName:"new"});
+      const result = (await (await patch({archived:false,groupName})).json()).session;
+      expect(result.groupName).toBeUndefined();
+      expect(result.archivedAt).toBeUndefined();
+    }
+    const response = await run("lock");
+    expect((await started).cwd).toBe(resolve("plugins"));
+    for (const body of [{archived:true},{title:"new"},{groupName:"x"},{cwd:"."},{cwd:""}]) {
+      expect((await patch(body)).status).toBe(409);
+    }
+    release.resolve();
+    await response.text();
+    expect((await patch({cwd:"."})).status).toBe(200);
+  } finally { await app.close(); }
+});
+
+test("PATCH rejects busy or missing sessions without reading a slow body, then rechecks locks after reading", async () => {
+  const {app, id, run, started, release} = await controlledRuns();
+  const gate = Promise.withResolvers<void>();
+  function slowPatch(target: string) {
+    const req = new Request("http://localhost/api/sessions/" + target, {
+      method: "PATCH",
+      body: new ReadableStream({
+        async start(controller) {
+          await gate.promise;
+          controller.enqueue(new TextEncoder().encode('{"title":"changed"}'));
+          controller.close();
+        },
+      }),
+    });
+    return {req, response:app.fetch(req)};
+  }
+  try {
+    const before = slowPatch(id);
+    const running = await run("lock");
+    await started;
+    const busy = slowPatch(id);
+    const missing = slowPatch("missing");
+    expect(busy.req.bodyUsed).toBe(false);
+    expect(missing.req.bodyUsed).toBe(false);
+    const early = Promise.all([busy.response,missing.response]).then(res => res.map(r=>r.status));
+    expect(await Promise.race([early,Bun.sleep(250)])).toEqual([409,404]);
+    gate.resolve();
+    expect((await before.response).status).toBe(409);
+    release.resolve();
+    await running.text();
+    expect(app.store.getSession(id)?.title).not.toBe("changed");
+  } finally {
+    gate.resolve();
+    release.resolve();
+    await app.close();
+  }
+});
+
+function pluginRequest(app: VidecyApp, path: string, body: unknown, method = "PUT") {
+  return app.fetch(new Request("http://localhost/api/" + path, {
+    method, body: typeof body === "string" ? body : JSON.stringify(body),
+  }));
+}
+
+test("plugin APIs persist settings, forward disabled events and surface reload errors", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "videcy-plugin-api-"));
+  const options = { cwd: dir, pluginsDir: dir, dbPath: resolve(dir, "db.sqlite"), watchPlugins: false };
+  await Bun.write(resolve(dir, "widget.ts"), Bun.file(resolve("plugins/workspace-widget.ts")));
+  await Bun.write(resolve(dir, "consumer.ts"), `export default {
+    name:"consumer", dependencies:["user:workspace-widget"],
+    setup(ctx) { if(ctx.getConfig().fail) throw Error("bad config"); }
+  }`);
+  const name = "user:workspace-widget";
+  let app = await createVidecyApp(options);
+  const get = (path: string) => app.fetch(new Request("http://localhost/api/" + path));
+  const put = (plugin: string, action: string, value: unknown) =>
+    pluginRequest(app, "plugins/" + encodeURIComponent(plugin) + "/" + action, value);
+  const widget = async () => (await (await get("widgets")).json()).widgets[0]?.payload;
+  try {
+    for (const action of ["enabled", "config"]) {
+      const valid = action === "enabled" ? {enabled:false} : {config:{}};
+      expect((await put("core:backends", action, valid)).status).toBe(400);
+      expect((await put("missing", action, valid)).status).toBe(404);
+      expect((await put(name, action, "{bad")).status).toBe(400);
+    }
+    expect((await put(name, "enabled", {enabled:1})).status).toBe(400);
+    for (const config of [null, [], 123, "x"]) expect((await put(name, "config", {config})).status).toBe(400);
+    expect(await widget()).toMatchObject({badge:"LIVE", actions:[
+      {label:"插件状态",command:"plugins"}, {label:"后端检查",command:"backends"},
+    ]});
+    const saved = await put(name, "config", {config:{badge:"DEV"}});
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({name, config:{badge:"DEV"}, status:{status:"loaded"}});
+    expect((await widget()).badge).toBe("DEV");
+    const events = await get("events");
+    const off = await put(name, "enabled", {enabled:false});
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({status:{status:"disabled", disposablesCount:0}});
+    expect((await put("consumer", "enabled", {enabled:true})).status).toBe(422);
+    expect((await put(name, "config", {config:{badge:"NEXT"}})).status).toBe(200);
+    expect(await widget()).toBeUndefined();
+    await app.close();
+    expect(frames(await events.text())).toContainEqual(expect.objectContaining({
+      event:"plugin:disabled", payload:{name,filePath:resolve(dir, "widget.ts")},
+    }));
+    app = await createVidecyApp(options);
+    const metadata = await (await get("plugins")).json();
+    expect(metadata.configs[name]).toEqual({badge:"NEXT"});
+    expect(metadata.plugins).toContainEqual(expect.objectContaining({name,status:"disabled"}));
+    expect(await widget()).toBeUndefined();
+    expect((await put(name, "enabled", {enabled:true})).status).toBe(200);
+    expect((await widget()).badge).toBe("NEXT");
+    const broken = await put("consumer", "config", {config:{fail:true}});
+    expect(broken.status).toBe(422);
+    expect(await broken.json()).toMatchObject({name:"consumer",config:{fail:true},status:{error:"bad config"}});
+  } finally { await app.close(); rmSync(dir, {recursive:true, force:true}); }
+});
+
+test("command endpoint runs only registered commands without backend, queue or message effects", async () => {
+  const {app, id, run, started, release, calls} = await controlledRuns();
+  const command = (name: string, body: unknown) => pluginRequest(app, "commands/" + name, body, "POST");
+  try {
+    await app.kernel.mountPlugin({name:"test:commands",setup(ctx) {
+      ctx.registerCommand({name:"inspect",description:"",run:(args,c) => [args,c.sessionId,c.cwd].join("|")});
+      ctx.registerCommand({name:"boom",description:"",run() { throw Error("command failed"); }});
+    }});
+    expect((await command("absent", {})).status).toBe(404);
+    expect((await command("inspect", {sessionId:"missing"})).status).toBe(404);
+    for (const body of ["{bad", null, [], {args:2}, {cwd:1}, {cwd:""}, {cwd:resolve("package.json")}]) {
+      expect((await command("inspect", body)).status).toBe(400);
+    }
+    expect((await command("boom", {})).status).toBe(500);
+    const help = await command("help", {});
+    expect(help.status).toBe(200);
+    expect((await help.json()).output).toContain("Mounted Slash Commands");
+    expect(app.runManager.listRuns()).toEqual([]);
+    const stream = await run("busy");
+    await started;
+    const before = app.store.listMessages(id);
+    const result = await command("inspect", {sessionId:id, args:"test", cwd:"./tests"});
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({command:"inspect",output:`test|${id}|${resolve("tests")}`});
+    expect(app.store.listMessages(id)).toEqual(before);
+    expect(app.runManager.isRunning(id)).toBe(true);
+    expect(app.runManager.listRuns()[0].queue).toEqual([]);
+    expect(calls).toHaveLength(0);
+    release.resolve();
+    await stream.text();
+  } finally { release.resolve(); await app.close(); }
+});
+
+test("plugin and command requests recheck closing after delayed bodies", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "videcy-closing-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  const gate = Promise.withResolvers<void>();
+  const requests = [["plugins/p/enabled","PUT"], ["plugins/p/config","PUT"], ["plugins/verify","POST"], ["commands/help","POST"]];
+  const delayed = requests.map(([path, method]) => app.fetch(new Request("http://localhost/api/" + path, {
+    method, body:new ReadableStream({async start(controller) {
+      await gate.promise;
+      controller.enqueue(new TextEncoder().encode("{}"));
+      controller.close();
+    }}),
+  })));
+  await app.close();
+  gate.resolve();
+  try {
+    for (const res of await Promise.all(delayed)) expect(res.status).toBe(503);
+    for (const [path,method] of requests) expect((await pluginRequest(app, path, {}, method)).status).toBe(503);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test("app.close finishes cleanup after a hung plugin disposable", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "videcy-dispose-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  let cleaned = false;
+  try {
+    await app.kernel.mountPlugin({name:"slow",setup(ctx) {
+      ctx.effect(() => () => { cleaned = true; });
+      ctx.effect(() => () => new Promise<void>(() => {}));
+    }});
+    await app.close();
+    expect(cleaned).toBe(true);
+    expect(await app.kernel.listBackends()).toEqual([]);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+}, 8000);
+
+test("app.close waits for in-flight watch setup and refuses late registration", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-watch-shutdown-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:true});
+  const probe = {started:Promise.withResolvers<void>(), release:Promise.withResolvers<void>(), disposed:0};
+  const loaded: string[] = [];
+  await app.kernel.mountPlugin({name:"control", setup(ctx) { ctx.provideService("probe",probe); }});
+  app.kernel.on("plugin:loaded", p => loaded.push(p.name));
+  try {
+    await Bun.write(resolve(dir,"late.ts"),`export default {
+      name:"late", async setup(ctx) {
+        const probe=ctx.getService("probe");
+        probe.started.resolve();
+        await probe.release.promise;
+        ctx.effect(() => () => { probe.disposed++; });
+        ctx.registerCommand({name:"late",description:"",run:()=>"late"});
+      }
+    }`);
+    await probe.started.promise;
+    let closed = false;
+    const closing = app.close().then(() => { closed = true; });
+    await Bun.sleep(20);
+    const early = closed;
+    probe.release.resolve();
+    await closing;
+    await Bun.sleep(10);
+    expect(early).toBe(false);
+    expect(probe.disposed).toBe(1);
+    expect(loaded).toEqual([]);
+    expect(app.kernel.listCommands()).toEqual([]);
+    expect(app.kernel.listPlugins()).toEqual([]);
+    await expect(app.pluginHost.loadFile(resolve(dir,"late.ts"))).rejects.toThrow(/closed/i);
+  } finally { probe.release.resolve(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("workspace badge tolerates JSON objects and blank strings", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-badge-"));
+  await Bun.write(resolve(dir,"widget.ts"),Bun.file(resolve("plugins/workspace-widget.ts")));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  try {
+    for (const badge of [{color:"blue"}, "   ", null, 42, ["red"]]) {
+      const result = await pluginRequest(app,"plugins/user:workspace-widget/config",{config:{badge}});
+      expect(result.status).toBe(200);
+      const response = await app.fetch(new Request("http://localhost/api/widgets"));
+      expect((await response.json()).widgets[0].payload.badge).toBe("LIVE");
+    }
+  } finally { await app.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("plugin called file supports settings alongside the source file route", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-file-routing-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  try {
+    const put = (path:string, body:unknown) => pluginRequest(app,"plugins/file/"+path,body);
+    expect((await put("example.ts",{source:'export default {name:"file", setup() {}}'})).status).toBe(200);
+    expect((await put("enabled",{enabled:false})).status).toBe(200);
+    expect((await put("config",{config:{x:1}})).status).toBe(200);
+    expect(app.pluginHost.isDisabled("file")).toBe(true);
+    expect(app.pluginHost.getPluginConfig("file")).toEqual({x:1});
+  } finally { await app.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("disabled syntax errors remain visible without breaking config or enable API", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-disabled-broken-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  const put = (path:string,body:unknown) => pluginRequest(app,"plugins/"+path,body);
+  try {
+    const source = 'export default {name:"broken",setup(ctx){ctx.provideService("running",true)}}';
+    await put("file/example.ts",{source});
+    await put("broken/enabled",{enabled:false});
+    const save = await put("file/example.ts",{source:"export default {",rollbackOnError:false});
+    expect((await save.json()).status).toMatchObject({name:"broken",status:"disabled",error:expect.any(String)});
+    const result = await put("broken/config",{config:{x:1}});
+    expect(result.status).toBe(200);
+    expect((await result.json()).status.status).toBe("disabled");
+    expect(app.pluginHost.isDisabled("broken")).toBe(true);
+    expect(app.kernel.getService("running")).toBeUndefined();
+    expect((await put("file/example.ts",{source})).status).toBe(200);
+    expect((await put("broken/enabled",{enabled:true})).status).toBe(200);
+    expect(app.kernel.getService("running")).toBe(true);
+  } finally { await app.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("verify endpoint separates invalid requests from failed dry runs and forwards draft config", async () => {
+  const {app} = await fixture();
+  const verify = (body: unknown) => pluginRequest(app, "plugins/verify", body, "POST");
+  const draft = {filename:"demo.ts", source:`export default {
+    name:"demo", dependencies:["missing"], setup(ctx){if (!ctx.getConfig().enabled) throw Error("not enabled")}
+  }`};
+  try {
+    for (const body of ["{bad", [], {}, {filename:"x.ts"}, {source:""}, {...draft,source:1},
+      ...[null, [], false, 1, "x"].map(config => ({...draft,config}))]) {
+      expect((await verify(body)).status).toBe(400);
+    }
+    const failed = await verify(draft);
+    expect(failed.status).toBe(200);
+    expect(await failed.json()).toMatchObject({ok:false, pluginName:"demo", error:"not enabled", missingDependencies:["missing"]});
+    const ok = await verify({...draft,config:{enabled:true}});
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ok:true, pluginName:"demo", missingDependencies:["missing"]});
+    expect(app.kernel.listPlugins().some(p => p.name === "demo")).toBe(false);
+  } finally { await app.close(); }
+});
+
+test("command sessionId rejects non-strings before looking up the session", async () => {
+  const {app} = await fixture();
+  try {
+    for (const sessionId of [123, null, {}, [], false, "missing"]) {
+      const res = await pluginRequest(app,"commands/help",{sessionId},"POST");
+      expect(res.status).toBe(sessionId === "missing" ? 404 : 400);
+    }
+  } finally { await app.close(); }
+});
+
+test("local skills discover project-first Markdown, configured roots and symlinked skill directories", async () => {
+  const cwd = mkdtempSync(resolve(tmpdir(),"videcy-skills-"));
+  const {app} = await fixture();
+  const project = resolve(cwd,".videcy/skills");
+  const {id} = app.store.createSession({cwd,backendId:"test:a"});
+  const command = async (name: string, args = "") => {
+    const res = await pluginRequest(app,"commands/" + name,{args,sessionId:id},"POST");
+    expect(res.status).toBe(200);
+    return (await res.json()).output as string;
+  };
+  try {
+    expect(await command("skills")).toContain(project);
+    const path = resolve(project,"local/SKILL.md");
+    await Bun.write(path,"\uFEFF---\r\nname: 'my-skill'\r\ndescription: >\r\n  Folded\r\n  summary\r\n---\r\nLocal instructions\r\nStep 2");
+    await Bun.write(resolve(project,".hidden/SKILL.md"),"Hidden");
+    await Bun.write(resolve(project,"bad name/SKILL.md"),"Bad name");
+    await Bun.write(resolve(cwd,"extra/my-skill/SKILL.md"),"Shadow");
+    await Bun.write(resolve(cwd,"extra/plain/SKILL.md"),"\nPlain summary\nMore text");
+    await Bun.write(resolve(cwd,"extra/fallback/SKILL.md"),'---\nname: invalid name\ndescription: "Quoted"\n---\nFallback body');
+    await Bun.write(resolve(cwd,"linked/SKILL.md"),'---\nname: "link"\ndescription: |\n  Line one\n  Line two\n---\nLinked instructions');
+    symlinkSync(resolve(cwd,"linked"),resolve(project,"symlink"),"dir");
+    symlinkSync(resolve(cwd,"missing"),resolve(project,"broken"),"dir");
+    expect(await command("skills")).not.toContain("$plain");
+    const status = await app.pluginHost.setPluginConfig("user:local-skills",{
+      dirs:[null, 7, "", "missing", "extra", resolve(cwd,"extra"), ".videcy/skills"],
+    });
+    expect(status.status).toBe("loaded");
+    const list = await command("skills");
+    for (const text of ["$my-skill","Folded summary","$plain","Plain summary","$fallback","Quoted","$link","Line one\nLine two"]) {
+      expect(list).toContain(text);
+    }
+    expect(list.match(/\$my-skill/g)).toHaveLength(1);
+    expect(list).not.toMatch(/Hidden|Bad name|Shadow/);
+    const detail = await command("skill","$my-skill");
+    expect(detail).toContain(path);
+    expect(detail).toContain("Local instructions\nStep 2");
+    expect(detail).toContain("Folded summary");
+    expect(await command("skill","my-skill")).toBe(detail);
+    expect(await command("skill","plain")).toContain("More text");
+    expect(await command("skill")).toContain("/skill <name>");
+    const missing = await command("skill","unknown");
+    expect(missing).toContain("unknown");
+    expect(missing).toContain("$plain");
+    const slash = await api(app,id + "/run",{prompt:"/skill $my-skill"});
+    expect(await slash.text()).toContain("Local instructions");
+    await Bun.write(path,"Updated without reload");
+    expect(await command("skill","local")).toContain("Updated without reload");
+  } finally { await app.close(); rmSync(cwd,{recursive:true,force:true}); }
+});
+
+test("local skills inject only exact references, once each in prompt order after system-prompt", async () => {
+  const cwd = mkdtempSync(resolve(tmpdir(),"videcy-inject-"));
+  const {app,calls} = await fixture();
+  const {id} = app.store.createSession({cwd,backendId:"test:a"});
+  const injected: unknown[] = [];
+  try {
+    await Bun.write(resolve(cwd,".videcy/skills/my-skill/SKILL.md"),"---\ndescription: Demo\n---\nRun this");
+    await Bun.write(resolve(cwd,".videcy/skills/next/SKILL.md"),"Next steps");
+    await app.kernel.mountPlugin({name:"observations",setup(ctx) {
+      ctx.onAfterRun(({metadata}) => { injected.push(metadata.injectedSkills); });
+    }});
+    const run = async (prompt:string) => {
+      const text = await (await api(app,id + "/run",{prompt})).text();
+      expect(text).not.toContain("beforeRun hook failed");
+      return calls.at(-1)!.systemPrompt;
+    };
+    const base = await run("normal");
+    expect(base).toContain("Videcy");
+    expect(await run("$100 $HOME foo$my-skill $$my-skill $my-skill-extra")).toBe(base);
+    expect(injected.at(-1)).toBeUndefined();
+    const tag = '<skill name="my-skill">\nRun this\n</skill>';
+    for (const prompt of ["$my-skill","请用$my-skill审查","Use $my-skill."]) {
+      expect(await run(prompt)).toBe(base + "\n\n" + tag);
+      expect(injected.at(-1)).toEqual(["my-skill"]);
+    }
+    expect(await run("$next $my-skill $next $my-skill.")).toBe(
+      base + '\n\n<skill name="next">\nNext steps\n</skill>\n\n' + tag);
+    expect(injected.at(-1)).toEqual(["next","my-skill"]);
+  } finally { await app.close(); rmSync(cwd,{recursive:true,force:true}); }
+});
+
+test("smart router registers no hook for empty or invalid rules, including after config reload", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-router-"));
+  await Bun.write(resolve(dir,"smart-router.ts"),Bun.file(resolve("plugins/smart-router.ts")));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:dir,dbPath:":memory:",watchPlugins:false});
+  const set = (rules: unknown) => app.pluginHost.setPluginConfig("user:smart-router",{rules});
+  const routes = async () => (await (await pluginRequest(app,"commands/routes",{},"POST")).json()).output;
+  try {
+    expect(app.kernel.hasBeforeRunHooks).toBe(false);
+    expect(await routes()).toMatch(/no .*rules/i);
+    expect((await set([{targetBackendId:"local:harness"}])).status).toBe("loaded");
+    expect(app.kernel.hasBeforeRunHooks).toBe(true);
+    expect((await set([])).status).toBe("loaded");
+    expect(app.kernel.hasBeforeRunHooks).toBe(false);
+    const targetBackendId = "local:harness";
+    for (const rules of [null, "bad", [null, [], {}, {targetBackendId:" "}, {targetBackendId, branchOnly:1},
+      {targetBackendId,presetId:false}, {targetBackendId,match:1}, {targetBackendId,match:"[unclosed"},
+      {targetBackendId,targetModel:3}]]) {
+      expect((await set(rules)).status).toBe("loaded");
+      expect(app.kernel.hasBeforeRunHooks).toBe(false);
+      expect(await routes()).toMatch(/invalid/i);
+    }
+  } finally { await app.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("smart router honors order, branches and presets with actual source in SSE and SQLite", async () => {
+  const {app,calls} = await fixture();
+  const {id} = app.store.createSession({cwd:process.cwd(),backendId:"test:a",model:"old"});
+  const matched: unknown[] = [];
+  const run = async (sessionId: string, prompt: string, backendId: string, model: string, presetId?: string) => {
+    const response = await api(app,sessionId+"/run",{prompt,presetId});
+    expect(response.status).toBe(200);
+    const events = frames(await response.text());
+    expect(events.filter(e => e.type === "source")).toEqual([{type:"source",backendId,model}]);
+    expect(events.some(e => e.type === "error" || (e.type === "status" && e.message.includes("hook failed")))).toBe(false);
+    expect(calls.at(-1)).toMatchObject({backendId,prompt});
+    expect(app.store.listMessages(sessionId).at(-1)).toMatchObject({role:"assistant",backendId,model,content:"reply "+prompt});
+  };
+  try {
+    await app.kernel.mountPlugin({name:"test:target", setup(ctx) {
+      ctx.registerBackend({id:"test:target",name:"target",kind:"local",description:"",defaultModel:"target-default",
+        available:()=>true, async run(req,emit) {
+          calls.push(req);
+          emit({type:"text_delta",text:"reply " + req.prompt});
+          emit({type:"done"});
+        }});
+      ctx.onAfterRun(({metadata}) => { matched.push(metadata.matchedRoute); });
+    }});
+    await run(id,"code","test:a","old");
+    const targetBackendId = "test:target";
+    const status = await app.pluginHost.setPluginConfig("user:smart-router",{rules:[
+      {id:"broken",match:"[unclosed",targetBackendId},
+      {id:"absent",match:"^skip",targetBackendId:"missing"},
+      {id:"branch",branchOnly:true,match:"^fork",targetBackendId,targetModel:"child"},
+      {id:"reviewer",presetId:"review",targetBackendId,targetModel:"review-model"},
+      {id:"same",match:"^same",targetBackendId,targetModel:"old"},
+      {id:"code",match:"^(code|skip)",targetBackendId},
+      {id:"later",match:"code",targetBackendId:"test:b"},
+    ]});
+    expect(status.status).toBe("loaded");
+    const routes = (await (await pluginRequest(app,"commands/routes",{},"POST")).json()).output;
+    for (const text of ["broken","[unclosed","branchOnly","^fork","presetId","review","review-model","test:target","unregistered"]) {
+      expect(routes).toContain(text);
+    }
+    await run(id,"skip code","test:a","old");
+    expect(matched.at(-1)).toBeUndefined();
+    await run(id,"code now","test:target","target-default");
+    expect(calls.at(-1)?.model).toBeUndefined();
+    expect(matched.at(-1)).toBe("code");
+    await run(id,"same name","test:target","old");
+    expect(calls.at(-1)?.model).toBe("old");
+    await run(id,"fork","test:a","old","plan");
+    await run(id,"check","test:target","review-model","review");
+    expect(calls.at(-1)?.model).toBe("review-model");
+    const child = app.store.branchSession(id,app.store.listMessages(id).at(-1)!.id,"test:a");
+    if (typeof child === "string") throw Error(child);
+    await run(child.id,"fork code","test:target","child");
+    expect(matched.at(-1)).toBe("branch");
+    expect(app.store.getSession(id)).toMatchObject({backendId:"test:a",model:"old"});
+    const slash = await api(app,id+"/run",{prompt:"/routes"});
+    expect(await slash.text()).toContain("review-model");
+  } finally { await app.close(); }
+});
+
+test("in-flight verify leaves the host queue free and returns 503 if closed during setup", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(),"videcy-verify-close-"));
+  const app = await createVidecyApp({cwd:dir,pluginsDir:resolve(dir,"plugins"),dbPath:":memory:",watchPlugins:false});
+  const gateFile = resolve(dir,"gate.mjs");
+  await Bun.write(gateFile,"export const started = Promise.withResolvers(); export const release = Promise.withResolvers();");
+  const { started, release } = await import(gateFile);
+  const verifying = pluginRequest(app,"plugins/verify",{
+    filename:"pending.ts",
+    source:`import {started,release} from ${JSON.stringify(gateFile)};
+      export default {name:"pending",async setup(){started.resolve();await release.promise}}`,
+  },"POST");
+  try {
+    await started.promise;
+    const saved = await app.pluginHost.saveAndReloadPlugin("live.ts",'export default {name:"live",setup(){}}');
+    expect(saved.status.status).toBe("loaded");
+    await app.close();
+    release.resolve();
+    expect((await verifying).status).toBe(503);
+  } finally { release.resolve(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("local skills reserve numeric and environment-like names for explicit commands", async () => {
+  const cwd = mkdtempSync(resolve(tmpdir(),"videcy-dollar-"));
+  const {app,calls} = await fixture();
+  const {id} = app.store.createSession({cwd,backendId:"test:a"});
+  try {
+    for (const name of ["100","HOME","PATH_2","MixedCase"]) {
+      await Bun.write(resolve(cwd,".videcy/skills",name,"SKILL.md"),"Instructions for " + name);
+      const response = await pluginRequest(app,"commands/skill",{sessionId:id,args:"$"+name},"POST");
+      expect((await response.json()).output).toContain("Instructions for " + name);
+    }
+    const turn = async (prompt: string) => {
+      await (await api(app,id+"/run",{prompt})).text();
+      return calls.at(-1)!.systemPrompt;
+    };
+    const base = await turn("no references");
+    expect(await turn("$100 $HOME $PATH_2 $100. $HOME.")).toBe(base);
+    expect(await turn("$HOME $MixedCase $100")).toBe(base + '\n\n<skill name="MixedCase">\nInstructions for MixedCase\n</skill>');
+  } finally { await app.close(); rmSync(cwd,{recursive:true,force:true}); }
+});
+
+test("local skills preserve Markdown indentation and decode quoted descriptions", async () => {
+  const cwd = mkdtempSync(resolve(tmpdir(),"videcy-markdown-"));
+  const {app,calls} = await fixture();
+  const {id} = app.store.createSession({cwd,backendId:"test:a"});
+  const body = "    first line\n    second line  ";
+  try {
+    for (const [name,scalar,expected] of [
+      ["single", "'don''t trim'", "don't trim"],
+      ["double", String.raw`"say \"hi\" at C:\\src"`, 'say "hi" at C:\\src'],
+    ]) {
+      const source = "---\ndescription: " + scalar + "\n---\n  \n\n" + body + "\n\t\n";
+      await Bun.write(resolve(cwd,".videcy/skills",name,"SKILL.md"),source);
+      const res = await pluginRequest(app,"commands/skill",{sessionId:id,args:name},"POST");
+      const {output} = await res.json();
+      expect(output).toContain(expected);
+      expect(output.endsWith("\n\n" + body)).toBe(true);
+    }
+    await (await api(app,id+"/run",{prompt:"$single"})).text();
+    expect(calls.at(-1)?.systemPrompt).toContain('<skill name="single">\n' + body + '\n</skill>');
+  } finally { await app.close(); rmSync(cwd,{recursive:true,force:true}); }
+});
+
+test("Markdown export validates includeTrace before lookup and refuses requests after shutdown", async () => {
+  const {app} = await fixture();
+  const get = (query: string) => app.fetch(new Request("http://localhost/api/sessions/missing/export" + query));
+  try {
+    for (const query of ["?includeTrace=", "?includeTrace=true", "?includeTrace=2",
+      "?includeTrace=1&includeTrace=1", "?includeTrace=0&includeTrace=1"]) {
+      expect((await get(query)).status).toBe(400);
+    }
+    expect((await get("")).status).toBe(404);
+  } finally { await app.close(); }
+  expect((await get("?includeTrace=")).status).toBe(503);
+});
+
+test("Markdown export rejects malformed session encoding after shutdown and query checks", async () => {
+  const {app} = await fixture();
+  const get = (id:string,query = "") => app.fetch(new Request("http://localhost/api/sessions/"+id+"/export"+query));
+  try {
+    const invalidQuery = await get("%","?includeTrace=true");
+    expect(invalidQuery.status).toBe(400);
+    expect(await invalidQuery.json()).toEqual({error:"Invalid includeTrace"});
+    for (const id of ["%", "%ZZ", "%E0%A4"]) expect((await get(id)).status).toBe(400);
+    expect((await get("%25")).status).toBe(404);
+  } finally { await app.close(); }
+  expect((await get("%","?includeTrace=true")).status).toBe(503);
+});
+
+test("Markdown export returns safe attachment headers, optional traces and live parent title", async () => {
+  const {app} = await fixture();
+  try {
+    const {id} = app.store.createSession({cwd:"/tmp",backendId:"test:a",title:"parent"});
+    const reply = app.store.appendMessage({sessionId:id,role:"assistant",content:"正文",meta:{
+      thinking:"secret",toolCalls:[{id:"t",name:"read",status:"ok",input:"input",output:"result"}],durationMs:42,
+    }});
+    const child = app.store.branchSession(id,reply.id,"test:b");
+    if (typeof child === "string") throw new Error(child);
+    app.store.updateSession(id,{title:"renamed parent"});
+    app.store.updateSession(child.id,{title:"../中文\r\nX-Evil: \"';\\"});
+    const get = (query = "") => app.fetch(new Request("http://localhost/api/sessions/"+child.id+"/export"+query));
+    const short = child.id.slice(0,8);
+    for (const query of ["","?includeTrace=1","?includeTrace=0"]) {
+      const res = await get(query);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.has("x-evil")).toBe(false);
+      expect(res.headers.get("content-disposition")).toBe(
+        `attachment; filename="videcy-session-${short}.md"; filename*=UTF-8''%E4%B8%AD%E6%96%87X-Evil-${short}.md`);
+      const text = await res.text();
+      for (const part of ["正文","42 ms","renamed parent",id,"继承 1"]) expect(text).toContain(part);
+      for (const part of ["<details>","secret","result"]) expect(text.includes(part)).toBe(query !== "?includeTrace=0");
+    }
+    app.store.deleteSession(id);
+    const orphan = await (await get()).text();
+    expect(orphan).toContain(id);
+    expect(orphan).not.toContain("renamed parent");
+  } finally { await app.close(); }
+});
+
+test("Markdown export reads persisted messages while a run and queued request stay intact", async () => {
+  const {app,id,run,started,enqueue,release,get} = await controlledRuns();
+  try {
+    const response = await run("in progress");
+    await started;
+    expect((await enqueue("next")).status).toBe(202);
+    const runs = app.runManager.listRuns();
+    expect(runs[0]!.running).toBe(true);
+    expect(runs[0]!.queue).toHaveLength(1);
+    const messages = app.store.listMessages(id);
+    const res = await get("sessions/"+id+"/export");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("in progress");
+    expect(app.store.listMessages(id)).toEqual(messages);
+    expect(app.runManager.listRuns()).toEqual(runs);
+    release.resolve();
+    await response.text();
+  } finally { release.resolve(); await app.close(); }
+});

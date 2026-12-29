@@ -1,0 +1,532 @@
+import { buildExportDisposition, buildSessionContext, formatSessionMarkdown } from "../core/context";
+import type { SessionUpdatePatch } from "../core/types";
+import { existsSync, statSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
+import { builtinBackendsPlugin } from "../backends/builtin-plugin";
+import { VidecyKernel } from "../core/kernel";
+import { PluginHost, PluginHostError } from "../core/plugin-host";
+import { SessionStore } from "../core/store";
+import { RunManager } from "../core/run-manager";
+
+export interface VidecyAppOptions {
+  cwd: string;
+  pluginsDir: string;
+  dbPath: string;
+  staticDir?: string;
+  watchPlugins?: boolean;
+}
+
+export interface VidecyApp {
+  kernel: VidecyKernel;
+  runManager: RunManager;
+  pluginHost: PluginHost;
+  store: SessionStore;
+  fetch: (req: Request) => Promise<Response>;
+  close: () => Promise<void>;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function readObjectBody<T = Record<string, unknown>>(req: Request): Promise<T | null> {
+  const text = await req.text();
+  try {
+    const body = text ? JSON.parse(text) : {};
+    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function validateCwdDirectory(raw: unknown): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (typeof raw !== "string" || !raw.trim()) return { ok: false, error: "工作目录不能为空" };
+  const cwd = resolve(raw.trim());
+  try {
+    if (statSync(cwd).isDirectory()) return { ok: true, cwd };
+    return { ok: false, error: "工作路径必须是目录" };
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return { ok: false, error: "无法访问工作目录 " + error.message };
+  }
+}
+
+function sseLine(data: unknown): string {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+export async function createVidecyApp(options: VidecyAppOptions): Promise<VidecyApp> {
+  const kernel = new VidecyKernel();
+  const conflict = () => json({ error: "会话正在运行" }, 409);
+  const store = new SessionStore(options.dbPath);
+  const runManager = new RunManager(kernel, store);
+  let closing = false;
+  const unavailable = () => json({ error: "Server closing" }, 503);
+  const eventStreams = new Set<() => void>();
+  const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
+
+  await kernel.mountPlugin(builtinBackendsPlugin);
+  await pluginHost.init(options.watchPlugins ?? true);
+
+  const staticDir = options.staticDir ? resolve(options.staticDir) : undefined;
+
+  async function handleApi(req: Request, url: URL): Promise<Response> {
+    if (closing) return unavailable();
+    const { pathname } = url;
+    const method = req.method;
+
+    if (method === "GET" && pathname === "/api/health") {
+      return json({
+        ok: true,
+        cwd: options.cwd,
+        pluginsDir: options.pluginsDir,
+        pluginsCount: kernel.listPlugins().length,
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/backends") {
+      const backends = await kernel.listBackends();
+      return json({ backends });
+    }
+
+    if (method === "GET" && pathname === "/api/stats") return json(store.getUsageStats());
+
+    const exportMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/export$/);
+    if (method === "GET" && exportMatch) {
+      const values = url.searchParams.getAll("includeTrace");
+      if (values.length > 1 || (values.length === 1 && values[0] !== "0" && values[0] !== "1")) {
+        return json({error:"Invalid includeTrace"}, 400);
+      }
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(exportMatch[1]!);
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return json({error:"Invalid session ID encoding"}, 400);
+      }
+      const session = store.getSession(sessionId);
+      if (!session) return json({error:"Session not found"}, 404);
+      const parentTitle = session.branch ? store.getSession(session.branch.parentId)?.title : undefined;
+      const markdown = formatSessionMarkdown(session, store.listMessages(sessionId), {
+        includeTrace: values[0] !== "0", parentTitle,
+      });
+      return new Response(markdown, {headers:{
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": buildExportDisposition(session),
+        "Cache-Control": "no-store",
+      }});
+    }
+
+    const contextMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/context$/);
+    if (method === "GET" && contextMatch) {
+      const sessionId = decodeURIComponent(contextMatch[1]!);
+      const session = store.getSession(sessionId);
+      if (!session) return json({ error: "Session not found" }, 404);
+      const presetId = url.searchParams.get("presetId");
+      const preset = kernel.listPresets().find(p => p.id === presetId && (!p.backendId || p.backendId === session.backendId));
+      return json(buildSessionContext({
+        sessionId, backendId: session.backendId, messages: store.listMessages(sessionId),
+        inheritedCount: session.branch?.inheritedCount, systemPrompt: preset?.instructions ?? "",
+        hasBeforeRunHooks: kernel.hasBeforeRunHooks,
+      }));
+    }
+
+    if (method === "GET" && pathname === "/api/sessions") {
+      const archived = url.searchParams.get("archived") ?? "active";
+      if (archived !== "active" && archived !== "archived" && archived !== "all") {
+        return json({error: "Invalid archived filter"}, 400);
+      }
+      const q = url.searchParams.get("q") ?? undefined;
+      const group = url.searchParams.get("group") ?? undefined;
+      return json({sessions: store.listSessions({q, archived, group}), groups: store.listGroups(archived)});
+    }
+
+    if (method === "POST" && pathname === "/api/sessions") {
+      const body = await readObjectBody<SessionUpdatePatch>(req);
+      if (closing) return unavailable();
+      if (!body) return json({error:"Invalid session"}, 400);
+      const directory = body.cwd === undefined ? {ok:true as const, cwd:options.cwd} : validateCwdDirectory(body.cwd);
+      if (!directory.ok) return json({error: directory.error}, 400);
+      if (body.groupName != null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
+      const session = store.createSession({
+        title: body.title,
+        backendId: body.backendId || "local:harness",
+        model: body.model,
+        cwd: directory.cwd,
+        groupName: body.groupName ?? undefined,
+      });
+      return json({ session }, 201);
+    }
+
+    const branchMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/branch$/);
+    if (method === "POST" && branchMatch) {
+      const parentId = decodeURIComponent(branchMatch[1]!);
+      const body = await req.json().catch(() => null);
+      if (closing) return unavailable();
+      if (runManager.isRunning(parentId)) return conflict();
+      if (typeof body?.messageId !== "string" || !body.messageId.trim() ||
+          typeof body.backendId !== "string" || !kernel.getBackend(body.backendId)) {
+        return json({ error: "需要有效的消息和已注册的后端" }, 400);
+      }
+      const session = store.branchSession(parentId, body.messageId, body.backendId);
+      if (session === "missing") return json({error: "未找到原会话或指定消息"}, 404);
+      if (session === "invalid") return json({error: "只能从已完成的回复创建分支"}, 400);
+      return json({session}, 201);
+    }
+
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+    if (sessionMatch) {
+      const sessionId = decodeURIComponent(sessionMatch[1]!);
+      if (method === "PATCH") {
+        // handleApi has checked closing. Reject before consuming a potentially slow body.
+        if (runManager.isRunning(sessionId)) return conflict();
+        if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
+        const body = await readObjectBody<SessionUpdatePatch>(req);
+        if (closing) return unavailable();
+        if (runManager.isRunning(sessionId)) return conflict();
+        if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
+        if (!body) return json({error:"Invalid session patch"}, 400);
+        const patch: SessionUpdatePatch = {};
+        if (body.title !== undefined) {
+          if (typeof body.title !== "string" || !body.title.trim()) return json({error:"标题不能为空"}, 400);
+          patch.title = body.title.trim();
+        }
+        if (body.archived !== undefined) {
+          if (typeof body.archived !== "boolean") return json({error:"Invalid archived"}, 400);
+          patch.archived = body.archived;
+        }
+        if (body.groupName !== undefined) {
+          if (body.groupName !== null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
+          patch.groupName = body.groupName;
+        }
+        if (body.cwd !== undefined) {
+          const directory = validateCwdDirectory(body.cwd);
+          if (!directory.ok) return json({error: directory.error}, 400);
+          patch.cwd = directory.cwd;
+        }
+        if (body.backendId !== undefined) patch.backendId = body.backendId;
+        if (body.model !== undefined) patch.model = body.model;
+        const updated = store.updateSession(sessionId, patch);
+        return json({ session: updated });
+      }
+      if (method === "DELETE") {
+        if (runManager.isRunning(sessionId)) return conflict();
+        const deleted = store.deleteSession(sessionId);
+        if (!deleted) return json({ error: "Session not found" }, 404);
+        return json({ ok: true });
+      }
+    }
+
+    const messagesMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/);
+    if (method === "GET" && messagesMatch) {
+      const sessionId = decodeURIComponent(messagesMatch[1]!);
+      const session = store.getSession(sessionId);
+      if (!session) return json({ error: "Session not found" }, 404);
+      return json({ session, messages: store.listMessages(sessionId) });
+    }
+
+    if (method === "GET" && pathname === "/api/runs") {
+      return json({ runs: runManager.listRuns() });
+    }
+
+    const runMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(run|stream|cancel)$/);
+    if (runMatch) {
+      const sessionId = decodeURIComponent(runMatch[1]!);
+      const action = runMatch[2];
+      const missing = () => json({ error: "Session not found" }, 404);
+      let body;
+      if (method === "POST" && (action === "run" || action === "cancel")) {
+        const text = await req.text();
+        if (closing) return unavailable();
+        try {
+          body = text ? JSON.parse(text) : {};
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          return json({ error: "Invalid JSON" }, 400);
+        }
+      }
+      if (method === "POST" && action === "cancel") {
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.clearQueue !== undefined && typeof body.clearQueue !== "boolean")) {
+          return json({ error: "Invalid cancel options" }, 400);
+        }
+        const result = runManager.cancel(sessionId, body);
+        if (result.kind === "not_found") return missing();
+        const { cancelled, runId, clearedQueueCount } = result;
+        return json({ ok: true, cancelled, runId, clearedQueueCount });
+      }
+      if ((method === "POST" && action === "run") || (method === "GET" && action === "stream")) {
+        const result = action === "stream"
+          ? runManager.subscribe(sessionId, req.signal)
+          : runManager.submit({ ...body, sessionId }, req.signal);
+        switch (result.kind) {
+          case "not_found": return missing();
+          case "idle": return new Response(null, { status: 204 });
+          case "error": return json({ error: result.error }, result.status);
+          case "queued": return json({ queued: true, item: result.item, queue: result.queue }, 202);
+          case "stream":
+            return new Response(result.stream, { headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache",
+              Connection: "keep-alive",
+              "X-Videcy-Run-Id": result.runId,
+            } });
+        }
+      }
+    }
+
+    const queueMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/);
+    if (method === "DELETE" && queueMatch) {
+      const result = runManager.removeQueued(decodeURIComponent(queueMatch[1]!), decodeURIComponent(queueMatch[2]!));
+      if (result.kind === "not_found") return json({ error: result.error }, 404);
+      return json({ ok: true, removedId: result.removedId, queue: result.queue });
+    }
+
+    if (method === "GET" && pathname === "/api/plugins") {
+      const files = await pluginHost.listPluginFiles();
+      return json({
+        plugins: kernel.listPlugins(),
+        configs: pluginHost.listPluginConfigs(),
+        presets: kernel.listPresets(),
+        files,
+        commands: kernel.listCommands().map((c) => ({ name: c.name, description: c.description })),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/plugins/verify") {
+      const body = await readObjectBody<{ filename?: unknown; source?: unknown; config?: unknown }>(req);
+      if (closing) return unavailable();
+      if (!body || typeof body.filename !== "string" || typeof body.source !== "string") {
+        return json({ error: "Expected string filename and source" }, 400);
+      }
+      try {
+        const result = await pluginHost.verifyPluginSource(body.filename, body.source, {config: body.config});
+        if (closing) return unavailable();
+        return json(result, 200);
+      } catch (error) {
+        if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
+        throw error;
+      }
+    }
+
+    const pluginSetting = pathname.match(/^\/api\/plugins\/([^/]+)\/(enabled|config)$/);
+    if (method === "PUT" && pluginSetting) {
+      const name = decodeURIComponent(pluginSetting[1]!);
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body || name.startsWith("core:")) return json({ error: "Invalid plugin update" }, 400);
+      try {
+        if (pluginSetting[2] === "enabled") {
+          if (typeof body.enabled !== "boolean") return json({ error: "Expected boolean enabled" }, 400);
+          const status = await pluginHost.setPluginEnabled(name, body.enabled);
+          if (closing) return unavailable();
+          return json({ status }, status.status === "error" ? 422 : 200);
+        }
+        const status = await pluginHost.setPluginConfig(name, body.config);
+        if (closing) return unavailable();
+        return json({ name, config: pluginHost.getPluginConfig(name), status }, status.status === "error" ? 422 : 200);
+      } catch (error) {
+        if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
+        throw error;
+      }
+    }
+
+    const pluginFileMatch = pathname.match(/^\/api\/plugins\/file\/([^/]+)$/);
+    if (pluginFileMatch) {
+      const filename = decodeURIComponent(pluginFileMatch[1]!);
+      if (method === "GET") {
+        try {
+          const file = await pluginHost.readPluginSource(filename);
+          return json(file);
+        } catch {
+          return json({ error: `Plugin file "${filename}" not found` }, 404);
+        }
+      }
+      if (method === "PUT") {
+        const body = (await req.json().catch(() => ({}))) as {
+          source?: string;
+          rollbackOnError?: boolean;
+        };
+        if (closing) return unavailable();
+        if (typeof body.source !== "string") {
+          return json({ error: "Field `source` (string) is required" }, 400);
+        }
+        try {
+          const result = await pluginHost.saveAndReloadPlugin(filename, body.source, {
+            rollbackOnError: body.rollbackOnError ?? false,
+          });
+          if (closing) return unavailable();
+          return json(result, result.rolledBack || result.status.status === "error" ? 422 : 200);
+        } catch (err) {
+          if (closing) return unavailable();
+          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
+      if (method === "DELETE") {
+        try {
+          await pluginHost.deletePlugin(filename);
+          return json({ ok: true });
+        } catch (error) {
+          if (closing) return unavailable();
+          throw error;
+        }
+      }
+    }
+
+    const commandMatch = pathname.match(/^\/api\/commands\/([^/]+)$/);
+    if (method === "POST" && commandMatch) {
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body || (body.args !== undefined && typeof body.args !== "string") ||
+        (body.sessionId !== undefined && typeof body.sessionId !== "string")) {
+        return json({ error: "Expected command object with optional string args and sessionId" }, 400);
+      }
+      const name = decodeURIComponent(commandMatch[1]!);
+      const cmd = kernel.listCommands().find(c => c.name === name);
+      if (!cmd) return json({ error: "Command not found" }, 404);
+      const session = typeof body.sessionId === "string" ? store.getSession(body.sessionId) : undefined;
+      if (body.sessionId !== undefined && !session) return json({ error: "Session not found" }, 404);
+      let cwd = session?.cwd ?? options.cwd;
+      if (body.cwd !== undefined) {
+        const directory = validateCwdDirectory(body.cwd);
+        if (!directory.ok) return json({ error: directory.error }, 400);
+        cwd = directory.cwd;
+      }
+      try {
+        const output = await cmd.run(body.args ?? "", { sessionId: session?.id ?? "", cwd, kernel });
+        return json({ command: name, output });
+      } catch (error) {
+        return json({ error: error instanceof Error ? error.message : String(error) }, 500);
+      }
+    }
+
+    if (method === "GET" && pathname === "/api/widgets") {
+      const sessionId = url.searchParams.get("sessionId") ?? undefined;
+      const cwd = url.searchParams.get("cwd") || options.cwd;
+      const rendered = [];
+      for (const widget of kernel.listWidgets()) {
+        try {
+          const payload = await widget.render({ cwd, sessionId });
+          rendered.push({
+            id: widget.id,
+            title: widget.title,
+            slot: widget.slot,
+            payload,
+          });
+        } catch (err) {
+          rendered.push({
+            id: widget.id,
+            title: widget.title,
+            slot: widget.slot,
+            payload: {
+              badge: "ERROR",
+              markdown: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      }
+      return json({ widgets: rendered });
+    }
+
+    if (method === "GET" && pathname === "/api/events") {
+      const encoder = new TextEncoder();
+      let cleanup: () => void;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const push = (event: string, payload: unknown) =>
+            controller.enqueue(encoder.encode(sseLine({ event, payload, ts: Date.now() })));
+          const offs = [
+            kernel.on("plugin:disabled", (p) => push("plugin:disabled", p)),
+            kernel.on("plugin:loaded", (p) => push("plugin:loaded", p)),
+            kernel.on("plugin:unloaded", (p) => push("plugin:unloaded", p)),
+            kernel.on("plugin:error", (p) => push("plugin:error", p)),
+            runManager.on("run:start", (p) => push("run:start", p)),
+            runManager.on("run:end", (p) => push("run:end", p)),
+            runManager.on("queue:updated", (p) => push("queue:updated", p)),
+          ];
+          const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 15000);
+          const close = () => {
+            cleanup();
+            controller.close();
+          };
+          cleanup = () => {
+            eventStreams.delete(close);
+            req.signal.removeEventListener("abort", close);
+            clearInterval(heartbeat);
+            for (const off of offs) off();
+          };
+          if (req.signal.aborted) return close();
+          eventStreams.add(close);
+          req.signal.addEventListener("abort", close, { once: true });
+          push("connected", { ok: true });
+        },
+        cancel() { cleanup(); },
+      });
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    return json({ error: `Unknown API route: ${method} ${pathname}` }, 404);
+  }
+
+  async function serveStatic(pathname: string): Promise<Response> {
+    if (!staticDir || !existsSync(staticDir)) {
+      return new Response(
+        "Videcy API is running. Run `bun run build` or `bun run dev:web` to load the Web UI.",
+        { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } },
+      );
+    }
+
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    let target = resolve(staticDir, rel);
+    if (!target.startsWith(staticDir) || !existsSync(target)) {
+      target = join(staticDir, "index.html");
+    }
+    const file = Bun.file(target);
+    const mime = MIME_TYPES[extname(target)] || "application/octet-stream";
+    return new Response(file, { headers: { "Content-Type": mime } });
+  }
+
+  return {
+    kernel,
+    runManager,
+    pluginHost,
+    store,
+    async fetch(req: Request): Promise<Response> {
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/api/")) {
+        return handleApi(req, url);
+      }
+      return serveStatic(url.pathname);
+    },
+    async close(): Promise<void> {
+      closing = true;
+      await Promise.all([pluginHost.stopWatch(), runManager.close()]);
+      for (const close of eventStreams) close();
+      await kernel.disposeAll();
+      store.close();
+    },
+  };
+}

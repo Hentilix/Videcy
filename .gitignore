@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.videcy/
+.alma/
+.alma-snapshots/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+

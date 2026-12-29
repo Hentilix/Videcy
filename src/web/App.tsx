@@ -1,0 +1,1580 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
+import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
+import { Markdown } from "./Markdown";
+import { MessageMetrics, MessageTrace } from "./MessageTrace";
+import { applyToolEvent, contextHistory, mergeUsage, withQuote } from "../core/context";
+import {
+  isCompletedReply,
+  type AgentPreset,
+  type MessageRecord,
+  type PluginStatus,
+  type PluginVerifyResult,
+  type PluginWidget,
+  type WidgetAction,
+  type WidgetPayload,
+  type SessionRecord,
+  type SessionUpdatePatch,
+  type RunStreamEvent,
+  type ToolCallTrace,
+  type UsageInfo,
+  type UsageStatsSummary,
+  type SessionContextSnapshot,
+  type SessionRunSnapshot as SessionRunState,
+} from "../core/types";
+
+const DRAFTS_STORAGE_KEY = "videcy:drafts";
+const PENDING_QUEUE_KEY = "videcy:pending-queue";
+
+function loadDrafts(key = DRAFTS_STORAGE_KEY): Record<string, string> {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    if (data && typeof data === "object" && !Array.isArray(data) &&
+        Object.values(data).every(value => typeof value === "string")) return data;
+    console.warn("Invalid session drafts");
+  } catch (error) {
+    console.warn("Cannot restore session drafts", error);
+  }
+  return {};
+}
+
+function saveDrafts(drafts: Record<string, string>, key = DRAFTS_STORAGE_KEY): void {
+  try {
+    if (Object.keys(drafts).length) sessionStorage.setItem(key, JSON.stringify(drafts));
+    else sessionStorage.removeItem(key);
+  } catch (error) {
+    console.warn("Cannot persist session drafts", error);
+  }
+}
+
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  let detail = fallback;
+  try {
+    const data = await res.json();
+    detail = data.error ?? data.status?.error ?? fallback;
+    if (data.rolledBack) detail = "[Rolled back] " + detail;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return `${detail} (${res.status})`;
+}
+
+async function api(path: string, init?: RequestInit) {
+  const res = await fetch(path, init);
+  if (!res.ok) throw new Error(await readApiError(res, `${init?.method ?? "GET"} ${path}`));
+  return res;
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+interface BackendInfo {
+  id: string;
+  name: string;
+  kind: "cli" | "api" | "local" | "acp";
+  description: string;
+  defaultModel?: string;
+  available: boolean;
+}
+
+interface PluginFile {
+  filename: string;
+  path: string;
+  pluginName?: string;
+}
+
+interface RenderedWidget {
+  id: string;
+  title: string;
+  slot: PluginWidget["slot"];
+  payload: WidgetPayload;
+}
+
+interface CommandInfo {
+  name: string;
+  description: string;
+}
+
+const NEW_PLUGIN_TEMPLATE = `import type { VidecyPlugin } from "../src/core/types";
+
+const customPlugin: VidecyPlugin = {
+  name: "user:custom-demo",
+  description: "Personal hot-reloaded plugin created inside Videcy.",
+  setup(ctx) {
+    ctx.registerCommand({
+      name: "ping",
+      description: "Quick latency & plugin hot-reload check",
+      run(args) {
+        return \`pong! \${args ? \`(\${args})\` : ""} — live from user:custom-demo\`;
+      },
+    });
+  },
+};
+
+export default customPlugin;
+`;
+
+const PLUGIN_TEMPLATES = {
+  command: NEW_PLUGIN_TEMPLATE,
+  routing: `import type { VidecyPlugin } from "../src/core/types";
+
+export default {
+  name: "user:custom-demo",
+  description: "Route [local] prompts to the offline backend.",
+  setup(ctx) {
+    ctx.onBeforeRun(({ request }) => {
+      if (request.prompt.startsWith("[local]")) {
+        request.backendId = "local:harness";
+        request.prompt = request.prompt.slice(7).trim();
+      }
+    });
+  },
+} satisfies VidecyPlugin;
+`,
+  widget: `import type { VidecyPlugin } from "../src/core/types";
+
+export default {
+  name: "user:custom-demo",
+  description: "Show plugin status above the composer.",
+  setup(ctx) {
+    ctx.registerWidget({
+      id: ctx.pluginName,
+      title: "Workspace",
+      slot: "composer",
+      render: () => ({
+        badge: String(ctx.kernel.listPlugins().length),
+        actions: [{ label: "插件状态", command: "plugins" }],
+      }),
+    });
+  },
+} satisfies VidecyPlugin;
+`,
+};
+
+function upsertMessage(messages: MessageRecord[], message: MessageRecord) {
+  return messages.some(m => m.id === message.id) ? messages : [...messages, message];
+}
+
+const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:""};
+
+export function App() {
+  const [tab, setTab] = useState<"chat" | "plugins">("chat");
+  const [backends, setBackends] = useState<BackendInfo[] | null>(null);
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [filters, setFilters] = useState(defaultFilters);
+  const {searchQuery, archivedFilter, groupFilter} = filters;
+  const [sessionGroups, setSessionGroups] = useState<string[]>([]);
+  const sessionPath = useRef("/api/sessions");
+  const [edit, setEdit] = useState<{id: string; field: "title" | "groupName" | "cwd"; value: string} | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [presets, setPresets] = useState<AgentPreset[]>([]);
+  const [presetsBySession, setPresetsBySession] = useState<Record<string, string>>({});
+  const selectedPresetId = activeSessionId ? presetsBySession[activeSessionId] : undefined;
+  const updatePreset = useCallback((sessionId: string, presetId: string) => {
+    setPresetsBySession(previous => {
+      const next = { ...previous };
+      if (presetId) next[sessionId] = presetId;
+      else delete next[sessionId];
+      return next;
+    });
+  }, []);
+  const [plugins, setPlugins] = useState<PluginStatus[]>([]);
+  const [pluginFiles, setPluginFiles] = useState<PluginFile[]>([]);
+  const [commands, setCommands] = useState<CommandInfo[]>([]);
+  const [runningAction, setRunningAction] = useState<string | null>(null);
+  const [commandOutput, setCommandOutput] = useState<string | null>(null);
+  const [widgets, setWidgets] = useState<RenderedWidget[]>([]);
+  const [kernelLive, setKernelLive] = useState(false);
+
+  // Chat state
+  const [drafts, setDrafts] = useState(loadDrafts);
+  const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
+  useLayoutEffect(() => saveDrafts(drafts), [drafts]);
+
+  function updateDraft(id: string, text: string) {
+    setDrafts(previous => {
+      const next = { ...previous };
+      if (text) next[id] = text;
+      else delete next[id];
+      return next;
+    });
+  }
+
+  const settleQueuedDraft = useCallback((id: string, submitted: string, accepted: boolean) => {
+    const pending = loadDrafts(PENDING_QUEUE_KEY);
+    if (pending[id] === submitted) {
+      delete pending[id];
+      saveDrafts(pending, PENDING_QUEUE_KEY);
+    }
+    if (accepted) setDrafts(previous => {
+      if (previous[id] !== submitted) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const [chatError, updateChatError] = useState<string | null>(null);
+  const chatErrorEpochRef = useRef(0);
+  const setChatError = useCallback<typeof updateChatError>(next => {
+    if (next !== null) ++chatErrorEpochRef.current;
+    updateChatError(next);
+  }, []);
+  const [messagesFailed, setMessagesFailed] = useState(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [changingSession, setChangingSession] = useState(false);
+  const mountedRef = useRef(false);
+  const sessionsReqIdRef = useRef(0);
+  const loadReqIdRef = useRef(0);
+  const messagesAbortRef = useRef<AbortController | null>(null);
+  const metadataReqId = useRef({ backends: 0, plugins: 0, widgets: 0 });
+  const [streamingSource, setStreamingSource] = useState<{ backendId: string; model?: string } | null>(null);
+  const [streamingText, setStreamingText] = useState("");
+  const [streamingThinking, setStreamingThinking] = useState("");
+  const [streamingTools, setStreamingTools] = useState<ToolCallTrace[]>([]);
+  const [streamingUsage, setStreamingUsage] = useState<UsageInfo>();
+  const [statusLine, setStatusLine] = useState("");
+  const [runsBySession, setRunsBySession] = useState<Record<string, SessionRunState>>({});
+  const runsRequest = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const [sending, setSending] = useState<Set<string>>(new Set());
+  const [reading, setReading] = useState<string | null>(null);
+  const streamRef = useRef<AbortController | null>(null);
+  const [failedReplay, setFailedReplay] = useState<{ runId: string; message: string } | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  // Plugin editor state
+  const [selectedFile, setSelectedFile] = useState<string>("");
+  const [editorSource, setEditorSource] = useState<string>("");
+  const [newFilename, setNewFilename] = useState<string>("");
+  const [template, setTemplate] = useState<keyof typeof PLUGIN_TEMPLATES>("command");
+  const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>({});
+  const [configDraft, setConfigDraft] = useState<{name: string; text: string} | null>(null);
+  const [updatingPlugin, setUpdatingPlugin] = useState(false);
+  const [verifyingPlugin, setVerifyingPlugin] = useState(false);
+  const verifyReqId = useRef(0);
+  const selectedPlugin = pluginFiles.find(f => f.filename === selectedFile)?.pluginName;
+  useEffect(() => setConfigDraft(null), [selectedPlugin]);
+  const configText = configDraft && configDraft.name === selectedPlugin ? configDraft.text
+    : JSON.stringify(selectedPlugin && Object.hasOwn(configs, selectedPlugin) ? configs[selectedPlugin] : {}, null, 2);
+  const [rollbackOnError, setRollbackOnError] = useState<boolean>(true);
+  const [pluginNotice, setPluginNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+
+  const [branchDraft, setBranchDraft] = useState<{ messageId: string; backendId: string } | null>(null);
+  const [isBranching, setIsBranching] = useState(false);
+  const branch = activeSession?.branch;
+  const listedParent = sessions.find(s => s.id === branch?.parentId);
+  const hiddenParentId = listedParent ? undefined : branch?.parentId;
+  const [parentLookup, setParentLookup] = useState<{id: string; session: SessionRecord | null}>();
+  const parentSession = listedParent ?? (parentLookup?.id === hiddenParentId ? parentLookup?.session : undefined);
+  const sessionBusy = changingSession || isBranching;
+  const activeRun = activeSessionId ? runsBySession[activeSessionId]?.activeRun : null;
+  const queue = activeSessionId ? runsBySession[activeSessionId]?.queue : undefined;
+  const replayError = failedReplay && failedReplay.runId === activeRun?.runId ? failedReplay.message : null;
+  const isActiveRunning = !!activeRun || !!reading;
+  const locked = sessionBusy || isActiveRunning || (!!activeSessionId && sending.has(activeSessionId));
+  const composerDisabled = sessionBusy || isLoadingMessages || messagesFailed || !activeSession;
+  const backendMissing = !!activeSession && !!backends && !backends.some(b => b.id === activeSession.backendId);
+  const sendDisabled = composerDisabled || !backends || backendMissing || (!!activeSessionId && sending.has(activeSessionId));
+
+  const preset = presets.find(p => p.id === selectedPresetId &&
+    (!p.backendId || p.backendId === activeSession?.backendId));
+  useLayoutEffect(() => {
+    if (activeSessionId && selectedPresetId && !preset) updatePreset(activeSessionId, "");
+  }, [activeSessionId, selectedPresetId, preset, updatePreset]);
+
+  const reportError = useCallback((error: unknown) => setChatError(errorText(error)), []);
+
+  useEffect(() => {
+    setParentLookup(undefined);
+    if (!hiddenParentId) return;
+    const controller = new AbortController();
+    const {signal} = controller;
+    async function lookup(id: string) {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/messages`, {signal});
+      if (!res.ok && res.status !== 404) throw new Error(await readApiError(res, "无法确认原会话"));
+      const session = res.status === 404 ? null : (await res.json()).session;
+      if (!signal.aborted) setParentLookup({id, session});
+    }
+    void lookup(hiddenParentId).catch(error => {
+      if (!signal.aborted) reportError(error);
+    });
+    return () => controller.abort();
+  }, [hiddenParentId, reportError]);
+
+  const refreshMetadata = useCallback(() => {
+    async function refresh(part: keyof typeof metadataReqId.current) {
+      const id = ++metadataReqId.current[part];
+      const current = () => mountedRef.current && id === metadataReqId.current[part];
+      try {
+        const data = await (await api(`/api/${part}`)).json();
+        if (!current()) return;
+        if (part === "backends") setBackends(data.backends);
+        if (part === "widgets") setWidgets(data.widgets);
+        if (part === "plugins") {
+          setPlugins(data.plugins);
+          setPresets(data.presets);
+          setPluginFiles(data.files);
+          setConfigs(data.configs);
+          setCommands(data.commands);
+        }
+      } catch (error) {
+        if (current()) setChatError(previous => previous ?? errorText(error));
+      }
+    }
+
+    void refresh("backends");
+    void refresh("widgets");
+    return refresh("plugins");
+  }, []);
+
+  const loadMessages = useCallback(async (sessionId: string | null) => {
+    const reqId = ++loadReqIdRef.current;
+    const sessionsVersion = sessionsReqIdRef.current;
+    const current = () => reqId === loadReqIdRef.current;
+    messagesAbortRef.current?.abort();
+    setMessagesFailed(false);
+    setIsLoadingMessages(!!sessionId);
+    if (!sessionId) return;
+    const controller = new AbortController();
+    messagesAbortRef.current = controller;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!current()) return;
+      if (sessionsVersion === sessionsReqIdRef.current) {
+        setSessions(previous => previous.map(s => s.id === sessionId && s.updatedAt <= data.session.updatedAt
+          ? data.session : s));
+      }
+      // History is append-only. Keep frames delivered while this snapshot was in flight.
+      setMessages(previous => {
+        const ids = new Set(data.messages.map((message: MessageRecord) => message.id));
+        return [...data.messages, ...previous.filter(message => !ids.has(message.id))];
+      });
+    } catch (error) {
+      if (current()) {
+        setMessagesFailed(true);
+        reportError(error);
+      }
+    } finally {
+      if (reqId === loadReqIdRef.current) {
+        setIsLoadingMessages(false);
+        messagesAbortRef.current = null;
+      }
+    }
+  }, [reportError]);
+
+  const refreshRuns = useCallback(async () => {
+    const id = ++runsRequest.current;
+    try {
+      const { runs }: { runs: SessionRunState[] } = await (await api("/api/runs")).json();
+      if (mountedRef.current && id === runsRequest.current) {
+        setRunsBySession(Object.fromEntries(runs.map(run => [run.sessionId, run])));
+        const pending = loadDrafts(PENDING_QUEUE_KEY);
+        for (const { sessionId, queue } of runs) {
+          const submitted = pending[sessionId];
+          if (submitted && queue.some(item => item.prompt === submitted.trim())) {
+            settleQueuedDraft(sessionId, submitted, true);
+          }
+        }
+      }
+    } catch (error) {
+      if (mountedRef.current && id === runsRequest.current) reportError(error);
+    }
+  }, [reportError, settleQueuedDraft]);
+
+  const pollRuns = !kernelLive && Object.keys(runsBySession).length > 0;
+  useEffect(() => {
+    if (!pollRuns) return;
+    let pending = false;
+    const timer = setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      await refreshRuns();
+      pending = false;
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [pollRuns, refreshRuns]);
+
+  function clearStreamingMessage() {
+    setStreamingText("");
+    setStreamingThinking("");
+    setStreamingTools([]);
+    setStreamingUsage(undefined);
+  }
+
+  const detachStream = useCallback(() => {
+    streamRef.current?.abort();
+    streamRef.current = null;
+    setReading(null);
+    setStreamingSource(null);
+    clearStreamingMessage();
+    setStatusLine("");
+  }, []);
+
+  const selectSession = useCallback((id: string | null) => {
+    if (id !== activeSessionIdRef.current) {
+      ++chatErrorEpochRef.current;
+      detachStream();
+    }
+    setFailedReplay(null);
+    activeSessionIdRef.current = id;
+    void refreshRuns();
+    setActiveSessionId(id);
+    setEdit(null);
+    setBranchDraft(null);
+    setMessages(previous => previous[0]?.sessionId === id ? previous : []);
+    setTab("chat");
+    setChatError(null);
+    void loadMessages(id);
+  }, [loadMessages, detachStream, refreshRuns]);
+
+  const refreshSessions = useCallback(async () => {
+    const reqId = ++sessionsReqIdRef.current;
+    const current = () => mountedRef.current && reqId === sessionsReqIdRef.current;
+    try {
+      const { sessions, groups }: { sessions: SessionRecord[]; groups: string[] } =
+        await (await api(sessionPath.current)).json();
+      if (!current()) return;
+      setSessions(sessions);
+      setSessionGroups(groups);
+      if (!sessions.some(s => s.id === activeSessionIdRef.current)) {
+        selectSession(sessions[0]?.id ?? null);
+      }
+      return sessions;
+    } catch (error) {
+      if (current()) reportError(error);
+    }
+  }, [reportError, selectSession]);
+
+  function changeFilters(next: typeof filters) {
+    const params = new URLSearchParams();
+    if (next.searchQuery.trim()) params.set("q", next.searchQuery.trim());
+    if (next.archivedFilter !== "active") params.set("archived", next.archivedFilter);
+    if (next.groupFilter) params.set("group", next.groupFilter);
+    sessionPath.current = "/api/sessions" + (params.size ? "?" + params : "");
+    setFilters(next);
+    setEdit(null);
+    void refreshSessions();
+  }
+
+  const openCreatedSession = useCallback(async (session: SessionRecord) => {
+    if (!mountedRef.current) return;
+    ++sessionsReqIdRef.current;
+    const filtered = sessionPath.current !== "/api/sessions";
+    sessionPath.current = "/api/sessions";
+    setFilters(defaultFilters);
+    if (filtered) {
+      setSessions([session]);
+      setSessionGroups([]);
+    } else {
+      setSessions(previous => [session, ...previous.filter(s => s.id !== session.id)]);
+    }
+    selectSession(session.id);
+    await refreshSessions();
+  }, [refreshSessions, selectSession]);
+
+  const createSession = useCallback(async (backendId: string) => {
+    setChangingSession(true);
+    try {
+      const res = await api("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backendId }),
+      });
+      const { session } = await res.json();
+      await openCreatedSession(session);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setChangingSession(false);
+    }
+  }, [openCreatedSession, reportError]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshRuns();
+    let disposed = false;
+    setChangingSession(true);
+    void refreshSessions().then(async list => {
+      if (disposed || !list) return;
+      if (!list.length) await createSession("local:harness");
+    }).catch(reportError).finally(() => {
+      if (!disposed) {
+        setChangingSession(false);
+        void refreshMetadata();
+      }
+    });
+    return () => {
+      disposed = true;
+      mountedRef.current = false;
+      ++sessionsReqIdRef.current;
+      activeSessionIdRef.current = null;
+      ++loadReqIdRef.current;
+      messagesAbortRef.current?.abort();
+      detachStream();
+    };
+  }, [refreshMetadata, refreshSessions, createSession, selectSession, reportError, detachStream, refreshRuns]);
+
+  const retrySync = useCallback(() => {
+    setFailedReplay(null);
+    void refreshRuns();
+    const id = activeSessionIdRef.current;
+    if (id && !streamRef.current) void loadMessages(id);
+  }, [refreshRuns, loadMessages]);
+
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/events");
+    es.onopen = () => {
+      setKernelLive(true);
+      retrySync();
+    };
+    es.onerror = () => setKernelLive(false);
+    es.onmessage = (ev) => {
+      const { event, payload } = JSON.parse(ev.data);
+      if (event.startsWith("plugin:") || event === "run:end") void refreshMetadata();
+      if (event === "run:start" || event === "run:end" || event === "queue:updated") {
+        // Read authoritative state even for delayed end events from a previous turn.
+        void refreshRuns();
+      }
+      if (event === "run:end" && payload.sessionId === activeSessionIdRef.current) {
+        if (!streamRef.current) void loadMessages(payload.sessionId);
+        if (payload.error && !payload.aborted) reportError(payload.error);
+      }
+    };
+    return () => es.close();
+  }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, streamingText]);
+
+  const pluginError = (error: unknown) => setPluginNotice({ ok: false, text: errorText(error) });
+
+  const resetVerification = () => {
+    verifyReqId.current++;
+    setVerifyingPlugin(false);
+    setPluginNotice(null);
+  };
+
+  const openPluginFile = async (filename: string) => {
+    resetVerification();
+    try {
+      const res = await api(`/api/plugins/file/${encodeURIComponent(filename)}`);
+      const data = await res.json();
+      resetVerification();
+      setSelectedFile(filename);
+      setConfigDraft(null);
+      setEditorSource(data.source);
+    } catch (error) {
+      pluginError(error);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "plugins" && !selectedFile && pluginFiles.length > 0) {
+      void openPluginFile(pluginFiles[0]!.filename);
+    }
+  }, [tab, selectedFile, pluginFiles]);
+
+  const rowBusy = (id: string) => sessionBusy || runsBySession[id]?.running || sending.has(id) || reading === id;
+
+  const patchSession = async (id: string, patch: SessionUpdatePatch) => {
+    if (rowBusy(id)) return;
+    setChangingSession(true);
+    setChatError(null);
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const { session }: { session: SessionRecord } = await res.json();
+      setEdit(null);
+      ++sessionsReqIdRef.current;
+      const view = session.archivedAt === undefined ? "active" : "archived";
+      if (patch.archived !== undefined && view !== archivedFilter) {
+        const remaining = sessions.filter(s => s.id !== id);
+        setSessions(remaining);
+        if (activeSessionIdRef.current === id) selectSession(remaining[0]?.id ?? null);
+      } else {
+        setSessions(previous => previous.map(s => s.id === session.id ? session : s));
+      }
+      await refreshSessions();
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setChangingSession(false);
+    }
+  };
+
+  function editForm(disabled: boolean) {
+    if (!edit) return null;
+    const cwd = edit.field === "cwd";
+    const label = cwd ? "工作目录" : edit.field === "title" ? "会话标题" : "分组名称（留空清除）";
+    const save = () => void patchSession(edit.id, {[edit.field]:edit.value});
+    const cancel = () => {
+      setEdit(null);
+      setChatError(null);
+    };
+    return (
+      <form className="session-edit" onClick={e => e.stopPropagation()}
+        onSubmit={e => { e.preventDefault(); save(); }}>
+        <input autoFocus className={cwd ? "workspace-cwd-input" : "session-edit-input"} aria-label={label}
+          placeholder={label} value={edit.value} disabled={disabled}
+          onChange={e => setEdit({...edit,value:e.target.value})}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Escape") cancel();
+            if (e.key === "Enter") { e.preventDefault(); save(); }
+          }} />
+        <button className="btn btn-primary" type="button" disabled={disabled} onClick={save}>
+          {cwd ? "保存目录" : "保存"}
+        </button>
+        <button className="btn" type="button" disabled={sessionBusy} onClick={cancel}>取消编辑</button>
+      </form>
+    );
+  }
+
+  const handleDeleteSession = async (id: string) => {
+    if (rowBusy(id)) return;
+    setChangingSession(true);
+    setChatError(null);
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      updateDraft(id, "");
+      updatePreset(id, "");
+      const remaining = sessions.filter(s => s.id !== id);
+      ++sessionsReqIdRef.current;
+      setSessions(remaining);
+      if (activeSessionId === id) selectSession(remaining[0]?.id ?? null);
+      await refreshSessions();
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setChangingSession(false);
+    }
+  };
+
+  const createBranch = async () => {
+    if (!activeSession || !branchDraft || locked || composerDisabled) return;
+    setIsBranching(true);
+    setChatError(null);
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(activeSession.id)}/branch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(branchDraft),
+      });
+      const { session } = await res.json();
+      await openCreatedSession(session);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setIsBranching(false);
+    }
+  };
+
+  const openParent = () => {
+    if (!parentSession || sessionBusy) return;
+    if (!listedParent) {
+      setSessions([parentSession]);
+      changeFilters({...defaultFilters, archivedFilter:parentSession.archivedAt === undefined ? "active" : "archived"});
+    }
+    selectSession(parentSession.id);
+  };
+
+  const bringBack = (message: MessageRecord) => {
+    if (!parentSession || !activeSession || sessionBusy) return;
+    const draft = drafts[parentSession.id] ?? "";
+    updateDraft(parentSession.id, withQuote(draft, activeSession.title, message));
+    openParent();
+  };
+
+  const attachStream = useCallback(async (
+    sessionId: string, expectedRunId?: string, submitted?: Response, sentDraft?: string,
+  ) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    streamRef.current = controller;
+    setReading(sessionId);
+    setStatusLine("Connecting...");
+    try {
+      const response = submitted ?? await api(`/api/sessions/${encodeURIComponent(sessionId)}/stream`, { signal });
+      if (signal.aborted) {
+        await response.body?.cancel();
+        return;
+      }
+      if (response.status === 204) {
+        setRunsBySession(previous => {
+          if (previous[sessionId]?.activeRun?.runId !== expectedRunId) return previous;
+          const next = { ...previous };
+          delete next[sessionId];
+          return next;
+        });
+        return;
+      }
+      if (!response.body) throw new Error("Missing response stream");
+      const runId = response.headers.get("X-Videcy-Run-Id");
+      if (!submitted && runId !== expectedRunId) void refreshRuns();
+      const reader = response.body.getReader();
+      // GET is already tied to signal. The submitted POST owns a separate reader.
+      if (submitted) {
+        const cancel = () => void reader.cancel();
+        const off = () => signal.removeEventListener("abort", cancel);
+        signal.addEventListener("abort", cancel, { once: true });
+        void reader.closed.then(off, off);
+      }
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let sawDone = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (signal.aborted) return;
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n");
+        buffer = done ? "" : lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          const event = JSON.parse(line.slice(5)) as RunStreamEvent;
+          switch (event.type) {
+            case "user_message":
+              setMessages(prev => upsertMessage(prev, event.message));
+              break;
+            case "assistant_message":
+              sawDone = true;
+              setMessages(prev => upsertMessage(prev, event.message));
+              clearStreamingMessage();
+              break;
+            case "source": setStreamingSource(event); break;
+            case "status": setStatusLine(event.message); break;
+            case "thinking_delta":
+              setStatusLine("Thinking…");
+              setStreamingThinking(prev => prev + event.text);
+              break;
+            case "tool_call":
+            case "tool_result":
+              setStreamingTools(prev => applyToolEvent(prev, event));
+              break;
+            case "usage":
+              setStreamingUsage(prev => mergeUsage(prev, event));
+              break;
+            case "text_delta": setStreamingText(prev => prev + event.text); break;
+            case "error": setChatError(event.message); break;
+            case "done":
+              sawDone = true;
+              setStatusLine("");
+              break;
+          }
+        }
+        if (done) break;
+      }
+      if (!sawDone) throw new Error("回复流提前结束，正在同步历史");
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!submitted && expectedRunId) setFailedReplay({ runId: expectedRunId, message: errorText(error) });
+      else reportError(error);
+      if (sentDraft !== undefined) {
+        setDrafts(prev => prev[sessionId] ? prev : { ...prev, [sessionId]: sentDraft });
+      }
+    } finally {
+      if (!signal.aborted) {
+        await refreshRuns();
+        if (streamRef.current === controller) {
+          detachStream();
+          // A queued turn may already have finished before the run snapshot arrived.
+          void loadMessages(sessionId);
+          void refreshSessions();
+        }
+      }
+    }
+  }, [loadMessages, refreshRuns, refreshSessions, reportError, detachStream]);
+
+  useEffect(() => {
+    if (!activeSessionId || !activeRun || sending.has(activeSessionId) || reading || streamRef.current ||
+        isLoadingMessages || messagesFailed || failedReplay?.runId === activeRun.runId) return;
+    void attachStream(activeSessionId, activeRun.runId);
+  }, [activeSessionId, activeRun, reading, sending, isLoadingMessages, messagesFailed, failedReplay, attachStream]);
+
+  const handleSend = async (overridePrompt?: string) => {
+    const text = (overridePrompt ?? prompt).trim();
+    if (!text || sendDisabled || !activeSession) return;
+    const { id, backendId, model } = activeSession;
+    setSending(previous => new Set(previous).add(id));
+    const submittingDraft = overridePrompt === undefined && !isActiveRunning;
+    // Persist the cleared composer even if this view unmounts before the POST headers arrive.
+    const queueingDraft = overridePrompt === undefined && isActiveRunning;
+    if (submittingDraft) updateDraft(id, "");
+    if (queueingDraft) saveDrafts({ ...loadDrafts(PENDING_QUEUE_KEY), [id]: prompt }, PENDING_QUEUE_KEY);
+    setChatError(null);
+    try {
+      const response = await api(`/api/sessions/${encodeURIComponent(id)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: text, backendId, model, presetId: preset?.id, enqueue: isActiveRunning || undefined }),
+      });
+      if (queueingDraft) settleQueuedDraft(id, prompt, true);
+      if (response.status === 202) {
+        await response.json();
+        await refreshRuns();
+      } else if (activeSessionIdRef.current === id) {
+        detachStream();
+        void attachStream(id, undefined, response, overridePrompt === undefined ? prompt : undefined);
+      } else {
+        await response.body?.cancel();
+        if (mountedRef.current) void refreshRuns();
+      }
+    } catch (error) {
+      if (queueingDraft) settleQueuedDraft(id, prompt, false);
+      if (submittingDraft) setDrafts(prev => prev[id] ? prev : { ...prev, [id]: prompt });
+      if (activeSessionIdRef.current === id) reportError(error);
+    } finally {
+      setSending(previous => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  const changeRun = async (id: string, itemId?: string) => {
+    const action = itemId ? "queue/" + encodeURIComponent(itemId) : "cancel";
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/${action}`, { method: itemId ? "DELETE" : "POST" });
+      await refreshRuns();
+    } catch (error) {
+      if (activeSessionIdRef.current === id) reportError(error);
+    }
+  };
+
+  const runAction = async (action: WidgetAction) => {
+    setRunningAction(action.command);
+    setCommandOutput(null);
+    try {
+      const res = await api(`/api/commands/${encodeURIComponent(action.command.replace(/^\//, ""))}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ args: action.args, sessionId: activeSession?.id }),
+      });
+      setCommandOutput((await res.json()).output);
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setRunningAction(null);
+    }
+  };
+
+  const updatePlugin = async (name: string, field: "enabled" | "config", value: unknown) => {
+    setUpdatingPlugin(true);
+    resetVerification();
+    try {
+      await api(`/api/plugins/${encodeURIComponent(name)}/${field}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [field]: value }),
+      });
+      setPluginNotice({ ok: true, text: name + (field === "config" ? " 配置已保存" : value ? " 已启用" : " 已禁用") });
+    } catch (error) {
+      pluginError(error);
+    } finally {
+      await refreshMetadata();
+      setUpdatingPlugin(false);
+    }
+  };
+
+  const parseConfig = () => {
+    const config: unknown = JSON.parse(configText);
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("配置必须是 JSON 对象");
+    return config;
+  };
+
+  const saveConfig = (name: string) => {
+    try {
+      void updatePlugin(name, "config", parseConfig());
+    } catch (error) {
+      pluginError(error);
+    }
+  };
+
+  const handleVerifyPlugin = async () => {
+    const id = ++verifyReqId.current;
+    setPluginNotice(null);
+    try {
+      const config = selectedPlugin && !selectedPlugin.startsWith("core:") ? parseConfig() : undefined;
+      setVerifyingPlugin(true);
+      const res = await api("/api/plugins/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({filename: selectedFile.trim(), source: editorSource, config}),
+      });
+      const result: PluginVerifyResult = await res.json();
+      if (id !== verifyReqId.current) return;
+      const elapsed = `${result.durationMs.toFixed(1)} ms`;
+      if (!result.ok) return pluginError(`Verify failed (${elapsed}) · ${result.error}`);
+      const capabilities = Object.entries(result.capabilities)
+        .filter(([, names]) => names.length)
+        .map(([kind, names]) => `${kind}: ${names.join(", ")}`);
+      const summary = [
+        `Verified "${result.pluginName}" (${elapsed}, ${result.disposablesCount} disposables)`,
+        capabilities.join(" · ") || "无注册能力",
+      ];
+      if (result.missingDependencies?.length) summary.push("缺失依赖 " + result.missingDependencies.join(", "));
+      setPluginNotice({ok: true, text: summary.join(" · ")});
+    } catch (error) {
+      if (id === verifyReqId.current) pluginError(error);
+    } finally {
+      if (id === verifyReqId.current) setVerifyingPlugin(false);
+    }
+  };
+
+  const handleSavePlugin = async () => {
+    const filename = selectedFile.trim();
+    if (!filename) return;
+    resetVerification();
+    try {
+      const res = await api(`/api/plugins/file/${encodeURIComponent(filename)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: editorSource, rollbackOnError }),
+      });
+      const { status } = await res.json();
+      if (status.error) pluginError(status.error);
+      else setPluginNotice({
+        ok: true,
+        text: status.status === "disabled" ? `已保存 "${status.name}"，插件仍处于禁用状态。` : `Hot-reloaded "${status.name}" (${status.disposablesCount} disposables active).`,
+      });
+    } catch (error) {
+      pluginError(error);
+    }
+    await refreshMetadata();
+  };
+
+  const handleCreateNewPlugin = async () => {
+    const raw = newFilename.trim();
+    if (!raw) return;
+    const filename = /\.m?[jt]s$/.test(raw) ? raw : `${raw}.ts`;
+    const name = filename.replace(/\.m?[jt]s$/, "");
+    let source = PLUGIN_TEMPLATES[template];
+    if (/\.m?js$/.test(filename)) {
+      source = source.replace(/^import type .*?;\n\n/, "").replace(/: VidecyPlugin| satisfies VidecyPlugin/g, "");
+    }
+    resetVerification();
+    setSelectedFile(filename);
+    setConfigDraft(null);
+    setEditorSource(source.replace(/user:custom-demo/g, () => `user:${name}`));
+    setNewFilename("");
+    setPluginNotice({ ok: true, text: `Drafted ${filename}. Click "Save & Hot-Reload" to mount.` });
+  };
+
+  const handleDeletePlugin = async () => {
+    if (!selectedFile) return;
+    resetVerification();
+    try {
+      await api(`/api/plugins/file/${encodeURIComponent(selectedFile)}`, { method: "DELETE" });
+      await refreshMetadata();
+      resetVerification();
+      setSelectedFile("");
+      setEditorSource("");
+      setPluginNotice({ ok: true, text: `Unmounted and deleted ${selectedFile}.` });
+    } catch (error) {
+      pluginError(error);
+    }
+  };
+
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspection, setInspection] = useState<{context: SessionContextSnapshot; stats: UsageStatsSummary} | null>(null);
+  const [inspectorError, setInspectorError] = useState<string | null>(null);
+  const inspectorReqId = useRef(0);
+  const inspectId = inspectorOpen && tab === "chat" ? activeSession?.id : undefined;
+  const [inspectorRevision, setInspectorRevision] = useState(0);
+  const previousRuns = useRef(runsBySession);
+  useEffect(() => {
+    // Polls can observe a completed run or FIFO handoff without a run:end event.
+    const previous = previousRuns.current;
+    previousRuns.current = runsBySession;
+    if (inspectId && Object.values(previous).some(({sessionId, activeRun}) =>
+      activeRun && activeRun.runId !== runsBySession[sessionId]?.activeRun?.runId
+    )) setInspectorRevision(revision => revision + 1);
+  }, [runsBySession, inspectId]);
+
+  const lastMessageId = messages.at(-1)?.id;
+  useEffect(() => {
+    setInspection(null);
+    setInspectorError(null);
+    if (!inspectId) return;
+    const reqId = ++inspectorReqId.current;
+    const controller = new AbortController();
+    const query = preset ? "?presetId=" + encodeURIComponent(preset.id) : "";
+    const read = async (path: string) => (await api(path, {signal: controller.signal})).json();
+    Promise.all([read(`/api/sessions/${encodeURIComponent(inspectId)}/context${query}`), read("/api/stats")])
+      .then(([context, stats]) => {
+        if (reqId === inspectorReqId.current) setInspection({context, stats});
+      }).catch(error => {
+        if (reqId === inspectorReqId.current) setInspectorError(errorText(error));
+      });
+    return () => {
+      ++inspectorReqId.current;
+      controller.abort();
+    };
+  }, [inspectId, inspectorRevision, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const toggleInspector = useCallback(() => {
+    if (!activeSession) return;
+    setTab("chat");
+    setInspectorOpen(open => tab === "plugins" || !open);
+  }, [activeSession, tab]);
+
+  useLayoutEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (e.isComposing) return;
+      if (paletteOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPaletteOpen(false);
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (!e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen(open => !open);
+      } else if (e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        toggleInspector();
+      }
+    }
+    document.addEventListener("keydown", shortcut, true);
+    return () => document.removeEventListener("keydown", shortcut, true);
+  }, [paletteOpen, toggleInspector]);
+
+  async function exportSessionMarkdown(sessionId: string) {
+    setExporting(true);
+    setChatError(null);
+    const epoch = chatErrorEpochRef.current;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}/export`);
+      const encoded = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      if (!encoded) throw new Error("导出响应缺少附件文件名");
+      const link = document.createElement("a");
+      link.setAttribute("download", decodeURIComponent(encoded));
+      const blob = new Blob([await res.text()], {type:"text/markdown; charset=utf-8"});
+      const url = URL.createObjectURL(blob);
+      try {
+        link.href = url;
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (error) {
+      if (activeSessionIdRef.current === sessionId && epoch === chatErrorEpochRef.current) reportError(error);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const paletteItems: CommandPaletteItem[] = paletteOpen ? [
+    {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
+      onSelect:() => createSession(activeSession?.backendId || "local:harness")},
+    {id:"action:chat",group:"action",label:"切换到工作台",keywords:"Workbench",active:tab === "chat",
+      onSelect:() => setTab("chat")},
+    {id:"action:plugins",group:"action",label:"切换到 Plugin Studio",keywords:"插件",active:tab === "plugins",
+      onSelect:() => setTab("plugins")},
+    {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:"⌘⇧I",
+      disabled:!activeSession,onSelect:toggleInspector},
+    {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
+      disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSessionMarkdown(activeSession!.id)},
+    ...sessions.map((s): CommandPaletteItem => ({
+      id:"session:"+s.id,group:"session",label:s.title,description:[s.backendId,s.groupName].filter(Boolean).join(" · "),
+      badge:runsBySession[s.id]?.running || reading === s.id ? "运行中" : undefined,
+      active:s.id === activeSessionId,disabled:sessionBusy,onSelect:() => selectSession(s.id),
+    })),
+    ...commands.map((c): CommandPaletteItem => ({
+      id:"command:"+c.name,group:"command",label:"/"+c.name,description:c.description,
+      disabled:!!runningAction,onSelect:() => runAction({label:c.name,command:c.name}),
+    })),
+    ...(backends ?? []).map((b): CommandPaletteItem => ({
+      id:"backend:"+b.id,group:"backend",label:b.name,description:b.id,active:b.id === activeSession?.backendId,
+      disabled:locked || !activeSession,disabledReason:"运行中不可切换",
+      onSelect:() => {
+        if (activeSession && b.id !== activeSession.backendId) return patchSession(activeSession.id,{backendId:b.id});
+      },
+    })),
+    ...[...presets.filter(p => !p.backendId || p.backendId === activeSession?.backendId), {id:"",name:"清除预设"}]
+      .map((p): CommandPaletteItem => ({
+        id:"preset:"+p.id,group:"preset",label:p.name,keywords:p.id,active:p.id === (preset?.id ?? ""),
+        disabled:locked || !activeSession,disabledReason:"运行中不可切换",
+        onSelect:() => updatePreset(activeSession!.id,p.id),
+      })),
+  ] : [];
+
+  const renderWidgets = (slot: "sidebar" | "header" | "composer") => {
+    const items = widgets.filter(w => w.slot === slot);
+    if (!items.length) return null;
+    return <div className={slot === "sidebar" ? "widget-slot" : slot + "-widgets"}>
+      {slot === "sidebar" && <div className="section-label">Plugin Slot · Sidebar</div>}
+      {items.map(({id, title, payload: raw}) => {
+        const payload = widgetPayload(raw);
+        return <div key={id} className="widget-card">
+          <div className="widget-header">
+            <span>{title}</span>
+            {payload.badge && <span className="badge">{payload.badge}</span>}
+          </div>
+          {payload.kv && <div className="widget-kv">
+            {payload.kv.map(row => <div key={row.label} className="kv-row">
+              <span className="kv-k">{row.label}</span>
+              <span className="kv-v">{row.value}</span>
+            </div>)}
+          </div>}
+          {payload.markdown && <pre className="widget-md">{payload.markdown}</pre>}
+          <WidgetActions actions={payload.actions} onRunAction={runAction} runningAction={runningAction} />
+        </div>;
+      })}
+    </div>;
+  };
+
+  return (
+    <div className="layout">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-title">
+            <span className={`dot ${kernelLive ? "dot-ok" : "dot-off"}`} />
+            <strong>Videcy</strong>
+            <span className="pill">ADE v0</span>
+          </div>
+          <button className="btn btn-primary" disabled={sessionBusy} onClick={() => void createSession(activeSession?.backendId || "local:harness")}>
+            + New
+          </button>
+        </div>
+
+        <div className="section-label">Sessions</div>
+        <div className="session-filters">
+          <input type="search" className="session-search" aria-label="搜索会话" placeholder="搜索标题、分组或目录"
+            value={searchQuery} disabled={sessionBusy} onChange={e => changeFilters({...filters, searchQuery:e.target.value})} />
+          {(["active","archived"] as const).map(value => (
+            <button key={value} className="btn session-filter-tab" data-filter={value}
+              aria-pressed={archivedFilter === value} disabled={sessionBusy}
+              onClick={() => changeFilters({...filters, archivedFilter:value, groupFilter:""})}>
+              {value === "active" ? "活跃" : "已归档"}
+            </button>
+          ))}
+          <select className="session-group-filter" aria-label="按分组筛选" value={groupFilter} disabled={sessionBusy}
+            onChange={e => changeFilters({...filters, groupFilter:e.target.value})}>
+            <option value="">全部分组</option>
+            {groupFilter && !sessionGroups.includes(groupFilter) && <option value={groupFilter}>{groupFilter}</option>}
+            {sessionGroups.map(group => <option key={group} value={group}>{group}</option>)}
+          </select>
+        </div>
+        <div className="session-list">
+          {sessions.map(s => {
+            const busy = rowBusy(s.id);
+            return (
+              <div key={s.id} data-session-id={s.id}
+                className={`session-item ${s.id === activeSessionId ? "active" : ""}${sessionBusy ? " disabled" : ""}`}
+                aria-disabled={sessionBusy} onClick={() => !sessionBusy && selectSession(s.id)}>
+                {(runsBySession[s.id]?.running || reading === s.id) && <span className="session-run-dot" title="运行中" />}
+                <div className="session-meta">
+                  <div className="session-title">{s.title}</div>
+                  <div className="session-sub">{s.backendId}</div>
+                  {s.groupName && <span className="session-group-tag">{s.groupName}</span>}
+                </div>
+                {!!runsBySession[s.id]?.queue.length && (
+                  <span className="session-queue-badge">+{runsBySession[s.id].queue.length}</span>
+                )}
+                <div className="session-actions" onClick={e => e.stopPropagation()}>
+                  <button className="icon-btn" title="Delete session" data-action="delete" disabled={busy}
+                    onClick={() => void handleDeleteSession(s.id)}>×</button>
+                  <button data-action="rename" disabled={busy}
+                    onClick={() => setEdit({id:s.id, field:"title", value:s.title})}>重命名</button>
+                  <button data-action="group" disabled={busy}
+                    onClick={() => setEdit({id:s.id, field:"groupName", value:s.groupName ?? ""})}>分组</button>
+                  <button data-action="archive" disabled={busy}
+                    onClick={() => void patchSession(s.id, {archived:s.archivedAt === undefined})}>
+                    {s.archivedAt === undefined ? "归档" : "恢复"}
+                  </button>
+                </div>
+                {edit?.id === s.id && edit.field !== "cwd" && editForm(busy)}
+              </div>
+            );
+          })}
+          {!sessions.length && !sessionBusy && <div className="session-empty">没有匹配的会话</div>}
+        </div>
+
+        {renderWidgets("sidebar")}
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="tabs">
+            <button className={`tab ${tab === "chat" ? "active" : ""}`} onClick={() => setTab("chat")}>
+              Workbench
+            </button>
+            <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>
+              Plugin Studio ({plugins.length})
+            </button>
+          </div>
+
+          {renderWidgets("header")}
+          <div className="backend-picker">
+            <label htmlFor="backend-select">Subscription:</label>
+            <select
+              id="backend-select"
+              disabled={locked || !activeSession}
+              value={activeSession?.backendId ?? "local:harness"}
+              onChange={e => activeSession && void patchSession(activeSession.id, {backendId:e.target.value})}
+            >
+              {backendMissing && (
+                <option value={activeSession.backendId} disabled>✗ {activeSession.backendId} (已卸载)</option>
+              )}
+              {backends?.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.available ? "● " : "○ "}
+                  {b.name} [{b.kind}]
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="preset-picker">
+            <label htmlFor="preset-select">Agent</label>
+            <select id="preset-select" value={preset?.id ?? ""} disabled={locked || !activeSession}
+              onChange={e => activeSessionId && updatePreset(activeSessionId, e.target.value)}>
+              <option value="">无预设</option>
+              {presets.map(p => {
+                const incompatible = !!p.backendId && p.backendId !== activeSession?.backendId;
+                return (
+                  <option key={p.id} value={p.id} disabled={incompatible}>
+                    {p.name}{incompatible && ` [仅限 ${p.backendId}]`}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <div className="topbar-actions">
+            {tab === "chat" && <button className="btn inspector-toggle" aria-expanded={inspectorOpen}
+              disabled={!activeSession} onClick={toggleInspector}>Inspector</button>}
+            <button className="btn command-palette-trigger" type="button" aria-haspopup="dialog" aria-expanded={paletteOpen}
+              onClick={() => setPaletteOpen(open => !open)}>命令面板 <kbd className="kbd">⌘K</kbd></button>
+          </div>
+        </header>
+
+        {commandOutput !== null && <div className="command-output-bar" role="status">
+          <div><Markdown text={commandOutput} /></div>
+          <button className="icon-btn" aria-label="关闭命令输出" onClick={() => setCommandOutput(null)}>×</button>
+        </div>}
+        {replayError && (
+          <div className="chat-error" role="alert">
+            {replayError}
+            <button className="btn" onClick={retrySync}>重试续订</button>
+          </div>
+        )}
+        {chatError && (
+          <div className="chat-error" role="alert">
+            {chatError}
+            <button className="icon-btn" aria-label="关闭错误" onClick={() => setChatError(null)}>×</button>
+          </div>
+        )}
+
+        {tab === "chat" ? (
+          <div className="workbench">
+          <div className="chat-pane">
+            {activeSession && (
+              <div className="workspace-bar">
+                {edit?.field === "cwd" && edit.id === activeSession.id ? editForm(locked) : (
+                  <>
+                    <code className="workspace-cwd" title={activeSession.cwd}>{activeSession.cwd}</code>
+                    <button className="btn" disabled={locked}
+                      onClick={() => setEdit({id:activeSession.id, field:"cwd", value:activeSession.cwd})}>
+                      切换目录
+                    </button>
+                    <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
+                      onClick={() => void exportSessionMarkdown(activeSession.id)}>导出 MD</button>
+                  </>
+                )}
+              </div>
+            )}
+            {branch && (
+              <div className="branch-origin">
+                <span>{parentSession ? `分支自「${parentSession.title}」` : parentSession === null ? "原会话已删除" : "原会话待确认"} · 继承 {branch.inheritedCount} 条消息</span>
+                <button className="btn" disabled={!parentSession || sessionBusy}
+                  onClick={openParent}>
+                  回到原会话
+                </button>
+              </div>
+            )}
+            <div className="messages">
+              {!isLoadingMessages && !messagesFailed && messages.length === 0 && !streamingText && (
+                <div className="empty-state">
+                  <h2>Videcy Personal ADE</h2>
+                  <p>
+                    微核 + 本地热重载插件 + 多订阅统一会话。你可以随时切换右上角订阅后端继续当前对话，
+                    或切换到 <strong>Plugin Studio</strong> 直接热改本地插件。
+                  </p>
+                  <div className="chips">
+                    {commands.map((c) => (
+                      <button
+                        key={c.name}
+                        className="chip"
+                        disabled={sendDisabled}
+                        onClick={() => void handleSend(`/${c.name}`)}
+                      >
+                        /{c.name} — {c.description}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {messages.map((m, idx) => {
+                const prefix = branchDraft?.messageId === m.id ? messages.slice(0, idx + 1) : null;
+                return (
+                  <div key={m.id} className={`msg msg-${m.role}`}>
+                    <div className="msg-head">
+                      <span className="msg-role">{m.role === "user" ? "You" : "Assistant"}</span>
+                      {m.backendId && <span className="msg-backend">{m.backendId}</span>}
+                      {m.model && <span className="msg-model">{m.model}</span>}
+                      {m.meta?.finishReason === "aborted" ? (
+                        <span className="msg-meta-badge">已中断</span>
+                      ) : (m.meta?.error || m.meta?.finishReason === "error") ? (
+                        <span className="msg-meta-badge">错误</span>
+                      ) : null}
+                      {m.role === "assistant" && <MessageMetrics durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
+                    </div>
+                    {m.role === "assistant" && <MessageTrace thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
+                    <div className="msg-body">{m.role === "assistant" ? <Markdown text={m.content} /> : m.content}</div>
+                    {activeSession && isCompletedReply(m) && (
+                      <div className="msg-actions">
+                        <button className="btn" disabled={composerDisabled || locked}
+                          onClick={() => setBranchDraft({ messageId: m.id, backendId: activeSession.backendId })}>
+                          从这里分支
+                        </button>
+                        {branch && idx >= branch.inheritedCount && (
+                          <button className="btn" disabled={!parentSession || sessionBusy} onClick={() => bringBack(m)}>
+                            带回原会话
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {prefix && branchDraft && (
+                      <div className="branch-panel">
+                        <label htmlFor="branch-backend">目标订阅</label>
+                        <select id="branch-backend" value={branchDraft.backendId} disabled={locked}
+                          onChange={e => setBranchDraft({ messageId: m.id, backendId: e.target.value })}>
+                          {backends?.map(b => <option key={b.id} value={b.id}>{b.name} · {b.id}</option>)}
+                        </select>
+                        <span>复制 {prefix.length} 条消息 · 下一轮历史 {contextHistory(branchDraft.backendId, prefix).length} / {prefix.length}</span>
+                        <button className="btn btn-primary" disabled={locked} onClick={() => void createBranch()}>
+                          创建分支
+                        </button>
+                        <button className="btn" disabled={locked} onClick={() => setBranchDraft(null)}>取消</button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {(streamingText || streamingThinking || streamingTools.length > 0 || isActiveRunning || (activeSessionId && sending.has(activeSessionId))) && (
+                <div className="msg msg-assistant msg-streaming">
+                  <div className="msg-head">
+                    <span className="msg-role">Assistant</span>
+                    {streamingSource && <span className="msg-backend">{streamingSource.backendId}</span>}
+                    {streamingSource?.model && <span className="msg-model">{streamingSource.model}</span>}
+                    <MessageMetrics usage={streamingUsage} />
+                    {statusLine && <span className="msg-status">{statusLine}</span>}
+                  </div>
+                  <MessageTrace thinking={streamingThinking} toolCalls={streamingTools} />
+                  <div className="msg-body"><Markdown text={streamingText || "..."} /></div>
+                </div>
+              )}
+              <div ref={endRef} />
+            </div>
+
+            <div className="composer-wrap">
+              {activeSession && (
+                <div className="context-range">
+                  {isLoadingMessages ? "正在读取历史…" : messagesFailed ? (
+                    <>
+                      历史加载失败，发送已暂停{" "}
+                      <button className="btn" disabled={sessionBusy} onClick={() => {
+                        setChatError(null);
+                        void loadMessages(activeSession.id);
+                      }}>重试</button>
+                    </>
+                  ) : `下一轮上下文 · 历史消息 ${contextHistory(activeSession.backendId, messages).length} / ${messages.length}`}
+                </div>
+              )}
+              {commands.length > 0 && (
+                <div className="quick-cmds">
+                  {commands.map((c) => (
+                    <button key={c.name} className="cmd-pill" disabled={composerDisabled} onClick={() => activeSession && updateDraft(activeSession.id, `/${c.name} `)}>
+                      /{c.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!!queue?.length && (
+                <div className="queue-bar">
+                  {queue.map(item => (
+                    <div className="queue-item" key={item.id}>
+                      <span title={item.prompt}>{item.prompt}</span>
+                      <button className="icon-btn" aria-label={`移出队列 ${item.prompt}`}
+                        onClick={() => void changeRun(item.sessionId, item.id)}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {renderWidgets("composer")}
+              <div className="composer">
+                <textarea
+                  value={prompt}
+                  disabled={composerDisabled}
+                  onChange={(e) => activeSession && updateDraft(activeSession.id, e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder="Ask anything, or run /help, /plugins, /backends... (Enter to send)"
+                  rows={2}
+                />
+                <div className="composer-actions">
+                  {isActiveRunning && activeSessionId && (
+                    <button className="btn btn-danger" disabled={activeRun?.cancelling}
+                      onClick={() => void changeRun(activeSessionId)}>Stop</button>
+                  )}
+                  <button className="btn btn-primary" disabled={sendDisabled || !prompt.trim()} onClick={() => void handleSend()}>
+                    {isActiveRunning ? "加入队列" : "Send"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+          {inspectId && <InspectorPanel data={inspection?.context.sessionId === inspectId ? inspection : null}
+            onRunAction={runAction} runningAction={runningAction}
+            inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
+          </div>
+        ) : (
+          <div className="plugins-pane">
+            <div className="plugins-list">
+              <div className="section-label">Mounted Kernel Plugins</div>
+              {plugins.map((p) => (
+                <div key={p.name} className={`plugin-card ${p.status}`}>
+                  <div className="plugin-card-head">
+                    <strong>{p.name}</strong>
+                    <span className={`badge ${p.status === "error" ? "badge-err" : p.status === "disabled" ? "badge-disabled" : ""}`}>{p.status}</span>
+                  </div>
+                  {p.description && <div className="plugin-desc">{p.description}</div>}
+                  {!!p.dependencies?.length && <div className="plugin-meta">依赖 {p.dependencies.join(", ")}</div>}
+                  <div className="plugin-meta plugin-controls">
+                    <span>disposables: {p.disposablesCount}</span>
+                    {p.name.startsWith("core:") ? <span>内置核心</span> : p.filePath && (
+                      <button className="btn" data-action="toggle-plugin" disabled={updatingPlugin}
+                        onClick={() => void updatePlugin(p.name, "enabled", p.status === "disabled")}>
+                        {p.status === "disabled" ? "启用" : "禁用"}
+                      </button>
+                    )}
+                  </div>
+                  {p.error && <div className="plugin-err">{p.error}</div>}
+                </div>
+              ))}
+
+              <div className="section-label" style={{ marginTop: 16 }}>
+                Local Files (`plugins/`)
+              </div>
+              <div className="file-list">
+                {pluginFiles.map((f) => (
+                  <button
+                    key={f.filename}
+                    className={`file-item ${selectedFile === f.filename ? "active" : ""}`}
+                    onClick={() => void openPluginFile(f.filename)}
+                  >
+                    {f.filename}
+                  </button>
+                ))}
+              </div>
+
+              <div className="new-plugin-row">
+                <select className="template-select" aria-label="插件模板" value={template}
+                  onChange={e => setTemplate(e.target.value as keyof typeof PLUGIN_TEMPLATES)}>
+                  <option value="command">自定义命令</option>
+                  <option value="routing">智能路由策略</option>
+                  <option value="widget">UI 插槽挂件</option>
+                </select>
+                <input
+                  value={newFilename}
+                  onChange={(e) => setNewFilename(e.target.value)}
+                  placeholder="my-plugin.ts"
+                />
+                <button className="btn" onClick={() => void handleCreateNewPlugin()}>
+                  + Draft
+                </button>
+              </div>
+            </div>
+
+            <div className="plugin-editor">
+              <div className="editor-toolbar">
+                <strong>{selectedFile || "Select or draft a plugin"}</strong>
+                <div className="editor-actions">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={rollbackOnError}
+                      onChange={(e) => setRollbackOnError(e.target.checked)}
+                    />
+                    Rollback on error
+                  </label>
+                  <button className="btn" data-action="verify-plugin" disabled={!selectedFile || verifyingPlugin}
+                    onClick={() => void handleVerifyPlugin()}>
+                    {verifyingPlugin ? "Verifying..." : "Verify"}
+                  </button>
+                  <button className="btn btn-primary" disabled={!selectedFile} onClick={() => void handleSavePlugin()}>
+                    Save & Hot-Reload
+                  </button>
+                  <button className="btn btn-danger" disabled={!selectedFile} onClick={() => void handleDeletePlugin()}>
+                    Delete
+                  </button>
+                </div>
+              </div>
+
+              {pluginNotice && (
+                <div className={`notice ${pluginNotice.ok ? "notice-ok" : "notice-err"}`}>
+                  {pluginNotice.text}
+                </div>
+              )}
+
+              {selectedPlugin && !selectedPlugin.startsWith("core:") && (
+                <div className="plugin-config-box">
+                  <label htmlFor="plugin-config">JSON 配置 · {selectedPlugin}</label>
+                  <button className="btn" data-action="save-config" disabled={updatingPlugin}
+                    onClick={() => saveConfig(selectedPlugin)}>保存配置</button>
+                  <textarea id="plugin-config" className="config-editor" spellCheck={false} rows={4}
+                    value={configText} onChange={e => { resetVerification(); setConfigDraft({name: selectedPlugin, text: e.target.value}); }} />
+                </div>
+              )}
+              <textarea
+                className="code-editor"
+                value={editorSource}
+                onChange={(e) => { resetVerification(); setEditorSource(e.target.value); }}
+                spellCheck={false}
+                placeholder="Select a plugin file on the left to inspect or live-edit..."
+              />
+            </div>
+          </div>
+        )}
+      </main>
+      <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+    </div>
+  );
+}
