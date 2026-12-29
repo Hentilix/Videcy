@@ -73,7 +73,7 @@ let inspections = 0;
 let intercept: ((url: string, init?: RequestInit) => Promise<Response> | undefined) | undefined;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (url === "/api/stats" || url.includes("/context")) inspections++;
-  if (url.endsWith("/run")) {
+  if (url.startsWith("/api/sessions/") && url.endsWith("/run")) {
     const body = JSON.parse(String(init?.body));
     runs.push(body);
     assert.ok(["local:harness", "test:b"].includes(body.backendId), "offline runs only");
@@ -1811,6 +1811,109 @@ try {
     intercept = undefined;
   }
   console.log("PASS · Artifact sidebar (Files/Changes/mutual exclusion/shortcuts) · @file autocomplete & prompt injection · disabled plugin fallback");
+
+  // R15: Artifact Terminal SSE streaming, one-click Live Preview with protocol whitelist, and Scheduler widget/command
+  {
+    const setInputValue = (selector: string, value: string) => {
+      const input = get<HTMLInputElement>(selector);
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    };
+
+    get(".artifacts-toggle").click();
+    await wait(() => document.querySelector(".artifact-panel"), "open Artifacts for R15");
+    get<HTMLButtonElement>('[data-artifact-tab="terminal"]').click();
+    await wait(() => document.querySelector(".artifact-term-input"), "switch to Terminal tab");
+
+    setInputValue(".artifact-term-input", 'echo "Live ready http://127.0.0.1:4173/demo"');
+    await wait(() => !get<HTMLButtonElement>('[data-action="terminal-run"]').disabled, "terminal run enabled");
+    get<HTMLButtonElement>('[data-action="terminal-run"]').click();
+    await wait(
+      () =>
+        document.querySelector(".artifact-term-output")?.textContent?.includes("Live ready http://127.0.0.1:4173/demo") &&
+        !!document.querySelector('[data-action="open-preview"]'),
+      "terminal SSE output & preview URL button",
+    );
+
+    // One-click open Preview renders sandboxed iframe for localhost/127.0.0.1
+    get<HTMLButtonElement>('[data-action="open-preview"]').click();
+    await wait(() => document.querySelector(".artifact-preview-frame"), "openPreview renders iframe");
+    const iframe = get<HTMLIFrameElement>(".artifact-preview-frame");
+    assert.equal(iframe.getAttribute("src"), "http://127.0.0.1:4173/demo");
+    assert.ok(iframe.getAttribute("sandbox")?.includes("allow-scripts"));
+    assert.ok(!iframe.getAttribute("sandbox")?.includes("allow-same-origin"));
+
+    // Dangerous schemes, non-local hosts, and same-origin self-embed must be rejected with zero iframe rendered
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,<h1>x</h1>",
+      "https://example.com",
+      window.location.origin + "/",
+    ]) {
+      setInputValue(".artifact-preview-input", badUrl);
+      get<HTMLButtonElement>('[data-action="preview-go"]').click();
+      await wait(
+        () => !!document.querySelector(".artifact-preview-body .artifact-error") && !document.querySelector(".artifact-preview-frame"),
+        "reject unsafe preview url " + badUrl,
+      );
+    }
+
+    // Stop button terminates a long-running command cleanly
+    get<HTMLButtonElement>('[data-artifact-tab="terminal"]').click();
+    await wait(() => document.querySelector(".artifact-term-input"), "back to Terminal tab");
+    setInputValue(".artifact-term-input", `${JSON.stringify(process.execPath)} -e "setTimeout(()=>{}, 30000)"`);
+    await wait(() => !get<HTMLButtonElement>('[data-action="terminal-run"]').disabled, "long run enabled");
+    get<HTMLButtonElement>('[data-action="terminal-run"]').click();
+    await wait(() => !get<HTMLButtonElement>('[data-action="terminal-stop"]').disabled, "stop button enabled");
+    get<HTMLButtonElement>('[data-action="terminal-stop"]').click();
+    await wait(
+      () => document.querySelector(".artifact-term-body .artifact-meta")?.textContent?.includes("stopped"),
+      "terminal run stopped",
+    );
+
+    get<HTMLButtonElement>('.artifact-panel [aria-label="关闭 Artifacts"]').click();
+    await wait(() => !document.querySelector(".artifact-panel"), "close Artifacts after R15");
+
+    // Scheduler Inspector widget + /schedule command round-trip
+    get(".inspector-toggle").click();
+    await wait(
+      () => all(".inspector-panel .widget-card").some((c) => c.textContent?.includes("Scheduled Tasks")),
+      "scheduler widget rendered in Inspector",
+    );
+    const schedCard = all(".inspector-panel .widget-card").find((c) => c.textContent?.includes("Scheduled Tasks"))!;
+    schedCard.querySelector<HTMLButtonElement>(".widget-action-btn")!.click();
+    await wait(
+      () => document.querySelector(".command-output-bar")?.textContent?.includes("暂无定时任务"),
+      "scheduler widget invokes /schedule list",
+    );
+    get(".command-output-bar button").click();
+    await wait(() => !document.querySelector(".command-output-bar"), "close schedule output");
+
+    const schedCmdRes = await app.fetch(
+      new Request("http://localhost/api/commands/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ args: "add 300 R15 periodic check", sessionId: a.id }),
+      }),
+    );
+    assert.equal(schedCmdRes.status, 200);
+    const schedAdded = (await schedCmdRes.json()) as { output: string };
+    assert.ok(schedAdded.output.includes("已创建定时任务"), schedAdded.output);
+    const shortId = schedAdded.output.match(/`([a-f0-9-]+)`/)?.[1];
+    assert.ok(shortId, "schedule add returns job id");
+    const schedRmRes = await app.fetch(
+      new Request("http://localhost/api/commands/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ args: `remove ${shortId}`, sessionId: a.id }),
+      }),
+    );
+    assert.equal(schedRmRes.status, 200);
+    get(".inspector-toggle").click();
+    await wait(() => !document.querySelector(".inspector-panel"), "close Inspector after R15");
+  }
+  console.log("PASS · R15 Terminal SSE & stop · Preview whitelist & sandbox iframe · Scheduler widget & /schedule");
 } finally {
   root.unmount();
   for (const gate of [release, finishAbort, nextTurn, beforeStart, background, queuedTurn, traceResult, traceEnd, firstStatsTurn, secondStatsTurn]) gate.resolve();

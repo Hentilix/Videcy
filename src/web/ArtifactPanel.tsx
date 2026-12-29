@@ -42,6 +42,79 @@ interface ChangesResponse {
   truncated: boolean;
 }
 
+interface RunnerRunSummary {
+  runId: string;
+  sessionId?: string;
+  cwd: string;
+  command: string;
+  status: "running" | "exited" | "stopped" | "timed_out" | "error";
+  exitCode: number | null;
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  timeoutMs: number;
+  previewUrls: string[];
+  truncated: boolean;
+}
+
+type RunnerStreamEvent =
+  | { type: "start"; runId: string; command: string; cwd: string; startedAt: number }
+  | { type: "stdout"; text: string; ts: number }
+  | { type: "stderr"; text: string; ts: number }
+  | { type: "preview_url"; url: string; ts: number }
+  | {
+      type: "exit";
+      runId: string;
+      status: "exited" | "stopped" | "timed_out" | "error";
+      exitCode: number | null;
+      durationMs: number;
+      previewUrls: string[];
+    };
+
+export function validatePreviewUrl(
+  raw: string,
+  currentOrigin?: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "请输入本地预览地址（仅支持 http://localhost 或 http://127.0.0.1）" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "URL 格式无效，仅允许 http://localhost 或 http://127.0.0.1" };
+  }
+  if (parsed.protocol !== "http:") {
+    return {
+      ok: false,
+      error: `安全策略拒绝协议 "${parsed.protocol}"，仅允许 http://localhost 或 http://127.0.0.1`,
+    };
+  }
+  if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+    return {
+      ok: false,
+      error: `安全策略拒绝主机 "${parsed.hostname}"，仅允许 localhost 或 127.0.0.1`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "安全策略拒绝包含凭据的 URL" };
+  }
+  const effectiveOrigin =
+    currentOrigin ??
+    (typeof window !== "undefined" && window.location ? window.location.origin : undefined);
+  if (effectiveOrigin && effectiveOrigin !== "null" && parsed.origin === effectiveOrigin) {
+    return {
+      ok: false,
+      error: "安全策略拒绝预览应用自身同源地址，避免递归自嵌或沙箱逃逸",
+    };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+const MAX_TERM_OUTPUT_CHARS = 128_000;
+const QUICK_COMMANDS = ["bun test", "bun run typecheck", "bun run build"] as const;
+
 export interface ArtifactPanelProps {
   sessionId: string;
   cwd: string;
@@ -104,7 +177,7 @@ export function ArtifactPanel({
   onRefresh,
   onClose,
 }: ArtifactPanelProps) {
-  const [mode, setMode] = useState<"files" | "changes">("files");
+  const [mode, setMode] = useState<"files" | "changes" | "terminal" | "preview">("files");
   const [refreshTick, setRefreshTick] = useState(0);
 
   // Files state
@@ -124,12 +197,50 @@ export function ArtifactPanel({
   const [changesError, setChangesError] = useState<string | null>(null);
   const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
 
+  // Terminal state
+  const [termCommand, setTermCommand] = useState("");
+  const [termRuns, setTermRuns] = useState<RunnerRunSummary[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [termOutput, setTermOutput] = useState("");
+  const [termStatus, setTermStatus] = useState<RunnerRunSummary["status"] | "idle">("idle");
+  const [termExitCode, setTermExitCode] = useState<number | null>(null);
+  const [termDurationMs, setTermDurationMs] = useState<number | null>(null);
+  const [termPreviewUrls, setTermPreviewUrls] = useState<string[]>([]);
+  const [termError, setTermError] = useState<string | null>(null);
+  const [termSubmitting, setTermSubmitting] = useState(false);
+
+  // Preview state
+  const [previewInput, setPreviewInput] = useState("");
+  const [previewActiveRaw, setPreviewActiveRaw] = useState("");
+  const [previewReloadTick, setPreviewReloadTick] = useState(0);
+
   const treeReqId = useRef(0);
   const fileReqId = useRef(0);
   const changesReqId = useRef(0);
+  const termListReqId = useRef(0);
+  const workspaceEpoch = useRef(0);
+  const termStreamAbort = useRef<AbortController | null>(null);
+  const termRunAbort = useRef<AbortController | null>(null);
+  const termListAbort = useRef<AbortController | null>(null);
+
+  const stopTermStream = useCallback(() => {
+    termStreamAbort.current?.abort();
+    termStreamAbort.current = null;
+  }, []);
+
+  const cancelAllTerminalAsync = useCallback(() => {
+    ++workspaceEpoch.current;
+    ++termListReqId.current;
+    stopTermStream();
+    termRunAbort.current?.abort();
+    termRunAbort.current = null;
+    termListAbort.current?.abort();
+    termListAbort.current = null;
+  }, [stopTermStream]);
 
   // Reset all workspace-scoped state when switching session or cwd
   useEffect(() => {
+    cancelAllTerminalAsync();
     setTreeData(null);
     setTreeError(null);
     setChangesData(null);
@@ -139,7 +250,21 @@ export function ArtifactPanel({
     setFileError(null);
     setSelectedDiffPath(null);
     setExpandedDirs(new Set());
-  }, [sessionId, cwd]);
+    setTermRuns([]);
+    setActiveRunId(null);
+    setTermOutput("");
+    setTermStatus("idle");
+    setTermExitCode(null);
+    setTermDurationMs(null);
+    setTermPreviewUrls([]);
+    setTermError(null);
+    setTermSubmitting(false);
+    setPreviewInput("");
+    setPreviewActiveRaw("");
+  }, [sessionId, cwd, cancelAllTerminalAsync]);
+
+  // Cleanup SSE stream & in-flight terminal requests on unmount
+  useEffect(() => cancelAllTerminalAsync, [cancelAllTerminalAsync]);
 
   const baseQuery = useCallback(
     (extra?: Record<string, string | undefined>) => {
@@ -267,6 +392,196 @@ export function ArtifactPanel({
     };
   }, [mode, selectedDiffPath, baseQuery, refreshTick, pluginVersion]);
 
+  const loadTermRuns = useCallback(() => {
+    termListAbort.current?.abort();
+    const reqId = ++termListReqId.current;
+    const epoch = workspaceEpoch.current;
+    const controller = new AbortController();
+    termListAbort.current = controller;
+    fetch(`/api/ext/workspace-runner/list?${baseQuery()}`, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          if (res.status === 404) {
+            throw new Error("workspace-runner 插件未启用或未加载 (404)");
+          }
+          throw new Error(await readExtError(res, "无法加载命令列表"));
+        }
+        return (await res.json()) as { runs: RunnerRunSummary[] };
+      })
+      .then((data) => {
+        if (reqId !== termListReqId.current || epoch !== workspaceEpoch.current) return;
+        setTermRuns(data.runs);
+        setTermError(null);
+      })
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          reqId !== termListReqId.current ||
+          epoch !== workspaceEpoch.current
+        ) {
+          return;
+        }
+        setTermError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      ++termListReqId.current;
+      controller.abort();
+    };
+  }, [baseQuery]);
+
+  useEffect(() => {
+    if (mode !== "terminal") return;
+    return loadTermRuns();
+  }, [mode, loadTermRuns, refreshTick, pluginVersion]);
+
+  const connectTermStream = useCallback(
+    (runId: string) => {
+      stopTermStream();
+      const epoch = workspaceEpoch.current;
+      const controller = new AbortController();
+      termStreamAbort.current = controller;
+      setActiveRunId(runId);
+      setTermOutput("");
+      setTermStatus("running");
+      setTermExitCode(null);
+      setTermDurationMs(null);
+      setTermPreviewUrls([]);
+      setTermError(null);
+
+      void (async () => {
+        try {
+          const res = await fetch(
+            `/api/ext/workspace-runner/stream?${baseQuery({ runId })}`,
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+          if (!res.ok) {
+            throw new Error(await readExtError(res, "无法连接终端输出流"));
+          }
+          const body = res.body;
+          if (!body) return;
+          const reader = body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let sepIdx: number;
+              while ((sepIdx = buffer.indexOf("\n\n")) >= 0) {
+                const frame = buffer.slice(0, sepIdx);
+                buffer = buffer.slice(sepIdx + 2);
+                for (const line of frame.split("\n")) {
+                  if (!line.startsWith("data:")) continue;
+                  let ev: RunnerStreamEvent;
+                  try {
+                    ev = JSON.parse(line.slice(5).trim()) as RunnerStreamEvent;
+                  } catch {
+                    continue;
+                  }
+                  if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+                  if (ev.type === "stdout" || ev.type === "stderr") {
+                    setTermOutput((prev) => {
+                      const next = prev + ev.text;
+                      return next.length > MAX_TERM_OUTPUT_CHARS
+                        ? "…(已截断早期输出)\n" + next.slice(-MAX_TERM_OUTPUT_CHARS)
+                        : next;
+                    });
+                  } else if (ev.type === "preview_url") {
+                    setTermPreviewUrls((prev) => (prev.includes(ev.url) ? prev : [...prev, ev.url]));
+                  } else if (ev.type === "exit") {
+                    setTermStatus(ev.status);
+                    setTermExitCode(ev.exitCode);
+                    setTermDurationMs(ev.durationMs);
+                    if (ev.previewUrls.length > 0) {
+                      setTermPreviewUrls(ev.previewUrls);
+                    }
+                    loadTermRuns();
+                  }
+                }
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        } catch (err) {
+          if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+          setTermError(err instanceof Error ? err.message : String(err));
+        }
+      })();
+    },
+    [baseQuery, loadTermRuns, stopTermStream],
+  );
+
+  const runTerminalCommand = useCallback(
+    async (rawCmd?: string) => {
+      const command = (rawCmd ?? termCommand).trim();
+      if (!command || termSubmitting) return;
+      if (rawCmd !== undefined) setTermCommand(command);
+      const epoch = workspaceEpoch.current;
+      termRunAbort.current?.abort();
+      const controller = new AbortController();
+      termRunAbort.current = controller;
+      setTermSubmitting(true);
+      setTermError(null);
+      try {
+        const res = await fetch("/api/ext/workspace-runner/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command, sessionId, cwd }),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+        if (!res.ok) {
+          if (res.status === 404) {
+            throw new Error("workspace-runner 插件未启用或未加载 (404)");
+          }
+          throw new Error(await readExtError(res, "启动命令失败"));
+        }
+        const created = (await res.json()) as { runId: string };
+        if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+        connectTermStream(created.runId);
+        loadTermRuns();
+      } catch (err) {
+        if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
+        setTermError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (termRunAbort.current === controller) termRunAbort.current = null;
+        if (epoch === workspaceEpoch.current) setTermSubmitting(false);
+      }
+    },
+    [termCommand, termSubmitting, sessionId, cwd, connectTermStream, loadTermRuns],
+  );
+
+  const stopActiveRun = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      const res = await fetch("/api/ext/workspace-runner/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId: activeRunId, sessionId }),
+      });
+      if (!res.ok) {
+        throw new Error(await readExtError(res, "停止命令失败"));
+      }
+    } catch (err) {
+      setTermError(err instanceof Error ? err.message : String(err));
+    }
+  }, [activeRunId, sessionId]);
+
+  const openInPreview = useCallback((url: string) => {
+    setPreviewInput(url);
+    setPreviewActiveRaw(url);
+    setPreviewReloadTick((t) => t + 1);
+    setMode("preview");
+  }, []);
+
+  const previewValidation = previewActiveRaw.trim()
+    ? validatePreviewUrl(previewActiveRaw)
+    : null;
+  const validatedPreviewUrl = previewValidation?.ok ? previewValidation.url : null;
+
   const toggleDir = (dirPath: string) => {
     setExpandedDirs((prev) => {
       const next = new Set(prev);
@@ -357,6 +672,27 @@ export function ArtifactPanel({
               <span className="artifact-count">{changesData.files.length}</span>
             )}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "terminal"}
+            className={`artifact-subtab${mode === "terminal" ? " active" : ""}`}
+            data-artifact-tab="terminal"
+            onClick={() => setMode("terminal")}
+          >
+            Terminal
+            {termStatus === "running" && <span className="artifact-count">●</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "preview"}
+            className={`artifact-subtab${mode === "preview" ? " active" : ""}`}
+            data-artifact-tab="preview"
+            onClick={() => setMode("preview")}
+          >
+            Preview
+          </button>
         </div>
         <div className="artifact-header-actions">
           <button
@@ -376,7 +712,7 @@ export function ArtifactPanel({
         </div>
       </div>
 
-      {mode === "files" ? (
+      {mode === "files" && (
         <div className="artifact-body">
           {treeError ? (
             <div className="artifact-error" role="alert">
@@ -438,7 +774,8 @@ export function ArtifactPanel({
             </div>
           )}
         </div>
-      ) : (
+      )}
+      {mode === "changes" && (
         <div className="artifact-body">
           {changesError ? (
             <div className="artifact-error" role="alert">
@@ -523,6 +860,182 @@ export function ArtifactPanel({
               </>
             )
           ) : null}
+        </div>
+      )}
+      {mode === "terminal" && (
+        <div className="artifact-body artifact-term-body">
+          <form
+            className="artifact-term-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runTerminalCommand();
+            }}
+          >
+            <input
+              type="text"
+              className="artifact-term-input"
+              placeholder="输入工作区命令（如 bun test）"
+              value={termCommand}
+              onChange={(e) => setTermCommand(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-action="terminal-run"
+              disabled={termSubmitting || !termCommand.trim()}
+              onClick={() => void runTerminalCommand()}
+            >
+              运行
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-action="terminal-stop"
+              disabled={!activeRunId || termStatus !== "running"}
+              onClick={() => void stopActiveRun()}
+            >
+              停止
+            </button>
+          </form>
+
+          <div className="artifact-term-quick">
+            {QUICK_COMMANDS.map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                className="btn artifact-term-quick-btn"
+                disabled={termSubmitting}
+                onClick={() => void runTerminalCommand(cmd)}
+              >
+                {cmd}
+              </button>
+            ))}
+          </div>
+
+          {termError && (
+            <div className="artifact-error" role="alert">
+              {termError}
+            </div>
+          )}
+
+          {termPreviewUrls.length > 0 && (
+            <div className="artifact-term-previews">
+              {termPreviewUrls.map((url) => (
+                <button
+                  key={url}
+                  type="button"
+                  className="btn"
+                  data-action="open-preview"
+                  data-preview-url={url}
+                  onClick={() => openInPreview(url)}
+                >
+                  打开 Preview: {url}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="artifact-meta">
+            <span>
+              状态：{termStatus}
+              {termExitCode !== null ? ` (exit ${termExitCode})` : ""}
+              {termDurationMs !== null ? ` · ${termDurationMs}ms` : ""}
+            </span>
+          </div>
+
+          <pre className="artifact-term-output">
+            {termOutput || (activeRunId ? "等待输出…" : "尚未运行命令。")}
+          </pre>
+
+          {termRuns.length > 0 && (
+            <div className="artifact-term-history">
+              <div className="artifact-meta">
+                <span>最近任务（{termRuns.length}）</span>
+              </div>
+              {termRuns.slice(0, 6).map((r) => (
+                <button
+                  key={r.runId}
+                  type="button"
+                  className={`artifact-term-run-row${activeRunId === r.runId ? " active" : ""}`}
+                  onClick={() => connectTermStream(r.runId)}
+                >
+                  <span className="artifact-name" title={r.command}>
+                    {r.command}
+                  </span>
+                  <span className="artifact-size">{r.status}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {mode === "preview" && (
+        <div className="artifact-body artifact-preview-body">
+          <form
+            className="artifact-preview-controls"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setPreviewActiveRaw(previewInput);
+              setPreviewReloadTick((t) => t + 1);
+            }}
+          >
+            <input
+              type="text"
+              className="artifact-preview-input"
+              placeholder="http://localhost:5173"
+              value={previewInput}
+              onChange={(e) => setPreviewInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-action="preview-go"
+              onClick={() => {
+                setPreviewActiveRaw(previewInput);
+                setPreviewReloadTick((t) => t + 1);
+              }}
+            >
+              打开
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-action="preview-refresh"
+              disabled={!validatedPreviewUrl}
+              onClick={() => setPreviewReloadTick((t) => t + 1)}
+            >
+              刷新
+            </button>
+            {validatedPreviewUrl && (
+              <a
+                className="btn artifact-preview-ext"
+                href={validatedPreviewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                新标签
+              </a>
+            )}
+          </form>
+
+          {previewValidation && !previewValidation.ok ? (
+            <div className="artifact-error" role="alert">
+              {previewValidation.error}
+            </div>
+          ) : validatedPreviewUrl ? (
+            <iframe
+              key={previewReloadTick}
+              className="artifact-preview-frame"
+              title="Live Preview"
+              src={validatedPreviewUrl}
+              sandbox="allow-scripts allow-forms"
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div className="artifact-empty">
+              输入本地开发服务地址（仅支持 http://localhost 或 http://127.0.0.1），或在 Terminal 检测到本地服务后一键打开预览。
+            </div>
+          )}
         </div>
       )}
     </aside>

@@ -22,10 +22,12 @@ const PROTECTED_BUILTIN_FILES = new Set([
   "mcp-client.ts",
   "multi-opinion.ts",
   "plugin-forge.ts",
+  "scheduler.ts",
   "slash-commands.ts",
   "smart-router.ts",
   "system-prompt.ts",
   "workspace-artifacts.ts",
+  "workspace-runner.ts",
   "workspace-tools.ts",
   "workspace-widget.ts",
 ]);

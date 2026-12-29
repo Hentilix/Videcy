@@ -307,6 +307,25 @@ export interface PluginHostService {
   ): Promise<{ status: PluginStatus; rolledBack: boolean; path: string }>;
 }
 
+export interface RuntimeService {
+  readonly cwd: string;
+  /** options.dbPath === ":memory:" 时为 undefined；否则为 dirname(resolve(options.dbPath)) */
+  readonly dataDir?: string;
+  getSession(sessionId: string): SessionRecord | null;
+  listSessions(): SessionRecord[];
+  submitTurn(input: {
+    sessionId: string;
+    prompt: string;
+    backendId?: string;
+    model?: string;
+    presetId?: string;
+    enqueue?: boolean;
+  }):
+    | { kind: "started"; runId: string }
+    | { kind: "queued"; item: QueuedTurn; queueLength: number }
+    | { kind: "error"; status: 400 | 404 | 409; error: string };
+}
+
 export interface KernelEventMap {
   "plugin:loaded": { name: string; filePath?: string };
   "plugin:disabled": { name: string; filePath?: string };

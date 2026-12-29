@@ -1298,7 +1298,7 @@ export function App() {
       onSelect:() => setTab("plugins")},
     {id:"action:inspector",group:"action",label:"开关上下文检查器",keywords:"Inspector",badge:"⌘⇧I",
       disabled:!activeSession,onSelect:toggleInspector},
-    {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff",badge:"⌘⇧E",
+    {id:"action:artifacts",group:"action",label:"开关工作区文件侧边栏",keywords:"artifacts files changes diff terminal preview",badge:"⌘⇧E",
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:export",group:"action",label:"导出当前会话 Markdown",keywords:"export md",
       disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSessionMarkdown(activeSession!.id)},

@@ -1,7 +1,7 @@
 import { buildExportDisposition, buildSessionContext, formatSessionMarkdown } from "../core/context";
-import type { PluginHostService, SessionUpdatePatch } from "../core/types";
+import type { PluginHostService, RuntimeService, SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { builtinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
@@ -96,6 +96,34 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         readPluginSource: (filename) => pluginHost.readPluginSource(filename),
         verifyPluginSource: (filename, source, opts) => pluginHost.verifyPluginSource(filename, source, opts),
         saveAndReloadPlugin: (filename, source, opts) => pluginHost.saveAndReloadPlugin(filename, source, opts),
+      });
+    },
+  });
+  const runtimeDataDir = options.dbPath === ":memory:" ? undefined : dirname(resolve(options.dbPath));
+  await kernel.mountPlugin({
+    name: "core:runtime",
+    description: "Exposes minimal session lookup and headless turn submission via the runtime service.",
+    setup(ctx) {
+      ctx.provideService<RuntimeService>("runtime", {
+        get cwd() {
+          return options.cwd;
+        },
+        get dataDir() {
+          return runtimeDataDir;
+        },
+        getSession: (sessionId) => store.getSession(sessionId),
+        listSessions: () => store.listSessions(),
+        submitTurn: (input) => {
+          const result = runManager.submit({ ...input, enqueue: input.enqueue ?? true });
+          if (result.kind === "stream") {
+            void result.stream.cancel().catch(() => {});
+            return { kind: "started", runId: result.runId };
+          }
+          if (result.kind === "queued") {
+            return { kind: "queued", item: result.item, queueLength: result.queue.length };
+          }
+          return { kind: "error", status: result.status, error: result.error };
+        },
       });
     },
   });

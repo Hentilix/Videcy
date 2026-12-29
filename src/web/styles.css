@@ -1286,6 +1286,106 @@ textarea:disabled {
   background: rgba(255, 107, 122, 0.12);
 }
 
+.artifact-term-form,
+.artifact-preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.artifact-term-input,
+.artifact-preview-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.artifact-term-quick,
+.artifact-term-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.artifact-term-quick-btn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.artifact-term-output {
+  margin: 0;
+  flex: 1;
+  min-height: 160px;
+  max-height: 44vh;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.artifact-term-history {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.artifact-term-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  color: var(--text);
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-align: left;
+}
+
+.artifact-term-run-row.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.artifact-preview-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.artifact-preview-frame {
+  flex: 1;
+  min-height: 300px;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fff;
+}
+
+.artifact-preview-ext {
+  text-decoration: none;
+  white-space: nowrap;
+}
+
 .composer-wrap {
   position: relative;
 }
