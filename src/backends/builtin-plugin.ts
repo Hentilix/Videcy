@@ -1,5 +1,5 @@
 import { createAcpBackend } from "./acp-backend";
-import type { ProviderDescriptor, ProviderRuntimeOverride, VidecyPlugin } from "../core/types";
+import type { ChatSettings, ProviderDescriptor, ProviderRuntimeOverride, VidecyPlugin } from "../core/types";
 import { createAgyBackend } from "./cli-agy";
 import { createCodexBackend } from "./cli-codex";
 import { createOpenAiCompatBackend } from "./api-openai";
@@ -27,6 +27,7 @@ export const BUILTIN_API_PROVIDERS: readonly ProviderDescriptor[] = [
 ];
 
 export function createBuiltinBackendsPlugin(options: {
+  resolveChatSettings?: () => ChatSettings;
   getRedactionValues?: () => readonly string[];
   resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
 } = {}): VidecyPlugin {
@@ -41,6 +42,7 @@ export function createBuiltinBackendsPlugin(options: {
         ctx.registerBackend(createOpenAiCompatBackend({
           ...provider,
           kernel: ctx.kernel,
+          resolveChatSettings: options.resolveChatSettings,
           getRedactionValues: options.getRedactionValues,
           resolveOverride: () => options.resolveProviderOverride?.(provider.id),
         }));

@@ -1,4 +1,5 @@
-import { redactText, redactToolFields, redactToolOutput } from "./redaction";
+import type { SecuritySettings } from "./types";
+import { omitImageData, snapshotToolInput, redactText, redactToolFields, redactToolOutput } from "./redaction";
 import { applyToolEvent, mergeUsage } from "./context";
 import type {
   AfterRunContext,
@@ -206,6 +207,17 @@ export class PluginScope {
   }
 }
 
+export function isMutatingTool(name: string) {
+  return name.startsWith("mcp__") || ["workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
+}
+
+interface KernelOptions {
+  disposeTimeoutMs?: number;
+  getRedactionValues?: () => readonly string[];
+  getToolApprovalPolicy?: () => SecuritySettings;
+  requestToolApproval?: (req: { sessionId:string; toolName:string; inputSummary:string; signal:AbortSignal }) => Promise<boolean>;
+}
+
 export class VidecyKernel implements KernelView {
   private readonly backends = new Map<string, AgentBackend>();
   private readonly presets = new Map<string, AgentPreset>();
@@ -230,7 +242,7 @@ export class VidecyKernel implements KernelView {
 
   private readonly getRedactionValues: () => readonly string[];
 
-  constructor(options?: { disposeTimeoutMs?: number; getRedactionValues?: () => readonly string[] }) {
+  constructor(private readonly options: KernelOptions = {}) {
     this.getRedactionValues = options?.getRedactionValues ??
       (() => this.getService<SecretsService>("secrets")?.getRedactionValues() ?? []);
     this.disposeTimeoutMs = options?.disposeTimeoutMs ?? 5000;
@@ -591,6 +603,21 @@ export class VidecyKernel implements KernelView {
       return { output: "Tool arguments must be a JSON object", isError: true };
     }
 
+    const policy = isMutatingTool(name) && this.options.getToolApprovalPolicy?.();
+    const needsApproval = policy && policy.defaultToolMode === "ask" && !policy.autoApproveTools;
+    // Detach approval and execution from caller-owned data. Keep cancellation live.
+    const executionArgs = needsApproval ? structuredClone(normalizedArgs) : normalizedArgs;
+    if (needsApproval) {
+      ctx = { ...ctx };
+      const secrets = this.getRedactionValues();
+      const approved = await this.options.requestToolApproval?.({
+        sessionId: ctx.sessionId, signal: ctx.signal, toolName: redactText(name, secrets),
+        inputSummary: omitImageData(JSON.stringify(snapshotToolInput(executionArgs, secrets))).slice(0, 360),
+      });
+      if (!approved || ctx.signal.aborted || this.tools.get(name) !== record)
+        return { output: `工具 "${name}" 需要用户批准（当前权限模式：ask）。请在提示条确认或在设置中调整权限模式。`, isError: true };
+    }
+
     const rawTimeout = ctx.timeoutMs ?? record.timeoutMs ?? 15_000;
     const timeoutMs = Number.isFinite(rawTimeout)
       ? Math.max(100, Math.min(120_000, Math.floor(rawTimeout)))
@@ -617,7 +644,7 @@ export class VidecyKernel implements KernelView {
     });
 
     const execPromise = Promise.resolve().then(() =>
-      record.execute(normalizedArgs, {
+      record.execute(executionArgs, {
         sessionId: ctx.sessionId,
         cwd: ctx.cwd,
         signal: controller.signal,

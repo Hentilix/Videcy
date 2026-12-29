@@ -16,6 +16,9 @@ function relativeTime(time: number, now: number) {
         : Math.floor(minutes / 1440) + "d";
 }
 type Props = {
+  pendingDeleteId?: string | null;
+  onConfirmDelete?: (id:string)=>void;
+  onCancelDelete?: ()=>void;
   sessions: SessionRecord[];
   activeId: string | null;
   busy: boolean;
@@ -63,7 +66,7 @@ export function Sidebar(p: Props) {
   }
   // A nested selection can require more than one ancestor to stay expanded.
   const requiredOpen: Record<string, boolean> = {};
-  let current = byId.get(p.activeId ?? "");
+  let current = byId.get(p.pendingDeleteId ?? p.activeId ?? "");
   while (current) {
     const owner = parent(current);
     if (!owner) break;
@@ -75,7 +78,7 @@ export function Sidebar(p: Props) {
     const group = projectName(current);
     setCollapsed((prev) => (prev[group] === true ? { ...prev, [group]: false } : prev));
     if (Object.keys(requiredOpen).length) setExpanded((prev) => ({ ...prev, ...requiredOpen }));
-  }, [p.sessions, p.activeId]);
+  }, [p.sessions, p.activeId, p.pendingDeleteId]);
 
   function row(s: SessionRecord, depth: number, order: number) {
     const busy = p.locked(s.id);
@@ -108,6 +111,12 @@ export function Sidebar(p: Props) {
           }
         }}
       >
+        {p.pendingDeleteId===s.id ? <div data-confirm-delete={s.id} onClick={e=>e.stopPropagation()}>
+          删除会话？
+          <button className="btn" data-action="cancel-delete" onClick={p.onCancelDelete}>取消</button>
+          <button className="btn btn-danger" data-action="confirm-delete" disabled={busy}
+            onClick={()=>p.onConfirmDelete?.(s.id)}>删除</button>
+        </div> : <>
         {children.has(s.id) && <Icon name="down" />}
         {s.pinnedAt && <Icon name="pin" />}
         {s.favorite && <Icon name="favorite" />}
@@ -133,6 +142,7 @@ export function Sidebar(p: Props) {
           ))}
         </div>
         {p.editor(s.id)}
+        </>}
       </div>
     );
   }

@@ -1,3 +1,5 @@
+import pkg from "../../package.json";
+import type { SystemAboutInfo } from "../core/types";
 import { hostname } from "node:os";
 import {
   MAX_MEMORIES, MemoryValidationError, deriveMemoryTitle, normalizeMemoryInput, normalizeMemoryPatch, filterAndRankMemories,
@@ -14,7 +16,7 @@ import type { CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostServ
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
-import { SettingsError, SettingsManager } from "../core/settings";
+import { publicBackendId, SettingsError, SettingsManager } from "../core/settings";
 import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
@@ -159,14 +161,39 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const getRedactionValues = () => settings.collectRedactionValues();
   // Concurrent side chats share a session ID but may have different context permissions.
   const isolatedSideChat = new AsyncLocalStorage<boolean>();
-  const kernel = new VidecyKernel({getRedactionValues});
+  const pendingApprovals = new Map<string, (approved: boolean) => void>();
+  const kernel = new VidecyKernel({
+    getRedactionValues,
+    getToolApprovalPolicy: () => settings.getSecurity(),
+    async requestToolApproval({sessionId,toolName,inputSummary,signal}) {
+      if (closing || !eventStreams.size || signal.aborted) return false;
+      const id = crypto.randomUUID();
+      return new Promise<boolean>(resolve => {
+        const deny = () => finish(false);
+        const timer = setTimeout(deny, 120_000);
+        function finish(approved: boolean) {
+          if (!pendingApprovals.delete(id)) return;
+          clearTimeout(timer);
+          signal.removeEventListener("abort", deny);
+          kernel.emitEvent("tool:approval_resolved", { id, sessionId, approved });
+          resolve(approved);
+        }
+        pendingApprovals.set(id, finish);
+        signal.addEventListener("abort", deny, { once:true });
+        kernel.emitEvent("tool:approval_requested", { id, sessionId, toolName, inputSummary });
+      });
+    },
+  });
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
   const hookRunner = new HookRunner({store,defaultCwd:options.cwd,getRedactionValues,
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
   const runManager = new RunManager(kernel,store,{hookRunner,getRedactionValues});
+  const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
   function publicSession(session: SessionRecord, values = getRedactionValues()) {
     const first = values.length && session.title.endsWith("...") ? store.firstUserPrompt(session.id) : undefined;
-    return redactSession(session, values, first);
+    const view = redactSession(session, values, first);
+    if (view.backendId !== session.backendId) view.backendId = publicBackendId(session.backendId, values, hasBackend);
+    return view;
   }
   function sessionDirectory(raw: unknown) {
     const values = getRedactionValues();
@@ -209,7 +236,6 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     setup(ctx) {ctx.provideService<MemoryService>("memory",memory);},
   });
   const secrets = settings.createSecretsService();
-  const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
   await kernel.mountPlugin({
     name: "core:settings",
     setup(ctx) {
@@ -218,6 +244,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   });
   await kernel.mountPlugin(createBuiltinBackendsPlugin({
     getRedactionValues,
+    resolveChatSettings: () => settings.getChat(),
     resolveProviderOverride: id => settings.resolveProviderOverride(id),
   }));
   await kernel.mountPlugin({
@@ -379,7 +406,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({ backends });
     }
 
-    if (method === "GET" && pathname === "/api/settings") return json(settings.getPublicSnapshot());
+    if (method === "GET" && pathname === "/api/system/about") {
+      const repoUrl = "https://github.com/Hentilix/Videcy";
+      return json({
+        name: pkg.name, version: pkg.version, license: pkg.license, bunVersion: Bun.version,
+        platform: process.platform, arch: process.arch, hostname: hostname(), mode: "local",
+        repoUrl, issuesUrl: repoUrl + "/issues",
+      } satisfies SystemAboutInfo);
+    }
+
+    if (method === "GET" && pathname === "/api/settings") return json(settings.getPublicSnapshot(hasBackend));
     if (method === "GET" && pathname === "/api/settings/secrets") return json({ secrets: settings.listSecrets() });
 
     const resource = pathname.match(/^\/api\/(memories|hooks)(?:\/([^/]+))?(\/test)?$/);
@@ -444,7 +480,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return missing();
     }
 
-    const setting = pathname.match(/^\/api\/settings\/(general|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    const approval = pathname.match(/^\/api\/approvals\/([^/]+)$/);
+    if (method === "POST" && approval) {
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body || Object.keys(body).length !== 1 || typeof body.approved !== "boolean")
+        return json({error:"无效的审批结果"},400);
+      const id = approval[1];
+      const finish = pendingApprovals.get(id);
+      if (!finish) return json({error:"审批已结束或不存在"},404);
+      finish(body.approved);
+      return json({ok:true,id,approved:body.approved});
+    }
+
+    const setting = pathname.match(/^\/api\/settings\/(general|chat|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -452,36 +501,44 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const section = setting[1];
       try {
         const id = setting[2] && decodeURIComponent(setting[2]);
-        if (method === "PUT" && section === "general" && !id) {
-          return json({ general: settings.updateGeneral(body, hasBackend) });
+        function updated(data: unknown, status = 200, namespaces = [section]) {
+          kernel.emitEvent("settings:updated", { namespaces, updatedAt: Date.now() });
+          return json(data, status);
+        }
+        if (method === "PUT" && !id && ["general","chat","ui","security"].includes(section)) {
+          return updated({ [section]: settings.updateNamespace(section, body, hasBackend) });
+        }
+        if (method === "POST" && !id && section === "reset") {
+          const reset = settings.resetSettings(body);
+          return updated({ reset, settings: settings.getPublicSnapshot(hasBackend) }, 200, reset);
         }
         if (method === "PUT" && section === "providers" && id) {
           const provider = settings.updateProvider(id, body);
-          return json({ provider, providers: settings.listProviders() });
+          return updated({ provider, providers: settings.listProviders() });
         }
         if (section === "prompts") {
           if (method === "POST" && !id) {
             const prompt = settings.createPrompt(body as Parameters<SettingsManager["createPrompt"]>[0]);
-            return json({ prompt, prompts: settings.listPrompts() }, 201);
+            return updated({ prompt, prompts: settings.listPrompts() }, 201);
           }
           if (method === "PUT" && id) {
             const prompt = settings.updatePrompt(id, body);
-            return json({ prompt, prompts: settings.listPrompts() });
+            return updated({ prompt, prompts: settings.listPrompts() });
           }
           if (method === "DELETE" && id) {
             if (!settings.deletePrompt(id)) throw new SettingsError("模板不存在", 404);
-            return json({ ok: true, prompts: settings.listPrompts() });
+            return updated({ ok: true, prompts: settings.listPrompts() });
           }
         }
         if (section === "secrets" && id) {
           if (method === "PUT") {
-            if (typeof body.value !== "string" || Object.keys(body).length !== 1) throw new SettingsError("无效的密钥");
-            const secret = settings.setSecret(id, body.value);
-            return json({ secret, secrets: settings.listSecrets() });
+            if (typeof body.value !== "string" || Object.keys(body).some(k => k !== "value" && k !== "note")) throw new SettingsError("无效的密钥");
+            const secret = settings.setSecret(id, body.value, body.note);
+            return updated({ secret, secrets: settings.listSecrets() });
           }
           if (method === "DELETE") {
             if (!settings.deleteSecret(id)) throw new SettingsError("密钥不存在", 404);
-            return json({ ok: true, secrets: settings.listSecrets() });
+            return updated({ ok: true, secrets: settings.listSecrets() });
           }
         }
       } catch (error) {
@@ -666,13 +723,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if ((body.title !== undefined && typeof body.title !== "string") ||
           (body.model !== undefined && typeof body.model !== "string")) return json({error:"Invalid title or model"},400);
       const values = getRedactionValues();
-      const backendId = body.backendId || settings.resolveDefaultBackendId(hasBackend);
-      if (typeof backendId !== "string" || redactText(backendId,values) !== backendId)
+      if ((body.isolated !== undefined && typeof body.isolated !== "boolean") ||
+          (body.reasoningEffort !== undefined && (!body.reasoningEffort || !["low","medium","high"].includes(body.reasoningEffort))))
+        return json({error:"无效的隔离或推理设置"},400);
+      const defaults = settings.resolveNewSessionDefaults(hasBackend, store.latestNonWorkerSession());
+      const backendId = body.backendId || defaults.backendId;
+      const model = body.model ?? (backendId === defaults.backendId ? defaults.model : undefined);
+      if (typeof backendId !== "string" || publicBackendId(backendId, values, hasBackend) !== backendId)
         return json({error:"无效的 backendId 或包含密钥"},400);
       const session = store.createSession({
         title: body.title && redactText(body.title,values),
         backendId,
-        model: body.model && redactText(body.model,values),
+        model: model && redactText(model,values),
+        reasoningEffort: body.reasoningEffort ?? defaults.reasoningEffort,
+        isolated: body.isolated ?? defaults.isolated,
         cwd: directory.cwd,
         groupName: body.groupName ? redactText(body.groupName,values) : undefined,
       });
@@ -1172,6 +1236,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           const push = (event: string, payload: unknown) =>
             controller.enqueue(encoder.encode(sseLine({ event, payload, ts: Date.now() })));
           const offs = [
+            kernel.on("tool:approval_requested", p => push("tool:approval_requested", p)),
+            kernel.on("tool:approval_resolved", p => push("tool:approval_resolved", p)),
+            kernel.on("settings:updated", p => push("settings:updated", p)),
             kernel.on("plugin:disabled", (p) => push("plugin:disabled", p)),
             kernel.on("plugin:loaded", (p) => push("plugin:loaded", p)),
             kernel.on("plugin:unloaded", (p) => push("plugin:unloaded", p)),
@@ -1188,6 +1255,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           };
           cleanup = () => {
             eventStreams.delete(close);
+            if (!eventStreams.size) for (const finish of pendingApprovals.values()) finish(false);
             req.signal.removeEventListener("abort", close);
             clearInterval(heartbeat);
             for (const off of offs) off();
@@ -1288,6 +1356,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     },
     async close(): Promise<void> {
       closing = true;
+      for (const finish of pendingApprovals.values()) finish(false);
       const draining = [];
       for (const [task, { abort, shutdownMs }] of sideChatTasks) {
         abort.abort();

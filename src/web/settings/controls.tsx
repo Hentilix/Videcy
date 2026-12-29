@@ -1,0 +1,171 @@
+import { createContext, useContext, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import { SETTINGS_DEFAULTS, SETTINGS_ITEM_REGISTRY } from "../../core/settings-schema";
+import type { PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } from "../../core/types";
+
+type FieldId = { [N in SettingsNamespace]: `${N}.${keyof PublicSettingsSnapshot[N] & string}` }[SettingsNamespace];
+export const PreferenceContext = createContext<{
+  settings: PublicSettingsSnapshot;
+  change: (ns: SettingsNamespace, patch: object) => void;
+  reset: (request: SettingsResetRequest) => void;
+} | null>(null);
+
+export function SettingGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="setting-group">
+      <h3>{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+type RowProps = { id: FieldId; hint?: string };
+function useField(id: FieldId) {
+  const { settings, change, reset } = useContext(PreferenceContext)!;
+  const [namespace, field] = id.split(".") as [SettingsNamespace, string];
+  const value = Reflect.get(settings[namespace], field);
+  return {
+    field,
+    value,
+    changed: value !== Reflect.get(SETTINGS_DEFAULTS[namespace], field),
+    label: SETTINGS_ITEM_REGISTRY.find((item) => item.id === id)!.label,
+    save: (next: unknown) => change(namespace, { [field]: next }),
+    reset: () => reset({ namespace, field }),
+  };
+}
+export function SettingRow({ id, hint, children }: RowProps & { children: ReactNode }) {
+  const { field, label, changed, reset } = useField(id);
+  return (
+    <div className="setting-row" data-setting={id}>
+      <div>
+        <label htmlFor={"setting-" + field}>{label}</label>
+        {hint && <small>{hint}</small>}
+      </div>
+      {changed && (
+        <button className="icon-btn" title={"恢复默认 · " + label} data-action="reset-setting" onClick={reset}>
+          ↺
+        </button>
+      )}
+      {children}
+    </div>
+  );
+}
+export function SettingSelect({
+  id,
+  hint,
+  options,
+  children,
+}: RowProps & { options?: Record<string, string>; children?: ReactNode }) {
+  const { field, value, save } = useField(id);
+  return (
+    <SettingRow id={id} hint={hint}>
+      <select id={"setting-" + field} name={field} value={value} onChange={(e) => save(e.target.value)}>
+        {options &&
+          Object.entries(options).map(([key, text]) => (
+            <option key={key} value={key}>
+              {text}
+            </option>
+          ))}
+        {children}
+      </select>
+    </SettingRow>
+  );
+}
+export function SettingToggle({ id, hint }: RowProps) {
+  const { field, value, save } = useField(id);
+  return (
+    <SettingRow id={id} hint={hint}>
+      <input
+        id={"setting-" + field}
+        type="checkbox"
+        role="switch"
+        name={field}
+        checked={value}
+        onChange={(e) => save(e.target.checked)}
+      />
+    </SettingRow>
+  );
+}
+// Keep intermediate text (e.g. "0.") local until the user commits the field.
+function DraftInput({
+  value,
+  commit,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & {
+  value: string;
+  commit: (text: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  return (
+    <input
+      {...props}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur();
+      }}
+      onBlur={() => {
+        if (draft !== value) {
+          setDraft(value);
+          commit(draft.trim());
+        }
+      }}
+    />
+  );
+}
+export function SettingNumber({ id, min, max, step }: RowProps & { min: number; max: number; step: number | string }) {
+  const { field, value, save } = useField(id);
+  return (
+    <SettingRow id={id}>
+      <DraftInput
+        key={String(value)}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        placeholder="模型默认"
+        id={"setting-" + field}
+        name={field}
+        value={String(value ?? "")}
+        commit={(text) => save(text === "" ? null : Number(text))}
+      />
+    </SettingRow>
+  );
+}
+export function ModelInput() {
+  const { field, value, save } = useField("chat.newChatModel");
+  return (
+    <DraftInput
+      key={value}
+      id={"setting-" + field}
+      name={field}
+      list="chat-models"
+      value={value}
+      placeholder="api:openai::gpt-4o"
+      commit={save}
+    />
+  );
+}
+export function SendShortcutSelect() {
+  return <SettingSelect id="chat.sendShortcut" options={{ enter: "Enter", "mod+enter": "⌘ / Ctrl + Enter" }} />;
+}
+export function InlineConfirm({
+  message,
+  onConfirm,
+  onCancel,
+}: {
+  message: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="inline-confirm">
+      <span>{message}</span>
+      <button className="btn" data-action="cancel-reset" onClick={onCancel}>
+        取消
+      </button>
+      <button className="btn btn-danger" data-action="confirm-reset" onClick={onConfirm}>
+        确认恢复
+      </button>
+    </div>
+  );
+}

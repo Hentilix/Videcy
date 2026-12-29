@@ -16,7 +16,7 @@ Object.defineProperty(window.HTMLOptionElement.prototype, "selected", {
       this.removeAttribute("selected");
       return;
     }
-    this.parentElement!.querySelector("option[selected]")?.removeAttribute("selected");
+    this.closest("select")!.querySelector("option[selected]")?.removeAttribute("selected");
     this.setAttribute("selected", "");
   },
 });
@@ -155,6 +155,10 @@ function assertHistory(id: string) {
     assert.equal(body.querySelector("blockquote")?.textContent, quote.slice(2).replaceAll("`",""));
     assert.equal(body.querySelectorAll("blockquote code").length, 5);
   });
+}
+async function confirmDelete() {
+  await wait(() => document.querySelector("[data-confirm-delete]"), "inline deletion request");
+  get('[data-confirm-delete] [data-action="confirm-delete"]').click();
 }
 const deleteButton = (id: string) => row(id).querySelector<HTMLButtonElement>('[data-action="delete"]')!;
 async function send(prompt: string) {
@@ -427,6 +431,7 @@ try {
     intercept = undefined;
   }
   get('.session-item.active [data-action="delete"]').click();
+  await confirmDelete();
   await wait(scratchReady, "return to pinned session");
   get('.session-item.active [data-action="pin"]').click();
   await wait(() => scratchReady() && !app.store.getSession(scratch.id)!.pinnedAt, "unpin after New");
@@ -465,6 +470,7 @@ try {
   assert.equal(localStorage.getItem(scratchKey), null, "stashing B must not resurrect a remote deletion");
   otherWindowStash("remote draft to delete");
   deleteButton(scratch.id).click();
+  await confirmDelete();
   await wait(() => !document.querySelector(`[data-session-id="${scratch.id}"]`) && readyB(), "delete R18 session");
   assert.equal(app.store.getSession(scratch.id), null);
   assert.equal(localStorage.getItem(scratchKey), null);
@@ -657,6 +663,7 @@ try {
   console.log("PASS · routed live and persisted model · running locks · stop and reload · failed reply");
 
   deleteButton(b.id).click();
+  await confirmDelete();
   await wait(() => document.querySelector(".branch-origin")?.textContent?.includes("原会话已删除"), "delete parent");
   assert.equal(app.store.getSession(b.id), null);
   assert.equal(all(".msg").length, 22);
@@ -737,6 +744,7 @@ try {
     buttons("创建分支")[0]!.click();
     await expectError("409");
     deleteButton(child.id).click();
+    await confirmDelete();
     await expectError("409");
     assert.equal(all(".session-item").length, 2);
     assert.ok(row(child.id).classList.contains("active"));
@@ -976,6 +984,7 @@ try {
   assert.equal(app.runManager.getSessionRun(a.id)!.queue[0]!.presetId, "agent-a");
   console.log("PASS · per-session preset survives switching · queue uses original selection");
   deleteButton(parallel.id).click();
+  await confirmDelete();
   await wait(() => all(".session-item").length === 2 && !area().disabled, "delete idle B during A");
   assert.equal(app.store.getSession(parallel.id), null);
   root.unmount();
@@ -1250,6 +1259,7 @@ try {
   await wait(() => listRequests >= 2 && all(".session-item").length === sessionCount + 2 &&
     !area().disabled, "StrictMode second bootstrap");
   deleteButton(createdSession.id).click();
+  await confirmDelete();
   await wait(() => all(".session-item").length === sessionCount + 1 && !area().disabled, "delete before stale list");
   assert.equal(app.store.getSession(createdSession.id), null);
   staleList.resolve();
@@ -2729,11 +2739,13 @@ try {
   const snapshot = async () => (await settingsApp.fetch(new Request("http://localhost/api/settings"))).json();
   const gate = Promise.withResolvers<void>();
   const initial = await snapshot();
+  let firstSettingsRead = true;
   persistent.clear();
   storage.clear();
   const credentials = [crypto.randomUUID(), crypto.randomUUID()];
   intercept = async (url, init) => {
-    if (url === "/api/settings") {
+    if (url === "/api/settings" && firstSettingsRead) {
+      firstSettingsRead = false;
       await gate.promise;
       return Response.json(initial);
     }
@@ -2776,7 +2788,17 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 7);
+    assert.equal(all("[data-settings-tab]").length, 10);
+    assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
+    const search = '[data-action="settings-search"]';
+    await fill(search,"温度");
+    assert.ok(document.querySelector('[data-setting-result="chat.temperature"]'));
+    await fill(search,"zzz-none");
+    assert.match(get(".settings-body").textContent!,/未找到/);
+    key(search,"Escape");
+    await wait(()=>get<HTMLInputElement>(search).value==="" && document.querySelector(modal),"clear search first");
+    await tab("appearance");
+    assert.deepEqual(all('select[name="fontSize"] option').map(node=>node.textContent),["小 · 14px","中 · 15px","大 · 16px"]);
     assert.equal(document.documentElement.getAttribute("data-theme"), "dark");
     choose('.settings-body select[name="theme"]', "light");
     await wait(()=>saved()&&document.documentElement.getAttribute("data-theme")==="light","apply light");
@@ -2788,6 +2810,7 @@ try {
       choose('.settings-body select[name="' + name + '"]', value);
       await wait(() => saved() && document.documentElement.getAttribute("data-" + attr) === value, "apply " + name);
     }
+    await tab("general");
     choose('.settings-body select[name="defaultBackendId"]', "api:openai");
     await wait(
       () => saved() && settingsApp.store.getSetting<any>("settings:general")?.defaultBackendId === "api:openai",
@@ -2798,6 +2821,7 @@ try {
       density: "compact",
       fontSize: "lg",
       defaultBackendId: "api:openai",
+      confirmSessionDelete: true,
     });
     key(modal, "Escape");
     await wait(() => !document.querySelector(modal), "close settings");
@@ -2838,6 +2862,7 @@ try {
     );
     key(modal, "k", { metaKey: true });
     await wait(() => document.querySelector(".command-palette"), "palette over settings");
+    assert.equal(all('[role="dialog"][aria-modal="true"]').length,1);
     key(".command-palette-input", "Escape");
     await wait(() => !document.querySelector(".command-palette"), "close topmost");
     assert.ok(document.querySelector(modal));
@@ -2878,6 +2903,12 @@ try {
       "write secret",
     );
     assert.deepEqual(Object.keys((await snapshot()).secrets[0]).sort(), ["key", "updatedAt"]);
+    await fill('.settings-body input[name="key"]', "R19_DEPLOY");
+    await fill(secretInput, credentials[1]!);
+    await fill('.settings-body input[name="note"]',"CI 备注");
+    action("save-secret");
+    await wait(()=>get('[data-secret="R19_DEPLOY"]').textContent?.includes("CI 备注") && saved(),"secret note");
+    assert.equal((await snapshot()).secrets[0].note,"CI 备注");
     for (const value of credentials) {
       assert.ok(!document.body.innerHTML.includes(value));
       assert.ok(!JSON.stringify([...persistent, ...storage]).includes(value));
@@ -3019,7 +3050,7 @@ try {
     await wait(() => !document.querySelector('[data-prompt="review"]'), "delete template");
     assert.deepEqual((await snapshot()).prompts, []);
     console.log("PASS · R19 prompt CRUD, insert, Enter/Tab completion, Escape and /help dispatch");
-    await tab("general");
+    await tab("appearance");
     const settingsFetch = intercept!;
     const delayed = Promise.withResolvers<void>();
     const savedFont = Promise.withResolvers<void>();
@@ -3043,6 +3074,7 @@ try {
     assert.equal((await snapshot()).general.theme, "light");
     get(".settings-toggle").click();
     await wait(() => document.querySelector(modal + " select"), "reopen settings after late save");
+    await tab("appearance");
     assert.equal(get<HTMLSelectElement>('.settings-body select[name="theme"]').value, "light");
     console.log("PASS · R19 late font response preserves a newer theme and merges the font change");
 
@@ -3062,6 +3094,7 @@ try {
     await wait(() => !document.querySelector(modal), "close while medium font save pending");
     get(".settings-toggle").click();
     await wait(() => document.querySelector(modal + " select"), "new settings instance");
+    await tab("appearance");
     choose('.settings-body select[name="fontSize"]', "lg");
     await Bun.sleep(20);
     const pendingFont = (await snapshot()).general.fontSize;
@@ -3125,7 +3158,7 @@ try {
     };
     choose(font, "md");
     await confirmed.promise;
-    await reopen("general");
+    await reopen("appearance");
     choose(font, "sm");
     respond.resolve();
     await wait(() => saved() && document.querySelector('.settings-body [role="alert"]')?.textContent?.includes("503"),
@@ -3330,23 +3363,25 @@ try {
 
     for (const manual of [true, false]) {
       root.unmount();
+      // Fail both the mount GET and the first SSE sync before testing dialog retries.
       let attempts = 0;
       intercept = async (url, init) => {
-        if (url === "/api/settings" && ++attempts <= (manual ? 2 : 1)) {
+        if (url === "/api/settings" && ++attempts <= (manual ? 3 : 2)) {
           return Response.json({ error: "temporary outage" }, {status:503});
         }
         return settingsApp.fetch(new Request("http://localhost" + url, init));
       };
       root = mount();
-      await wait(() => attempts === 1 && document.querySelector(chat) && !area().disabled, "failed initial settings load");
+      await wait(() => attempts === 2 && document.querySelector(chat) && !area().disabled, "failed initial settings load");
       get(".settings-toggle").click();
       if (manual) {
         await wait(() => document.querySelector('.settings-body [role="alert"]')?.textContent?.includes("503"), "settings error");
-        assert.equal(attempts, 2);
+        assert.equal(attempts, 3);
         get('.settings-body [data-action="retry-settings"]').click();
       }
       await wait(() => document.querySelector(modal + " select"), "settings retry succeeds");
-      assert.equal(attempts, manual ? 3 : 2);
+      await tab("appearance");
+      assert.equal(attempts, manual ? 4 : 3);
       assert.equal(document.querySelector('.settings-body [role="alert"]'), null);
       assert.equal(get<HTMLSelectElement>('.settings-body select[name="fontSize"]').value, "lg");
     }
@@ -3358,6 +3393,372 @@ try {
     if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY;
     else process.env.DEEPSEEK_API_KEY = oldKey;
     await settingsApp.close();
+  }
+}
+
+// Phase 1 · real settings writes, SSE, sessions and run manager. Only the offline backend controls timing.
+{
+  persistent.clear();
+  storage.clear();
+  const server = await createVidecyApp({cwd:process.cwd(),pluginsDir:resolve("plugins"),dbPath:":memory:",watchPlugins:false});
+  await server.kernel.mountPlugin({name:"verify:settings",setup(ctx) {
+    ctx.registerTool({name:"mcp__approval",description:"approval probe",parameters:{type:"object"},execute:()=>"approved"});
+    ctx.registerBackend({id:"test:b",kind:"local",name:"Offline",description:"Offline",available:()=>true,
+      async run(req,emit) {
+        emit({type:"text_delta",text:"reply "+req.prompt});
+        if (req.prompt==="hold" && !req.signal.aborted)
+          await new Promise<void>(resolve=>req.signal.addEventListener("abort",()=>resolve(),{once:true}));
+        emit({type:"done",finishReason:req.signal.aborted?"aborted":"stop"});
+      },
+    });
+  }});
+  const create = (title:string)=>server.store.createSession({title,cwd:process.cwd(),backendId:"test:b"}).id;
+  const trace = create("Trace");
+  server.store.appendMessage({sessionId:trace,role:"assistant",content:"**bold**",meta:{
+    thinking:"thought",usage:{inputTokens:15},toolCalls:[
+      {id:"ok",name:"ok",input:{},output:"ok",status:"ok"},
+      {id:"err",name:"err",input:{},output:"error",status:"error",isError:true},
+    ],
+  }});
+  server.store.appendMessage({sessionId:trace,role:"user",content:"image",meta:{attachments:[{
+    id:"preview",name:"preview.png",mimeType:"image/png",size:68,dataUrl:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  }]}});
+  const empty = create("Empty");
+  const api = (url:string,init?:RequestInit)=>server.fetch(new Request("http://localhost"+url,init));
+  intercept = api;
+  async function write(ns:string,body:object,method="PUT") {
+    const response = await api("/api/settings/"+ns,{method,body:JSON.stringify(body)});
+    assert.ok(response.ok,ns+" "+response.status);
+  }
+  const attr = (name:string)=>document.documentElement.getAttribute("data-"+name);
+  const key = (target:HTMLElement,key:string,mods:Partial<KeyboardEvent>={})=>{
+    const event = new window.Event("keydown",{bubbles:true,cancelable:true});
+    Object.assign(event,{key,...mods});
+    target.dispatchEvent(event);
+  };
+  const modal = ".settings-modal";
+  const single = ()=>assert.equal(all('[role="dialog"][aria-modal="true"]').length,1);
+  const action = (name:string)=>get('[data-action="'+name+'"]').click();
+  const tab = async (name:string)=>{
+    get('[data-settings-tab="'+name+'"]').click();
+    await wait(()=>document.querySelector('.settings-body[data-section="'+name+'"]'),name);
+    single();
+  };
+  const open = async (name:string)=>{
+    get(".settings-toggle").click();
+    await wait(()=>document.querySelector(modal),"open");
+    await tab(name);
+  };
+  const close = async ()=>{
+    key(get(modal),"Escape");
+    await wait(()=>!document.querySelector(modal),"close");
+  };
+  let change!:()=>void;
+  const media = {matches:false,addEventListener:(_:string,fn:()=>void)=>{change=fn;},removeEventListener:()=>{}};
+  window.matchMedia = (query:string)=>{assert.equal(query,"(prefers-color-scheme: dark)");return media;};
+  let copied="";
+  Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async (value:string)=>{copied=value;}}});
+  const {flushSync} = await import("react-dom");
+  localStorage.setItem("videcy:theme","soft-dark");
+  await write("general",{confirmSessionDelete:false});
+  const connect = Promise.withResolvers<void>();
+  const firstSync = Promise.withResolvers<void>();
+  let initialRead = true;
+  intercept = async (url,init)=>{
+    if (url==="/api/events") await connect.promise;
+    if (url==="/api/settings") {
+      if (!initialRead) await firstSync.promise;
+      initialRead = false;
+    }
+    return api(url,init);
+  };
+  let root!: ReturnType<typeof mount>;
+  flushSync(()=>{ root=mount(); });
+  try {
+    // Inspect the first commit before the settings GET can replace the cached preference.
+    assert.equal(attr("theme"),"soft-dark");
+    assert.equal(attr("theme-pref"),"soft-dark");
+    await wait(()=>document.querySelector(".suggested-prompts button") && !area().disabled,"empty suggestions");
+    assert.equal(attr("theme"),"light");
+    assert.equal(document.querySelector(".device .online"),null);
+    await write("general",{confirmSessionDelete:true,theme:"dark"});
+    connect.resolve();
+    try {
+      await wait(()=>document.querySelector(".device .online") && !deleteButton(trace).disabled,"first SSE open");
+      deleteButton(trace).click();
+      await wait(()=>document.querySelector("[data-confirm-delete]") || !server.store.getSession(trace),"delete during first sync");
+      assert.ok(server.store.getSession(trace),"first SSE sync must not use a stale delete preference");
+      action("cancel-delete");
+    } finally {
+      firstSync.resolve();
+      intercept = api;
+    }
+    await wait(()=>attr("theme")==="dark" && !document.querySelector("[data-confirm-delete]"),"first SSE sync");
+    deleteButton(trace).click();
+    await wait(()=>document.querySelector("[data-confirm-delete]"),"confirmation after first SSE sync");
+    action("cancel-delete");
+    await wait(()=>!document.querySelector("[data-confirm-delete]"),"cancel first delete");
+    console.log("PASS · first SSE open synchronizes missed settings and protects deletion until ready");
+    const suggestion = get(".suggested-prompts button");
+    suggestion.click();
+    await wait(()=>area().value===suggestion.textContent,"fill suggestion");
+    await type("");
+    await write("chat",{showSuggestionsOnEmpty:false,temperature:0.3});
+    await wait(()=>!document.querySelector(".suggested-prompts"),"remote SSE preferences");
+    await open("chat");
+    const more = get<HTMLDetailsElement>(".settings-nav-more");
+    const summary = get(".settings-nav-more summary");
+    // Domino reflects the open attribute but lacks the native summary activation and toggle event.
+    summary.addEventListener("click", e=>{
+      if (e.defaultPrevented) return;
+      more.open = !more.open;
+      more.dispatchEvent(new window.Event("toggle"));
+    });
+    const search = '[data-action="settings-search"]';
+    assert.equal(more.open,false);
+    summary.click();
+    await tab("general");
+    assert.equal(more.open,true);
+    summary.click();
+    await tab("chat");
+    assert.equal(more.open,false);
+    await editStudio(search,"密钥");
+    await wait(()=>more.open,"search reveals More");
+    summary.click();
+    await wait(()=>!more.open,"manual collapse while searching");
+    await editStudio(search,"记忆");
+    await wait(()=>more.open,"another matching search reveals More again");
+    get('[data-setting-result="memory"]').click();
+    await wait(()=>document.querySelector('[data-section="memory"]') && more.open,"active More section");
+    summary.click();
+    await tab("chat");
+    assert.equal(more.open,false);
+    console.log("PASS · Phase 1 first-frame theme and manual/search More navigation");
+    const commitField = async (name:string,text:string,expected:string|number)=>{
+      const selector = '.settings-body input[name="'+name+'"]';
+      await editStudio(selector,text);
+      get(selector).dispatchEvent(new window.Event("focusout",{bubbles:true}));
+      await wait(()=>server.store.getSetting<any>("settings:chat")[name]===expected &&
+        !document.querySelector('.settings-body[aria-busy="true"]'),"commit "+name);
+    };
+    await commitField("newChatModel","api:openai::gpt-4o","api:openai::gpt-4o");
+    await commitField("maxTokens","512",512);
+    await commitField("temperature","0.5",0.5);
+    const isolated = get<HTMLInputElement>('[name="isolatedByDefault"]');
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"checked")!.set!.call(isolated,true);
+    isolated.dispatchEvent(new window.Event("click",{bubbles:true}));
+    await wait(()=>server.store.getSetting<any>("settings:chat").isolatedByDefault &&
+      !document.querySelector('.settings-body[aria-busy="true"]'),"toggle isolation");
+    await tab("appearance");
+    for (const [name,value] of [["theme","soft-dark"],["density","spacious"],["chatWidth","full"],["chatWidth","wide"]]) {
+      choose('.settings-body [name="'+name+'"]',value);
+      await wait(()=>attr(name==="chatWidth"?"chat-width":name)===value && !document.querySelector('[aria-busy="true"].settings-body'),value);
+    }
+    choose('.settings-body [name="theme"]',"system");
+    await wait(()=>attr("theme-pref")==="system" && attr("theme")==="light","system light");
+    media.matches=true;
+    change();
+    await wait(()=>attr("theme")==="dark","system follows dark");
+    media.matches=false;
+    change();
+    await wait(()=>attr("theme")==="light","system follows light");
+    await tab("chat");
+    get('[data-setting="chat.temperature"] [data-action="reset-setting"]').click();
+    await wait(()=>server.store.getSetting<any>("settings:chat").temperature===null && !document.querySelector('[data-setting="chat.temperature"] button'),"single reset");
+    assert.equal(server.store.getSetting<any>("settings:chat").maxTokens,512);
+    await tab("appearance");
+    action("reset-page");
+    await wait(()=>document.querySelector(".inline-confirm"),"inline page reset");
+    single();
+    key(get(modal),"Escape");
+    await wait(()=>!document.querySelector(".inline-confirm"),"escape confirmation");
+    single();
+    assert.equal(attr("chat-width"),"wide");
+    action("reset-page");
+    await wait(()=>document.querySelector(".inline-confirm"),"confirm page reset");
+    action("confirm-reset");
+    await wait(()=>attr("chat-width")==="narrow" && attr("theme-pref")==="light","page reset");
+    assert.equal(document.querySelector(".suggested-prompts"),null);
+    await tab("general");
+    action("reset-all");
+    await wait(()=>document.querySelector(".inline-confirm"),"all preferences");
+    single();
+    action("confirm-reset");
+    await wait(()=>document.querySelector(".suggested-prompts"),"global reset");
+    await tab("about");
+    await wait(()=>document.querySelector('[data-action="copy-version"]'),"about");
+    action("copy-version");
+    assert.equal(copied,(await import("../package.json")).version);
+    assert.ok(get(".settings-body").textContent!.includes(copied));
+    assert.deepEqual(all(".settings-body a").map(el=>el.getAttribute("href")),["https://github.com/Hentilix/Videcy","https://github.com/Hentilix/Videcy/issues"]);
+    action("view-keybindings");
+    await wait(()=>document.querySelector('[data-section="keybindings"]'),"shortcut link");
+    choose('select[name="sendShortcut"]',"mod+enter");
+    await wait(()=>get(".settings-body table").textContent?.includes("Enter / Shift+Enter"),"shortcut label");
+    await write("prompts",{name:"branch",title:"Check",content:"{{branch}} {{target}} {{cwd}} {{date}}"},"POST");
+    await tab("prompts");
+    await wait(()=>document.querySelector("[data-prompt=branch]"),"remote template");
+    const changes = await (await api("/api/ext/workspace-artifacts/changes?sessionId="+empty)).json();
+    assert.ok(changes.branch);
+    for (let i=0;i<2;i++) {
+      action("insert-prompt");
+      await wait(()=>document.querySelector('[data-settings-subview="prompt-vars"]') && get<HTMLInputElement>('.settings-body [name="branch"]').value===changes.branch,"branch prefill");
+      single();
+      if (!i) {
+        key(get(modal),"Escape");
+        await wait(()=>document.querySelector("[data-prompt=branch]"),"escape variables");
+      }
+    }
+    await editStudio('.settings-body [name="target"]',"src");
+    const preview = get(".settings-body pre").textContent!;
+    assert.ok(preview.startsWith(changes.branch+" src "+process.cwd()+" "));
+    assert.match(preview,/\d{4}-\d\d-\d\d$/);
+    action("confirm-insert-prompt");
+    await wait(()=>!document.querySelector(modal) && area().value===preview,"resolved template");
+    console.log("PASS · Phase 1 search, reset scopes, live theme, suggestions, about and template variables");
+
+    const privateText = crypto.randomUUID();
+    await write("secrets/PROMPT_KEY",{value:privateText});
+    await write("prompts",{name:"masked",title:"Before",description:"hint "+privateText,content:"keep "+privateText},"POST");
+    await open("prompts");
+    get('[data-prompt="masked"] [data-action="edit-prompt"]').click();
+    await wait(()=>get<HTMLTextAreaElement>('.settings-body [name="content"]').value==="keep [REDACTED]","masked prompt draft");
+    assert.equal(get<HTMLInputElement>('.settings-body [name="description"]').value,"hint [REDACTED]");
+    let promptPatch: unknown;
+    intercept = (url,init)=>{
+      if (url.startsWith("/api/settings/prompts/") && init?.method==="PUT") promptPatch=JSON.parse(String(init.body));
+      return api(url,init);
+    };
+    await editStudio('.settings-body [name="title"]',"After");
+    action("save-prompt");
+    await wait(()=>get('[data-prompt="masked"]').textContent?.includes("After"),"rename masked prompt");
+    intercept = api;
+    const original = server.store.getSetting<import("../src/core/types").PromptTemplate[]>("settings:prompts")!.find(p=>p.name==="masked")!;
+    assert.ok(original.content==="keep "+privateText && original.description==="hint "+privateText,"rename preserves original prompt text");
+    assert.deepEqual(promptPatch,{title:"After"});
+    await close();
+    console.log("PASS · renaming a masked prompt sends only the changed title and preserves SQLite content");
+
+    await type("");
+    row(trace).click();
+    await wait(()=>document.querySelector(".trace-thinking") && !area().disabled,"loaded trace");
+    const expanded = (selector:string)=>get(selector).hasAttribute("open");
+    const ok='.trace-tool[data-status="ok"]', err='.trace-tool[data-status="error"]';
+    assert.equal(get(".msg-body strong").textContent,"bold");
+    assert.ok(document.querySelector(".msg-usage"));
+    assert.ok(!expanded(".trace-thinking") && !expanded(ok) && expanded(err));
+    await write("chat",{enableMarkdown:false,showTokenUsage:false,autoCollapseReasoning:false});
+    await wait(()=>expanded(".trace-thinking") && !document.querySelector(".msg-usage"),"trace settings");
+    assert.equal(get('[data-markdown="off"]').textContent,"**bold**");
+    assert.equal(document.querySelector(".msg-body strong"),null);
+    await write("ui",{toolCardDefaultExpand:"always"});
+    await wait(()=>expanded(ok) && expanded(err),"expand tools");
+    await write("ui",{toolCardDefaultExpand:"never"});
+    await wait(()=>!expanded(ok) && !expanded(err),"collapse tools");
+    await write("security",{defaultToolMode:"ask"});
+    for (const approved of [false,true]) {
+      const result = server.kernel.callTool("mcp__approval",{},{sessionId:trace,cwd:process.cwd(),signal:new AbortController().signal});
+      await wait(()=>document.querySelector("[data-tool-approval]"),"approval bar");
+      action(approved?"approve-tool":"reject-tool");
+      assert.equal((await result).isError,!approved);
+      await wait(()=>!document.querySelector("[data-tool-approval]"),"approval resolved");
+    }
+    action("preview-image");
+    await wait(()=>document.querySelector(".lightbox-dialog"),"image preview");
+    key(get(".lightbox-dialog"),",",{ctrlKey:true});
+    await wait(()=>document.querySelector(modal),"shortcut from image preview");
+    single();
+    assert.equal(document.querySelector(".lightbox-dialog"),null);
+    action("preview-image");
+    await wait(()=>document.querySelector(".lightbox-dialog"),"preview from settings");
+    single();
+    assert.equal(document.querySelector(modal),null);
+    action("close-lightbox");
+    await wait(()=>!document.querySelector(".lightbox-dialog"),"close image");
+    assert.equal(document.querySelector(modal),null);
+    console.log("PASS · settings and image preview replace each other");
+
+    const group = row(trace).closest("section")!.querySelector<HTMLButtonElement>(".group-heading button")!;
+    group.click();
+    await wait(()=>group.getAttribute("aria-expanded")==="false" && !document.querySelector(".session-item.active"),"collapse active project");
+    get('[data-composer-action="more-options"]').click();
+    await wait(()=>document.querySelector('.composer-menu[data-menu="options"]'),"Composer options");
+    all(".composer-menu button").find(button=>button.textContent?.trim()==="删除")!.click();
+    await wait(()=>!document.querySelector(".composer-menu"),"Composer delete");
+    assert.equal(group.getAttribute("aria-expanded"),"true");
+    assert.equal(get("[data-confirm-delete]").getAttribute("data-confirm-delete"),trace);
+    action("cancel-delete");
+    await wait(()=>!document.querySelector("[data-confirm-delete]"),"cancel Composer deletion");
+    assert.ok(server.store.getSession(trace));
+    console.log("PASS · Composer deletion reveals confirmation in a collapsed project");
+
+    deleteButton(empty).click();
+    await wait(()=>document.querySelector("[data-confirm-delete]"),"delete confirmation");
+    action("cancel-delete");
+    await wait(()=>!document.querySelector("[data-confirm-delete]"),"cancel deletion");
+    assert.ok(server.store.getSession(empty));
+    await write("general",{confirmSessionDelete:false,theme:"dark"});
+    await wait(()=>attr("theme")==="dark","direct delete enabled");
+    events.close();
+    events.onerror!();
+    await wait(()=>!document.querySelector(".device .online"),"settings stream offline");
+    await write("general",{confirmSessionDelete:true,theme:"soft-dark"});
+    assert.equal(attr("theme"),"dark");
+    const releaseSettings = Promise.withResolvers<void>();
+    intercept = async (url,init)=>{
+      if (url==="/api/settings") await releaseSettings.promise;
+      return api(url,init);
+    };
+    events.controller = new AbortController();
+    void events.listen("/api/events");
+    try {
+      await wait(()=>document.querySelector(".device .online") && !deleteButton(empty).disabled,"stream reconnected");
+      deleteButton(empty).click();
+      await wait(()=>document.querySelector("[data-confirm-delete]") || !server.store.getSession(empty),"delete during refresh");
+      assert.ok(server.store.getSession(empty),"stale settings must not allow deletion");
+      action("cancel-delete");
+    } finally {
+      releaseSettings.resolve();
+      intercept = api;
+    }
+    await wait(()=>attr("theme")==="soft-dark" && !document.querySelector("[data-confirm-delete]"),"reload missed settings");
+    deleteButton(empty).click();
+    await wait(()=>document.querySelector("[data-confirm-delete]"),"confirmation after reconnect");
+    action("cancel-delete");
+    await write("general",{confirmSessionDelete:false,theme:"dark"});
+    await wait(()=>attr("theme")==="dark" && !document.querySelector("[data-confirm-delete]"),"direct delete restored");
+    console.log("PASS · SSE reconnect protects deletion during refresh and recovers missed settings");
+    deleteButton(empty).click();
+    await wait(()=>!server.store.getSession(empty) && !area().disabled,"direct delete");
+    assert.equal(document.querySelector("[data-confirm-delete]"),null);
+    console.log("PASS · Phase 1 live SSE changes, Markdown, usage, reasoning, tool cards, approvals and deletion");
+
+    await type("hold");
+    const count = runs.length;
+    key(area(),"Enter");
+    key(area(),"Enter",{ctrlKey:true,isComposing:true});
+    await Bun.sleep(30);
+    assert.equal(runs.length,count);
+    key(area(),"Enter",{ctrlKey:true});
+    await wait(()=>document.querySelector(".msg-streaming") && area().value==="","Mod+Enter");
+    await type("queued");
+    key(area(),"Enter",{metaKey:true});
+    await wait(()=>all(".queue-item").length===1 && area().value==="","queue by default");
+    assert.equal(runs.at(-1)!.enqueue,true);
+    await write("chat",{followUpBehavior:"steer",sendShortcut:"enter"});
+    await wait(()=>document.querySelector('.btn-primary[data-action="steer"]'),"steer primary");
+    await type("urgent");
+    key(area(),"Enter");
+    await wait(()=>runs.length===count+3 && !server.runManager.listRuns().length,"Enter steers");
+    assert.equal(runs.at(-1)!.steer,true);
+    assert.equal(runs.at(-1)!.enqueue,undefined);
+    console.log("PASS · Phase 1 send shortcuts, IME, queue and steer payloads");
+  } finally {
+    root.unmount();
+    delete window.matchMedia;
+    Reflect.deleteProperty(navigator,"clipboard");
+    intercept=undefined;
+    await server.close();
   }
 }
 
@@ -3670,6 +4071,7 @@ try {
     expandWorkers?.click();
     await wait(()=>document.querySelector(removeWorker)&&!get<HTMLButtonElement>(removeWorker).disabled,"idle Worker deletable");
     get(removeWorker).click();
+    await confirmDelete();
     await wait(()=>!server.store.getSession(second.id) && all("[data-worker-id]").length===7 && !atCapacity(),"delete restores worker capacity");
     assert.match(get(".workers-bar").textContent!,/Workers \(7\/8\)/);
     console.log("PASS · R22 deleting idle Worker refreshes active Lead capacity");

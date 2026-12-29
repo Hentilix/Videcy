@@ -400,6 +400,7 @@ export class SessionStore {
   }
 
   createSession(input: {
+    reasoningEffort?: SessionRecord["reasoningEffort"];
     parentSessionId?: string;
     workerRole?: string;
     isolated?: boolean;
@@ -418,6 +419,7 @@ export class SessionStore {
       title: input.title?.trim() || "New Session",
       backendId: input.backendId,
       model: input.model,
+      reasoningEffort: input.reasoningEffort,
       cwd: input.cwd,
       groupName: input.groupName?.trim() || undefined,
       createdAt: now,
@@ -425,8 +427,8 @@ export class SessionStore {
     };
     this.db
       .query(
-        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -440,12 +442,20 @@ export class SessionStore {
         record.parentSessionId ?? null,
         record.workerRole ?? null,
         record.isolated ? 1 : 0,
+        record.reasoningEffort ?? null,
       );
     return record;
   }
 
   countArchivedSessions() {
     return this.db.query<{total:number},[]>("SELECT COUNT(*) AS total FROM sessions WHERE archived_at IS NOT NULL").get()!.total;
+  }
+
+  latestNonWorkerSession() {
+    const row = this.db.query<SessionRow, []>(
+      `${SESSION_QUERY} WHERE s.parent_session_id IS NULL AND s.worker_role IS NULL ORDER BY s.updated_at DESC, s.rowid DESC LIMIT 1`
+    ).get();
+    return row ? this.mapSession(row) : undefined;
   }
 
   listSessions(filter: SessionListFilter = {}): SessionRecord[] {
@@ -836,13 +846,18 @@ export class SessionStore {
     };
   }
 
-  getSetting<T>(key: string): T | null {
+  ensureSetting(key: string, value: unknown) {
+    this.db.query("INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING")
+      .run(key, JSON.stringify(value), Date.now());
+  }
+
+  getSetting<T>(key: string, missing: T | null = null): T | null {
     const row = this.db
       .query<{ value_json: string }, [string]>(
         `SELECT value_json FROM kv_settings WHERE key = ?`,
       )
       .get(key);
-    return row ? (JSON.parse(row.value_json) as T) : null;
+    return row ? (JSON.parse(row.value_json) as T) : missing;
   }
 
   deleteSetting(key: string): boolean {

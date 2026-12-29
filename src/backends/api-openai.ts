@@ -1,9 +1,10 @@
 import { contextHistory } from "../core/context";
 import { normalizeProviderBaseUrl } from "../core/settings";
 import { createDeltaRedactor, omitImageData, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
-import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
+import type { ChatSettings, AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
 export interface OpenAiCompatConfig extends ProviderDescriptor {
+  resolveChatSettings?: () => ChatSettings;
   resolveOverride?: () => ProviderRuntimeOverride | undefined;
   kernel?: KernelView;
   getRedactionValues?: () => readonly string[];
@@ -148,11 +149,15 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         }
 
         const optimizing = req.sessionId.startsWith("optimize:");
+        const chat = optimizing ? undefined : config.resolveChatSettings?.();
+        const stream = chat?.streamResponse ?? true;
         const availableTools = optimizing ? [] : config.kernel?.listTools() ?? [];
         const requestBody: Record<string, unknown> = {
           model,
           messages,
-          stream: true,
+          stream,
+          ...(chat?.temperature != null && { temperature: chat.temperature }),
+          ...(chat?.maxTokens != null && { max_tokens: chat.maxTokens }),
           ...(req.reasoningEffort && { reasoning_effort: req.reasoningEffort }),
         };
         if (availableTools.length > 0) {
@@ -171,7 +176,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           type: "status",
           message:
             round === 0
-              ? `Streaming from ${config.name} (${model})...`
+              ? `${stream ? "Streaming from" : "Waiting for"} ${config.name} (${model})...`
               : `Continuing ${config.name} (${model}, round ${round + 1})...`,
         });
 
@@ -199,7 +204,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           throw new Error(`HTTP ${response.status}: ${redact(omitImageData(errBody)).slice(0, 300)}`);
         }
 
-        const reader = response.body.getReader();
+        const reader = stream ? response.body.getReader() : undefined;
         const decoder = new TextDecoder();
         let buffer = "";
         let assistantContent = "";
@@ -208,21 +213,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         let sawDone = false;
         const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
 
-        const processLine = (rawLine: string): boolean => {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) return false;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") {
-            sawDone = true;
-            return true;
-          }
-          let chunk: StreamChunk;
-          try {
-            chunk = JSON.parse(payload);
-          } catch (err) {
-            if (err instanceof SyntaxError) return false; // Ignore non-JSON keep-alives.
-            throw err;
-          }
+        const processChunk = (chunk: StreamChunk) => {
           const choice = chunk?.choices?.[0];
           if (typeof choice?.delta?.reasoning_content === "string") {
             reasoningContent += choice.delta.reasoning_content;
@@ -262,11 +253,36 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
               emit({ type: "usage", inputTokens, outputTokens, cachedInputTokens, contextTokens: inputTokens });
             }
           }
+        };
+
+        const processLine = (rawLine: string): boolean => {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) return false;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") {
+            sawDone = true;
+            return true;
+          }
+          let chunk: StreamChunk;
+          try {
+            chunk = JSON.parse(payload);
+          } catch (err) {
+            if (err instanceof SyntaxError) return false; // Ignore non-JSON keep-alives.
+            throw err;
+          }
+          processChunk(chunk);
           return false;
         };
 
         try {
-          while (!sawDone) {
+          if (!stream) {
+            const result = await response.json();
+            const choice = result?.choices?.[0];
+            if (!choice?.message || typeof choice.message !== "object" || Array.isArray(choice.message))
+              throw new Error("Invalid chat completion message");
+            processChunk({choices:[{delta:choice.message, finish_reason:choice.finish_reason}], usage:result.usage});
+          }
+          while (reader && !sawDone) {
             const { done, value } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
@@ -292,10 +308,10 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
           }
           throw safeError(err);
         } finally {
-          if (sawDone) {
+          if (reader && sawDone) {
             await reader.cancel().catch(() => {});
           }
-          reader.releaseLock();
+          reader?.releaseLock();
         }
 
         if (req.signal.aborted) {

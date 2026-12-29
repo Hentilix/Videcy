@@ -41,7 +41,7 @@ const available = async () =>
   (await call("/backends")).backends.find((b: { id: string }) => b.id === "api:deepseek").available;
 
 test("general persists, uses registered default for sessions and rejects invalid values", async () => {
-  const general = { defaultBackendId: "api:openai", theme: "light", density: "compact", fontSize: "lg" };
+  const general = { confirmSessionDelete: true, defaultBackendId: "api:openai", theme: "light", density: "compact", fontSize: "lg" };
   expect(await call("/settings/general", "PUT", general)).toEqual({ general });
   for (const patch of [{ theme: "blue" }, { density: null }, { fontSize: 3 }, { defaultBackendId: "gone" }, []]) {
     await call("/settings/general", "PUT", patch, 400);
@@ -70,6 +70,7 @@ test("malformed settings degrade independently without touching plugin config", 
     theme: "light",
     density: "comfortable",
     fontSize: "md",
+    confirmSessionDelete: true,
   });
   expect(snapshot.prompts).toEqual([]);
   expect(snapshot.secrets).toEqual([]);

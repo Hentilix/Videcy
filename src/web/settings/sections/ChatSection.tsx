@@ -1,0 +1,48 @@
+import type { SettingsModalProps } from "../../SettingsModal";
+import {
+  ModelInput,
+  SettingGroup,
+  SettingNumber,
+  SettingRow,
+  SettingSelect,
+  SettingToggle,
+  SendShortcutSelect,
+} from "../controls";
+
+export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) {
+  return (
+    <>
+      <SettingGroup title="新对话">
+        <SettingRow id="chat.newChatModel" hint="留空跟随默认后端，lastUsed 沿用上次。可指定 后端::模型。">
+          <ModelInput />
+          <datalist id="chat-models">
+            <option value="lastUsed">沿用上次</option>
+            {backends.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </datalist>
+        </SettingRow>
+        <SettingSelect
+          id="chat.defaultReasoningEffort"
+          options={{ default: "模型默认", lastUsed: "沿用上次", low: "低", medium: "中", high: "高" }}
+        />
+        <SettingToggle id="chat.isolatedByDefault" />
+        <SettingToggle id="chat.showSuggestionsOnEmpty" />
+      </SettingGroup>
+      <SettingGroup title="回复参数 · OpenAI 兼容接口">
+        <SettingNumber id="chat.temperature" min={0} max={2} step="any" />
+        <SettingNumber id="chat.maxTokens" min={1} max={1000000} step={1} />
+        <SettingToggle id="chat.streamResponse" />
+      </SettingGroup>
+      <SettingGroup title="显示与交互">
+        <SettingToggle id="chat.enableMarkdown" />
+        <SettingToggle id="chat.showTokenUsage" />
+        <SettingToggle id="chat.autoCollapseReasoning" />
+        <SettingSelect id="chat.followUpBehavior" options={{ queue: "加入队列", steer: "立即插队" }} />
+        <SendShortcutSelect />
+      </SettingGroup>
+    </>
+  );
+}

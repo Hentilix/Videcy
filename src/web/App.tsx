@@ -12,6 +12,7 @@ import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
 import { SideChatPanel, type SideChatTurn } from "./SideChatPanel";
 import { getSpeechRecognitionCtor, getSpeechSynthesisApi, readImageFiles, stripMarkdownForSpeech, type SpeechRecognitionCtor } from "./media";
 import { Markdown } from "./Markdown";
+import { DEFAULT_GENERAL_SETTINGS, isThemeMode } from "../core/settings-schema";
 import { MessageMetrics, MessageTrace } from "./MessageTrace";
 import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
 import {
@@ -21,6 +22,9 @@ import {
   type CompactSessionOptions,
   type PublicSettingsSnapshot,
   type GeneralSettings,
+  type SettingsNamespace,
+  type SettingsResetRequest,
+  type KernelEventMap,
   type ThemeMode,
   type UiDensity,
   type UiFontSize,
@@ -51,11 +55,12 @@ const PENDING_QUEUE_KEY = "videcy:pending-queue";
 const stashKey = (id: string) => `videcy:stash:${id}`;
 const THEME_STORAGE_KEY = "videcy:theme";
 
-function loadTheme(): "dark" | "light" {
+function loadTheme(): ThemeMode {
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+    const theme = localStorage.getItem(THEME_STORAGE_KEY);
+    return isThemeMode(theme) ? theme : DEFAULT_GENERAL_SETTINGS.theme;
   } catch {
-    return "light";
+    return DEFAULT_GENERAL_SETTINGS.theme;
   }
 }
 
@@ -284,7 +289,8 @@ const compareSessions = (a: SessionRecord, b: SessionRecord) =>
   (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
 type SettingsResource = "memories" | "hooks";
-type SettingsSection = Exclude<keyof PublicSettingsSnapshot, "general">;
+type SettingsSection = "prompts" | "secrets" | "providers";
+type SettingsWrite = keyof GeneralSettings | SettingsSection | SettingsResource | Exclude<SettingsNamespace,"general"> | "reset";
 
 function WorkersBar({session, runs, revision, onSelect, onCreated}: {
   revision: number;
@@ -371,8 +377,10 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
 
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
-  const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(loadTheme);
+  const [dialog, setDialog] = useState<"settings" | ImageAttachment | null>(null);
+  const settingsOpen = dialog === "settings";
+  const lightboxImage = settingsOpen ? null : dialog;
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const settingsRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
@@ -382,9 +390,11 @@ export function App() {
   const confirmedGeneral = useRef<Partial<GeneralSettings>>({});
   const initialTheme = useRef(theme);
   const [resourceVersions, setResourceVersions] = useState({memories:0, hooks:0});
-  const settingsWrites = useRef(new Map<keyof GeneralSettings | SettingsSection | SettingsResource, Promise<void>>());
-  const generalVersions = useRef({theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
-  const appearanceDirtyRef = useRef<ThemeMode | null>(null);
+  const settingsWrites = useRef(new Map<SettingsWrite, Promise<void>>());
+  const settingsEscapeRef = useRef<(() => boolean) | null>(null);
+  const refreshPending = useRef(false);
+  const [approvals,setApprovals] = useState<KernelEventMap["tool:approval_requested"][]>([]);
+  const generalVersions = useRef({confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(()=>window.innerWidth<760);
   const [hostname,setHostname]=useState("");
   const [archivedCount,setArchivedCount]=useState(0);
@@ -433,17 +443,39 @@ export function App() {
   const [stashedPrompt, setStashedPrompt] = useState("");
   const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
   useLayoutEffect(() => { saveDrafts(drafts); }, [drafts]);
+  const [systemDark,setSystemDark] = useState(false);
+  useLayoutEffect(()=>{
+    if (theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const change = () => setSystemDark(media.matches);
+    change();
+    media.addEventListener("change",change);
+    return ()=>media.removeEventListener("change",change);
+  },[theme]);
+  const resolvedTheme = theme === "system" ? (systemDark ? "dark" : "light") : theme;
+  const isDark = resolvedTheme === "dark" || resolvedTheme === "soft-dark";
+  const chatWidth = settings?.ui.chatWidth ?? "narrow";
   useLayoutEffect(() => {
     const root = document.documentElement;
-    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-theme", resolvedTheme);
+    root.setAttribute("data-theme-pref", theme);
+    root.setAttribute("data-chat-width", chatWidth);
     root.setAttribute("data-font-size", fontSize);
     root.setAttribute("data-density", density);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch { /* ignore in restricted environments */ }
-  }, [theme, fontSize, density]);
+  }, [theme, resolvedTheme, fontSize, density, chatWidth]);
 
-  const loadSettings = useCallback(async () => {
+  const applySettings = useCallback((next: PublicSettingsSnapshot) => {
+    confirmedGeneral.current = next.general;
+    setSettings(next);
+    setTheme(next.general.theme);
+    setFontSize(next.general.fontSize);
+    setDensity(next.general.density);
+  }, []);
+
+  const loadSettings = useCallback(async function loadSettings() {
     if (settingsRequest.current) return;
     const controller = new AbortController();
     settingsRequest.current = controller;
@@ -452,19 +484,31 @@ export function App() {
       const res = await api("/api/settings", {signal: controller.signal});
       const next: PublicSettingsSnapshot = await res.json();
       if (controller.signal.aborted) return;
-      // A shortcut may already have completed while the initial GET was in flight.
-      confirmedGeneral.current = { ...next.general, ...confirmedGeneral.current };
-      if (appearanceDirtyRef.current) next.general.theme = appearanceDirtyRef.current;
-      setSettings(next);
-      setTheme(next.general.theme);
-      setFontSize(next.general.fontSize);
-      setDensity(next.general.density);
+      if (settingsWrites.current.size || refreshPending.current) {
+        refreshPending.current = true;
+        return;
+      }
+      applySettings(next);
     } catch (error) {
       if (!controller.signal.aborted) setSettingsLoadError(errorText(error));
     } finally {
-      if (settingsRequest.current === controller) settingsRequest.current = null;
+      if (settingsRequest.current === controller) {
+        settingsRequest.current = null;
+        if (refreshPending.current && !settingsWrites.current.size) {
+          refreshPending.current = false;
+          void loadSettings();
+        }
+      }
     }
-  }, []);
+  }, [applySettings]);
+
+  const refreshSettings = useCallback(()=>{
+    if (settingsWrites.current.size || settingsRequest.current) refreshPending.current = true;
+    else {
+      refreshPending.current = false;
+      void loadSettings();
+    }
+  },[loadSettings]);
 
   useEffect(() => {
     void loadSettings();
@@ -480,17 +524,21 @@ export function App() {
 
   // Modal instances can disappear during a write. Serialize at the App level
   // so a later PUT cannot reach SQLite before its predecessor.
-  const enqueueSettingsWrite = useCallback((key: keyof GeneralSettings | SettingsSection | SettingsResource, write: () => Promise<void>) => {
+  const enqueueSettingsWrite = useCallback((key: SettingsWrite, write: () => Promise<void>) => {
     const queue = settingsWrites.current;
-    const previous = queue.get(key);
+    // Reset spans namespaces. Wait for earlier writes and serialize later ones behind it.
+    if (settingsRequest.current) refreshPending.current = true;
+    const previous = key === "reset" ? Promise.allSettled(queue.values())
+      : queue.has("reset") ? Promise.allSettled([queue.get(key),queue.get("reset")]) : queue.get(key);
     const current = previous ? previous.then(write, write) : write();
     queue.set(key, current);
     return current.finally(() => {
       if (queue.get(key) === current) queue.delete(key);
+      if (!queue.size && refreshPending.current) refreshSettings();
     });
-  }, []);
+  }, [refreshSettings]);
 
-  const saveGeneral = useCallback((field: keyof GeneralSettings, value: string) => {
+  const saveGeneral = useCallback((field: keyof GeneralSettings, value: string | boolean) => {
     const version = ++generalVersions.current[field];
     return enqueueSettingsWrite(field, async () => {
       try {
@@ -505,7 +553,6 @@ export function App() {
           const confirmed = confirmedGeneral.current;
           setSettings(prev => prev && {...prev, general: {...prev.general, [field]: confirmed[field]}});
           if (field === "theme") {
-            appearanceDirtyRef.current = confirmed.theme ?? null;
             setTheme(confirmed.theme ?? initialTheme.current);
           }
           if (field === "fontSize" && confirmed.fontSize) setFontSize(confirmed.fontSize);
@@ -516,12 +563,11 @@ export function App() {
   }, [enqueueSettingsWrite]);
 
   const toggleTheme = useCallback(() => {
-    const next = theme === "dark" ? "light" : "dark";
-    appearanceDirtyRef.current = next;
+    const next = isDark ? "light" : "dark";
     setTheme(next);
     setSettings(prev => prev && {...prev, general: {...prev.general, theme: next}});
     void saveGeneral("theme", next).catch(() => console.warn("主题未能保存到服务器"));
-  }, [theme, saveGeneral]);
+  }, [isDark, saveGeneral]);
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed(prev => !prev);
@@ -619,7 +665,6 @@ export function App() {
 
   const [pendingAttachmentsBySession, setPendingAttachments] = useState<Record<string,ImageAttachment[]>>({});
   const pending = activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : [];
-  const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
   const [readingImages,setReadingImages] = useState(false);
   const Recognition = getSpeechRecognitionCtor();
   const speech = getSpeechSynthesisApi();
@@ -722,7 +767,7 @@ export function App() {
   useLayoutEffect(() => () => {
     stopListening();
     stopSpeaking();
-    setLightboxImage(null);
+    setDialog(current => current === "settings" ? current : null);
   }, [activeSessionId,tab,stopListening,stopSpeaking]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -846,6 +891,30 @@ export function App() {
         method, headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
       });
       setResourceVersions(prev => ({...prev, [section]:prev[section]+1}));
+    });
+  }
+
+  function saveNamespace(ns: SettingsNamespace, patch: object) {
+    if (ns === "general") {
+      const [field,value] = Object.entries(patch)[0];
+      return saveGeneral(field as keyof GeneralSettings,value);
+    }
+    return enqueueSettingsWrite(ns,async()=>{
+      const response = await api("/api/settings/"+ns,{
+        method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(patch),
+      });
+      const data = await response.json();
+      setSettings(prev=>prev && {...prev,[ns]:data[ns]});
+    });
+  }
+
+  function resetSettings(req: SettingsResetRequest) {
+    return enqueueSettingsWrite("reset",async()=>{
+      const response = await api("/api/settings/reset",{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(req),
+      });
+      const {settings} = await response.json();
+      applySettings(settings);
     });
   }
 
@@ -1082,12 +1151,27 @@ export function App() {
     if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/events");
     es.onopen = () => {
+      // Updates can be missed between the initial GET and the first subscription too.
+      refreshSettings();
       setKernelLive(true);
       retrySync();
     };
     es.onerror = () => setKernelLive(false);
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
+      if (event === "settings:updated") {
+        refreshSettings();
+        if (payload.namespaces.includes("providers")) void refreshMetadata();
+        return;
+      }
+      if (event === "tool:approval_requested") {
+        setApprovals(prev=>[...prev,payload]);
+        return;
+      }
+      if (event === "tool:approval_resolved") {
+        setApprovals(prev=>prev.filter(item=>item.id!==payload.id));
+        return;
+      }
       if (event === "run:progress") {
         const { sessionId, runId, remainingRounds } = payload;
         setRunsBySession(previous => {
@@ -1109,7 +1193,7 @@ export function App() {
       }
     };
     return () => es.close();
-  }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync]);
+  }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync, refreshSettings]);
 
   useLayoutEffect(()=>{
     const el=messagesRef.current;
@@ -1223,7 +1307,16 @@ export function App() {
   }
 
   const [workerRevision,setWorkerRevision] = useState(0);
+  const [pendingDeleteId,setPendingDeleteId] = useState<string|null>(null);
+  function requestDeleteSession(id:string) {
+    const settingsReady = kernelLive && !settingsRequest.current && !refreshPending.current && !settingsLoadError;
+    // The GET can finish before React commits its snapshot to the next render.
+    if (settingsReady && confirmedGeneral.current.confirmSessionDelete === false) return void handleDeleteSession(id);
+    setSidebarCollapsed(false);
+    setPendingDeleteId(id);
+  }
   const handleDeleteSession = async (id: string) => {
+    setPendingDeleteId(null);
     if (rowBusy(id)) return;
     setChangingSession(true);
     setChatError(null);
@@ -1922,7 +2015,7 @@ export function App() {
   }
   function openBoard() {
     setPaletteOpen(false);
-    setSettingsOpen(false);
+    setDialog(null);
     setBoardOpen(true);
   }
   const [exporting, setExporting] = useState(false);
@@ -1956,7 +2049,7 @@ export function App() {
       if (lightboxImage && e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setLightboxImage(null);
+        setDialog(null);
         return;
       }
       if (paletteOpen && e.key === "Escape") {
@@ -1968,7 +2061,7 @@ export function App() {
       if (settingsOpen && e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setSettingsOpen(false);
+        if (!settingsEscapeRef.current?.()) setDialog(null);
         return;
       }
       if (boardOpen && e.key === "Escape") {
@@ -1981,7 +2074,8 @@ export function App() {
       if (!e.altKey && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
         e.preventDefault();
         setPaletteOpen(false);
-        setSettingsOpen(open => !open);
+        setBoardOpen(false);
+        setDialog(current => current === "settings" ? null : "settings");
         return;
       }
       const key = e.key.toLowerCase();
@@ -1999,7 +2093,7 @@ export function App() {
       if (e.shiftKey && (key === "k" || e.code === "KeyK")) {
         e.preventDefault();
         setPaletteOpen(false);
-        setSettingsOpen(false);
+        setDialog(null);
         setBoardOpen(open => !open);
       } else if (!e.shiftKey && key === "k") {
         e.preventDefault();
@@ -2153,8 +2247,8 @@ export function App() {
       onSelect:toggleSidebar},
     {id:"action:board",group:"action",label:"任务看板 (Board)",keywords:"kanban board cards tasks dispatch 看板",badge:"⌘⇧K",onSelect:openBoard},
     {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:"⌘,",
-      onSelect:() => setSettingsOpen(true)},
-    {id:"action:theme",group:"action",label:theme === "dark" ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
+      onSelect:() => setDialog("settings")},
+    {id:"action:theme",group:"action",label:isDark ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
       onSelect:toggleTheme},
     {id:"action:pin",group:"action",label:activeSession?.pinnedAt ? "取消置顶当前会话" : "置顶当前会话",keywords:"pin sidebar",
       disabled:!activeSession || rowBusy(activeSession.id),onSelect:() => { if (activeSession) return patchSession(activeSession.id, { pinned: !activeSession.pinnedAt }); }},
@@ -2222,7 +2316,8 @@ export function App() {
       <Sidebar sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
         runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
         select={selectSession} create={project=>void createSession(undefined,project)} patch={patchSession}
-        remove={handleDeleteSession} edit={(s,field)=>setEdit({id:s.id,field,value:s[field]??""})}
+        pendingDeleteId={pendingDeleteId} onConfirmDelete={handleDeleteSession} onCancelDelete={()=>setPendingDeleteId(null)}
+        remove={requestDeleteSession} edit={(s,field)=>setEdit({id:s.id,field,value:s[field]??""})}
         editor={id=>edit?.id===id&&editForm(rowBusy(id))}
         toggle={toggleSidebar} back={navigate(-1)} forward={navigate(1)} widgets={renderWidgets("sidebar")}
         clearSearch={()=>changeFilters({...defaultFilters,archivedFilter})}
@@ -2250,11 +2345,11 @@ export function App() {
           </select>
         </div>}
         footer={<>
-          <button className="settings-toggle" title="设置 (⌘,)" aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setSettingsOpen(true)}}><Icon name="settings"/></button>
+          <button className="settings-toggle" title="设置 (⌘,)" aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setDialog("settings")}}><Icon name="settings"/></button>
           <button title="已归档" aria-pressed={archivedFilter==="archived"} disabled={sessionBusy} onClick={()=>changeFilters({...defaultFilters,archivedFilter:archivedFilter==="active"?"archived":"active"})}><Icon name="archive"/>已归档 {archivedCount}</button>
           <button className="board-toggle" title="看板" aria-expanded={boardOpen} onClick={openBoard}><Icon name="board"/></button>
           <button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>
-          <button className="theme-toggle" data-theme={theme} title="切换主题" onClick={toggleTheme}><Icon name={theme==="dark"?"sun":"moon"}/></button>
+          <button className="theme-toggle" data-theme={resolvedTheme} title="切换主题" onClick={toggleTheme}><Icon name={isDark?"sun":"moon"}/></button>
         </>}/>
       <main className="main">
         <TopBar session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
@@ -2299,7 +2394,7 @@ export function App() {
           </>}/>
 
         {commandOutput !== null && <div className="command-output-bar" role="status">
-          <div><Markdown text={commandOutput} /></div>
+          <div><Markdown enabled={settings?.chat.enableMarkdown} text={commandOutput} /></div>
           <button className="icon-btn" aria-label="关闭命令输出" onClick={() => setCommandOutput(null)}>×</button>
         </div>}
         {replayError && (
@@ -2330,7 +2425,12 @@ export function App() {
             <div className="messages" ref={messagesRef}>
               {isLoadingMessages&&<div className="skeleton" aria-label="正在读取历史"/>}
               {!isLoadingMessages && !messagesFailed && messages.length === 0 && !streamingText && (
-                <div className="empty-state">{activeSession?"想聊点什么？":"选择会话或新建聊天"}</div>
+                <div className="empty-state">{activeSession?"想聊点什么？":"选择会话或新建聊天"}
+                  {activeSession && settings?.chat.showSuggestionsOnEmpty && <div className="suggested-prompts">
+                    {["介绍这个项目的结构","检查当前改动","帮我制定测试计划"].map(text=>
+                      <button key={text} className="btn" disabled={composerDisabled} onClick={()=>handleInsertPrompt(text)}>{text}</button>)}
+                  </div>}
+                </div>
               )}
 
               {messages.map((m, idx) => {
@@ -2348,14 +2448,14 @@ export function App() {
                       ) : (m.meta?.error || m.meta?.finishReason === "error") ? (
                         <span className="msg-meta-badge">错误</span>
                       ) : null}
-                      {m.role === "assistant" && <MessageMetrics durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
+                      {m.role === "assistant" && <MessageMetrics showTokenUsage={settings?.chat.showTokenUsage} durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
                     </div>
-                    {m.role === "assistant" && <MessageTrace thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
-                    <div className="msg-body">{m.role !== "user" ? <Markdown text={m.content} /> : m.content}</div>
+                    {m.role === "assistant" && <MessageTrace autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
+                    <div className="msg-body">{m.role !== "user" ? <Markdown enabled={settings?.chat.enableMarkdown} text={m.content} /> : m.content}</div>
                     {!!m.meta?.attachments?.length && (
                       <div className="msg-attachments">
                         {m.meta.attachments.map((image,index) => (
-                          <button key={index} data-action="preview-image" title={image.name} onClick={() => setLightboxImage(image)}>
+                          <button key={index} data-action="preview-image" title={image.name} onClick={() => setDialog(image)}>
                             <img src={image.dataUrl} alt={image.name} loading="lazy" />
                           </button>
                         ))}
@@ -2401,11 +2501,11 @@ export function App() {
                     <span className="msg-role">助手</span>
                     {streamingSource && <span className="msg-backend">{streamingSource.backendId}</span>}
                     {streamingSource?.model && <span className="msg-model">{streamingSource.model}</span>}
-                    <MessageMetrics usage={streamingUsage} />
+                    <MessageMetrics showTokenUsage={settings?.chat.showTokenUsage} usage={streamingUsage} />
                     {statusLine && <span className="msg-status">{statusLine}</span>}
                   </div>
-                  <MessageTrace thinking={streamingThinking} toolCalls={streamingTools} />
-                  <div className="msg-body">{streamingText?<Markdown text={streamingText}/>:<div className="skeleton"/>}</div>
+                  <MessageTrace autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} streaming hasOutputText={!!streamingText} thinking={streamingThinking} toolCalls={streamingTools} />
+                  <div className="msg-body">{streamingText?<Markdown enabled={settings?.chat.enableMarkdown} text={streamingText}/>:<div className="skeleton"/>}</div>
                 </div>
               )}
 
@@ -2462,7 +2562,15 @@ export function App() {
                 </div>
               )}
               {interim && <div className="voice-interim" aria-live="polite">{interim}</div>}
-              <Composer key={activeSessionId} session={activeSession} prompt={prompt} composerRef={composerRef}
+              {approvals.filter(a=>a.sessionId===activeSessionId || a.sessionId==="sidechat:"+activeSessionId).map(a=>
+                <div data-tool-approval={a.id} key={a.id}>
+                  <span><strong>{a.toolName}</strong> {a.inputSummary}</span>
+                  {[true,false].map(approved=><button key={String(approved)} className="btn"
+                    data-action={approved?"approve-tool":"reject-tool"} onClick={()=>void api("/api/approvals/"+a.id,{
+                      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approved}),
+                    }).catch(reportError)}>{approved?"批准":"拒绝"}</button>)}
+                </div>)}
+              <Composer followUpBehavior={settings?.chat.followUpBehavior} sendShortcut={settings?.chat.sendShortcut} key={activeSessionId} session={activeSession} prompt={prompt} composerRef={composerRef}
                 locked={locked} disabled={composerDisabled} sendDisabled={sendDisabled} attachmentDisabled={stashDisabled||readingImages}
                 attachments={pending}
                 removeAttachment={imageId => setPendingAttachments(prev => ({
@@ -2472,7 +2580,7 @@ export function App() {
                 update={value=>{updateDraft(activeSession!.id,value);setMentionState(null)}} attachImages={attachImages}
                 send={steer=>void handleSend(undefined,{steer})} stop={()=>void changeRun(activeSession!.id)}
                 repeat={lastUser?()=>void handleSend(lastUser.content,{repeat:lastUser}):undefined}
-                remove={()=>void handleDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
+                remove={()=>requestDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
                 request={api} reportError={reportError}
                 directories={[...new Set(sessions.map(s=>s.cwd))].filter(cwd=>cwd!==activeSession?.cwd).slice(0,5)}
                 model={preset?.model||activeSession?.model||backends?.find(b=>b.id===activeSession?.backendId)?.defaultModel||activeSession?.backendId||"选择模型"}
@@ -2803,22 +2911,22 @@ export function App() {
         }}
       />
       {lightboxImage && (
-        <div className="lightbox-backdrop" onClick={() => setLightboxImage(null)}>
+        <div className="lightbox-backdrop" onClick={() => setDialog(null)}>
           <div className="lightbox-dialog" role="dialog" aria-modal="true" aria-label={lightboxImage.name}
             onClick={e => e.stopPropagation()}>
             <img src={lightboxImage.dataUrl} alt={lightboxImage.name} />
-            <button autoFocus className="btn" data-action="close-lightbox" onClick={() => setLightboxImage(null)}>关闭</button>
+            <button autoFocus className="btn" data-action="close-lightbox" onClick={() => setDialog(null)}>关闭</button>
           </div>
         </div>
       )}
       <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
         backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
         onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
-      <SettingsModal activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen} settings={settings} backends={backends ?? []}
-        activeSessionReady={!composerDisabled} onClose={() => setSettingsOpen(false)}
+      <SettingsModal activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+        activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}
-        onGeneralChange={saveGeneral} onSectionChange={saveSection} onInsertPrompt={handleInsertPrompt} />
+        escapeHandlerRef={settingsEscapeRef} onNamespaceChange={saveNamespace} onResetSettings={resetSettings} onSectionChange={saveSection} onInsertPrompt={handleInsertPrompt} />
       <CommandPalette
         open={paletteOpen}
         items={paletteItems}

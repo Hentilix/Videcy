@@ -191,7 +191,8 @@ export function CodeBlock({language, text}: {language: string; text: string}) {
   </div>;
 }
 
-export const Markdown = memo(function Markdown({text}: {text: string}) {
+export const Markdown = memo(function Markdown({text,enabled=true}: {text: string; enabled?:boolean}) {
+  if (!enabled) return <div className="markdown-plain" data-markdown="off">{text}</div>;
   return <>{parseMarkdownBlocks(text).map((block, i) => {
     if (block.type === "code") return <CodeBlock key={i} {...block} />;
     if (block.type === "table") {

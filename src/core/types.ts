@@ -538,6 +538,9 @@ export interface RuntimeService {
 }
 
 export interface KernelEventMap {
+  "settings:updated": { namespaces: string[]; updatedAt: number };
+  "tool:approval_requested": { id: string; sessionId: string; toolName: string; inputSummary: string };
+  "tool:approval_resolved": { id: string; sessionId: string; approved: boolean };
   "plugin:loaded": { name: string; filePath?: string };
   "plugin:disabled": { name: string; filePath?: string };
   "plugin:unloaded": { name: string };
@@ -658,15 +661,48 @@ export interface RunManagerEventMap {
   };
 }
 
-export type ThemeMode = "dark" | "light";
+export type ThemeMode = "light" | "soft-dark" | "dark" | "system";
 export type UiFontSize = "sm" | "md" | "lg";
-export type UiDensity = "compact" | "comfortable";
+export type UiDensity = "compact" | "comfortable" | "spacious";
+export type ChatWidthMode = "narrow" | "standard" | "wide" | "full";
+export type ToolCardExpandMode = "auto" | "always" | "never";
+export type DefaultReasoningEffort = "lastUsed" | "default" | ReasoningEffort;
+export type FollowUpBehavior = "queue" | "steer";
+export type SendShortcut = "enter" | "mod+enter";
+export type ToolPermissionMode = "ask" | "auto" | "bypass";
+export type SettingsNamespace = "general" | "chat" | "ui" | "security";
 
 export interface GeneralSettings {
   defaultBackendId: string;
   theme: ThemeMode;
   fontSize: UiFontSize;
   density: UiDensity;
+  confirmSessionDelete: boolean;
+}
+
+export interface ChatSettings {
+  newChatModel: string;
+  defaultReasoningEffort: DefaultReasoningEffort;
+  isolatedByDefault: boolean;
+  showSuggestionsOnEmpty: boolean;
+  temperature: number | null;
+  maxTokens: number | null;
+  streamResponse: boolean;
+  enableMarkdown: boolean;
+  showTokenUsage: boolean;
+  autoCollapseReasoning: boolean;
+  followUpBehavior: FollowUpBehavior;
+  sendShortcut: SendShortcut;
+}
+
+export interface UiSettings {
+  chatWidth: ChatWidthMode;
+  toolCardDefaultExpand: ToolCardExpandMode;
+}
+
+export interface SecuritySettings {
+  defaultToolMode: ToolPermissionMode;
+  autoApproveTools: boolean;
 }
 
 export interface ProviderDescriptor {
@@ -710,6 +746,7 @@ export interface PromptTemplate {
 }
 
 export interface SecretMetadata {
+  note?: string;
   key: string;
   updatedAt: number;
 }
@@ -724,9 +761,30 @@ export interface SecretsService {
 
 export interface PublicSettingsSnapshot {
   general: GeneralSettings;
+  chat: ChatSettings;
+  ui: UiSettings;
+  security: SecuritySettings;
   providers: ProviderStatusView[];
   prompts: PromptTemplate[];
   secrets: SecretMetadata[];
+}
+
+export type SettingsResetRequest =
+  | { scope: "all" }
+  | { namespace: SettingsNamespace; field?: string }
+  | { targets: Array<{ namespace: SettingsNamespace; field?: string }> };
+
+export interface SystemAboutInfo {
+  name: string;
+  version: string;
+  license: string;
+  bunVersion: string;
+  platform: string;
+  arch: string;
+  hostname: string;
+  mode: "local";
+  repoUrl: string;
+  issuesUrl: string;
 }
 
 export type MemoryScope = "global" | "workspace";

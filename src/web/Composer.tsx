@@ -8,11 +8,13 @@ import {
   type KeyboardEvent,
   type ChangeEventHandler,
 } from "react";
-import type { ImageAttachment, SessionRecord, SessionUpdatePatch, ToolMetadata } from "../core/types";
+import type { FollowUpBehavior, SendShortcut, ImageAttachment, SessionRecord, SessionUpdatePatch, ToolMetadata } from "../core/types";
 import { Icon } from "./icons";
 import { pathBasename } from "./Sidebar";
 
 type Props = {
+  followUpBehavior?: FollowUpBehavior;
+  sendShortcut?: SendShortcut;
   session: SessionRecord | null;
   prompt: string;
   composerRef: RefObject<HTMLTextAreaElement | null>;
@@ -47,6 +49,9 @@ function isImeEvent(e: KeyboardEvent, composingRef: RefObject<boolean>) {
 }
 export function Composer(p: Props) {
   const { session: s, prompt, composerRef, attachImages, request, reportError } = p;
+  const steer = p.running && p.followUpBehavior === "steer";
+  const shortcut = p.sendShortcut === "mod+enter" ? "⌘ / Ctrl + Enter" : "Enter";
+  const primary = p.running ? (steer ? "立即插队" : "加入队列") : "发送";
   const imageInput = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const compositionEnd = useRef<number | undefined>(undefined);
@@ -182,7 +187,7 @@ export function Composer(p: Props) {
               >
                 定时发送
               </button>
-              <button disabled={p.locked} onClick={p.remove}>
+              <button disabled={p.locked} onClick={()=>{setMenu(undefined);p.remove();}}>
                 删除
               </button>
               <button
@@ -389,18 +394,18 @@ export function Composer(p: Props) {
         }}
         onKeyDown={(e) => {
           if (isImeEvent(e, composingRef)) return;
+          if (p.complete(e)) return;
           if (p.running && e.key === "Enter" && e.shiftKey && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
             p.send(true);
             return;
           }
-          if (p.complete(e)) return;
-          if (e.key === "Enter" && !e.shiftKey) {
+          if (e.key === "Enter" && !e.shiftKey && !e.altKey && (p.sendShortcut !== "mod+enter" || e.ctrlKey || e.metaKey)) {
             e.preventDefault();
-            p.send();
+            p.send(steer);
           }
         }}
-        placeholder="输入消息，使用 @ 引用文件或 / 选择模板"
+        placeholder={p.running ? shortcut+" "+primary : "输入消息，使用 @ 引用文件或 / 选择模板 · "+shortcut+" 发送"}
         rows={2}
       />
       <div className="composer-actions">
@@ -472,22 +477,23 @@ export function Composer(p: Props) {
               </button>
               <button
                 className="btn btn-steer"
-                data-action="steer"
-                title="立即插队 (⌘⇧Enter)"
+                data-action={steer?"enqueue":"steer"}
+                title={steer?"加入队列":"立即插队 (⌘⇧Enter)"}
                 disabled={noSend}
-                onClick={() => p.send(true)}
+                onClick={() => p.send(!steer)}
               >
-                立即插队
+                {steer?"加入队列":"立即插队"}
               </button>
             </>
           )}
           <button
             className="btn btn-primary"
-            title={p.running ? "加入队列" : "发送"}
+            data-action={steer?"steer":undefined}
+            title={primary}
             disabled={noSend}
-            onClick={() => p.send()}
+            onClick={() => p.send(steer)}
           >
-            {p.running ? "加入队列" : <Icon name="send" />}
+            {p.running ? primary : <Icon name="send" />}
           </button>
         </div>
       </div>

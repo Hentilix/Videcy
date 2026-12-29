@@ -1,5 +1,7 @@
+import { redactText } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
+  ChatSettings,
   GeneralSettings,
   PromptTemplate,
   ProviderConfigPatch,
@@ -11,21 +13,13 @@ import type {
   SecretsService,
 } from "./types";
 
-export class SettingsError extends Error {
-  constructor(
-    message: string,
-    readonly status: 400 | 404 | 409 = 400,
-  ) {
-    super(message);
-  }
-}
-
-export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
-  defaultBackendId: "local:harness",
-  theme: "light",
-  fontSize: "md",
-  density: "comfortable",
-};
+import type { SessionRecord, SettingsNamespace } from "./types";
+import {
+  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS,
+  decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
+  validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
+} from "./settings-schema";
+export { SettingsError, DEFAULT_GENERAL_SETTINGS };
 
 export const RESERVED_SECRET_KEYS = new Set([
   "PATH",
@@ -58,7 +52,7 @@ export function maskApiKey(raw: string): string {
 }
 
 type ProviderRecord = ProviderRuntimeOverride & { updatedAt: number };
-type SecretRecord = { value: string; updatedAt: number };
+type SecretRecord = { value: string; note?: string; updatedAt: number };
 type PromptInput = Omit<PromptTemplate, "id" | "updatedAt">;
 type PromptPatch = Partial<Omit<PromptInput, "description"> & { description: string | null }>;
 
@@ -70,16 +64,12 @@ function checkFields(input: object, fields: string[]) {
   if (Object.keys(input).some((key) => !fields.includes(key))) throw new SettingsError("未知设置字段");
 }
 
-function generalSettings({ defaultBackendId, theme, fontSize, density }: GeneralSettings): GeneralSettings {
-  if (
-    typeof defaultBackendId !== "string" ||
-    !defaultBackendId.trim() ||
-    !["dark", "light"].includes(theme) ||
-    !["sm", "md", "lg"].includes(fontSize) ||
-    !["compact", "comfortable"].includes(density)
-  )
-    throw new SettingsError("无效的通用设置");
-  return { defaultBackendId, theme, fontSize, density };
+function secretNote(note: unknown, value: string): {note?: string} {
+  if (note == null) return {};
+  if (typeof note !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(note) || note.trim().length > 160 ||
+      note.includes(value) || (value.trim() && note.includes(value.trim())))
+    throw new SettingsError("备注限 160 字符，不能包含控制字符或密钥");
+  return note.trim() ? { note: note.trim() } : {};
 }
 
 export function normalizeProviderBaseUrl(raw: string | undefined): string | undefined {
@@ -140,11 +130,22 @@ export const PRIVATE_PROVIDER_ENV_KEYS = [
   "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "VIDECY_INSTANCE_TOKEN",
 ] as const;
 
+// Only registered routing IDs may share a substring with a secret.
+export function publicBackendId(id: string, values: readonly string[], hasBackend: (id: string) => boolean) {
+  return hasBackend(id) && !values.includes(id) ? id : redactText(id, values);
+}
+
 export class SettingsManager {
   constructor(
     private store: SessionStore,
     private providers: readonly ProviderDescriptor[],
-  ) {}
+  ) {
+    this.ensureSchemaVersion();
+  }
+
+  private ensureSchemaVersion() {
+    this.store.ensureSetting("settings:schema_version", SETTINGS_SCHEMA_VERSION);
+  }
 
   // Only malformed saved data falls back. SQLite failures still propagate.
   private read<T>(key: string, fallback: T, decode: (value: unknown) => T): T {
@@ -157,9 +158,24 @@ export class SettingsManager {
     }
   }
 
-  getPublicSnapshot(): PublicSettingsSnapshot {
+  private publicGeneral(general: GeneralSettings, hasBackend: (id: string) => boolean) {
+    return { ...general, defaultBackendId: publicBackendId(general.defaultBackendId, this.collectRedactionValues(), hasBackend) };
+  }
+
+  private publicChat(chat: ChatSettings, hasBackend: (id: string) => boolean): ChatSettings {
+    const { backendId, model } = parseNewChatModelSpec(chat.newChatModel);
+    if (!backendId) return chat;
+    const values = this.collectRedactionValues();
+    const id = publicBackendId(backendId, values, hasBackend);
+    return { ...chat, newChatModel: model ? id + "::" + redactText(model, values) : id };
+  }
+
+  getPublicSnapshot(hasBackend: (id: string) => boolean): PublicSettingsSnapshot {
     return {
-      general: this.getGeneral(),
+      general: this.publicGeneral(this.getGeneral(), hasBackend),
+      chat: this.publicChat(this.getChat(), hasBackend),
+      ui: this.getUi(),
+      security: this.getSecurity(),
       providers: this.listProviders(),
       prompts: this.listPrompts(),
       secrets: this.listSecrets(),
@@ -167,7 +183,7 @@ export class SettingsManager {
   }
 
   getGeneral(): GeneralSettings {
-    return this.read("general", { ...DEFAULT_GENERAL_SETTINGS }, (value) => generalSettings(value as GeneralSettings));
+    return this.read("general", { ...DEFAULT_GENERAL_SETTINGS }, decodeGeneral);
   }
 
   resolveDefaultBackendId(hasBackend: (id: string) => boolean): string {
@@ -176,12 +192,96 @@ export class SettingsManager {
   }
 
   updateGeneral(patch: Partial<GeneralSettings>, hasBackend: (id: string) => boolean): GeneralSettings {
-    checkFields(patch, Object.keys(DEFAULT_GENERAL_SETTINGS));
-    const next = generalSettings({ ...this.getGeneral(), ...patch });
-    if (patch.defaultBackendId !== undefined && !hasBackend(next.defaultBackendId))
-      throw new SettingsError("后端未注册");
+    const next = { ...this.getGeneral(), ...validateGeneralPatch(patch) };
+    if (patch.defaultBackendId !== undefined) {
+      if (!hasBackend(next.defaultBackendId)) throw new SettingsError("后端未注册");
+      if (this.collectRedactionValues().includes(next.defaultBackendId)) throw new SettingsError("后端标识符含有密钥");
+    }
     this.store.setSetting("settings:general", next);
     return next;
+  }
+
+  getChat() { return this.read("chat", { ...SETTINGS_DEFAULTS.chat }, decodeChat); }
+  getUi() { return this.read("ui", { ...SETTINGS_DEFAULTS.ui }, decodeUi); }
+  getSecurity() { return this.read("security", { ...SETTINGS_DEFAULTS.security }, decodeSecurity); }
+
+  updateChat(input: unknown, hasBackend: (id: string) => boolean) {
+    const patch = validateChatPatch(input);
+    if (patch.newChatModel) {
+      const { backendId, model } = parseNewChatModelSpec(patch.newChatModel);
+      if (backendId && !hasBackend(backendId)) throw new SettingsError("后端未注册");
+      if (backendId && this.collectRedactionValues().some(value => backendId === value || model?.includes(value)))
+        throw new SettingsError("模型规格含有密钥");
+    }
+    const next = { ...this.getChat(), ...patch };
+    this.store.setSetting("settings:chat", next);
+    return next;
+  }
+
+  updateUi(patch: unknown) {
+    const next = { ...this.getUi(), ...validateUiPatch(patch) };
+    this.store.setSetting("settings:ui", next);
+    return next;
+  }
+
+  updateSecurity(patch: unknown) {
+    const next = { ...this.getSecurity(), ...validateSecurityPatch(patch) };
+    this.store.setSetting("settings:security", next);
+    return next;
+  }
+
+  updateNamespace(ns: string, patch: Record<string,unknown>, hasBackend: (id: string) => boolean) {
+    switch (ns) {
+      case "general": return this.publicGeneral(this.updateGeneral(patch, hasBackend), hasBackend);
+      case "chat": return this.publicChat(this.updateChat(patch, hasBackend), hasBackend);
+      case "ui": return this.updateUi(patch);
+      case "security": return this.updateSecurity(patch);
+      default: throw new SettingsError("未知设置分区");
+    }
+  }
+
+  resetSettings(req: unknown): SettingsNamespace[] {
+    if (!isRecord(req)) throw new SettingsError("无效的重置请求");
+    let targets: unknown[] = [req];
+    if ("scope" in req) {
+      checkFields(req, ["scope"]);
+      if (req.scope !== "all") throw new SettingsError("无效的重置范围");
+      targets = Object.keys(SETTINGS_DEFAULTS).map(namespace => ({namespace}));
+    } else if ("targets" in req) {
+      checkFields(req, ["targets"]);
+      if (!Array.isArray(req.targets) || !req.targets.length) throw new SettingsError("缺少重置目标");
+      targets = req.targets;
+    }
+    const current = { general:this.getGeneral(), chat:this.getChat(), security:this.getSecurity(), ui:this.getUi() };
+    const reset = new Set<SettingsNamespace>();
+    for (const target of targets) {
+      if (!isRecord(target) || typeof target.namespace !== "string" || !Object.hasOwn(SETTINGS_DEFAULTS,target.namespace))
+        throw new SettingsError("无效的重置目标");
+      checkFields(target, ["namespace","field"]);
+      const ns = target.namespace as SettingsNamespace;
+      const defaults = SETTINGS_DEFAULTS[ns];
+      const field = target.field;
+      if (field === undefined) Object.assign(current[ns], defaults);
+      else {
+        if (typeof field !== "string" || !Object.hasOwn(defaults,field)) throw new SettingsError("未知设置字段");
+        Object.assign(current[ns], { [field]: Reflect.get(defaults,field) });
+      }
+      reset.add(ns);
+    }
+    this.store.setSettings(Object.fromEntries([...reset].map(ns => ["settings:" + ns,current[ns]])));
+    return [...reset];
+  }
+
+  resolveNewSessionDefaults(hasBackend: (id: string) => boolean, latest?: SessionRecord) {
+    const { newChatModel, defaultReasoningEffort: effort, isolatedByDefault } = this.getChat();
+    const spec = newChatModel === "lastUsed" ? latest : parseNewChatModelSpec(newChatModel);
+    const selected = spec?.backendId && hasBackend(spec.backendId) ? spec : undefined;
+    return {
+      backendId: selected?.backendId ?? this.resolveDefaultBackendId(hasBackend),
+      model: selected?.model,
+      reasoningEffort: effort === "lastUsed" ? latest?.reasoningEffort : effort === "default" ? undefined : effort,
+      isolated: isolatedByDefault,
+    };
   }
 
   private readProviders(): Record<string, ProviderRecord> {
@@ -200,14 +300,15 @@ export class SettingsManager {
 
   listProviders(): ProviderStatusView[] {
     const records = this.readProviders();
+    const secrets = this.collectRedactionValues();
     return this.providers.map((provider) => {
       const row = records[provider.id];
       const envUrl = normalizeProviderBaseUrl(process.env[provider.baseUrlEnv]);
       const apiKey = row?.apiKey || process.env[provider.apiKeyEnv]?.trim();
       return {
         ...provider,
-        baseUrl: (row?.baseUrl || envUrl || provider.defaultBaseUrl).replace(/\/+$/, ""),
-        defaultModel: row?.defaultModel || provider.defaultModel,
+        baseUrl: redactText((row?.baseUrl || envUrl || provider.defaultBaseUrl).replace(/\/+$/, ""), secrets),
+        defaultModel: redactText(row?.defaultModel || provider.defaultModel, secrets),
         baseUrlSource: row?.baseUrl ? "settings" : envUrl ? "env" : "default",
         apiKeyConfigured: Boolean(apiKey),
         apiKeySource: row?.apiKey ? "settings" : apiKey ? "env" : "none",
@@ -236,7 +337,22 @@ export class SettingsManager {
     return this.listProviders().find((p) => p.id === providerId)!;
   }
 
+  private publicPrompt(prompt: PromptTemplate, secrets: string[]): PromptTemplate {
+    return {
+      ...prompt,
+      name: redactText(prompt.name, secrets),
+      title: redactText(prompt.title, secrets),
+      description: prompt.description && redactText(prompt.description, secrets),
+      content: redactText(prompt.content, secrets),
+    };
+  }
+
   listPrompts(): PromptTemplate[] {
+    const secrets = this.collectRedactionValues();
+    return this.readPrompts().map(prompt => this.publicPrompt(prompt, secrets));
+  }
+
+  private readPrompts(): PromptTemplate[] {
     return this.read<PromptTemplate[]>("prompts", [], (value) => {
       if (!Array.isArray(value) || value.length > 100) return [];
       return value
@@ -259,7 +375,7 @@ export class SettingsManager {
 
   private savePrompt(patch: PromptPatch, id?: string): PromptTemplate {
     checkFields(patch, ["name", "title", "description", "content"]);
-    const prompts = this.listPrompts();
+    const prompts = this.readPrompts();
     const current = prompts.find((p) => p.id === id);
     if (id !== undefined && !current) throw new SettingsError("模板不存在", 404);
     const fields = { ...current, ...patch };
@@ -269,33 +385,51 @@ export class SettingsManager {
     if (!current && prompts.length >= 100) throw new SettingsError("最多保存 100 条模板");
     const prompt = { ...input, id: id ?? crypto.randomUUID(), updatedAt: Date.now() };
     this.store.setSetting("settings:prompts", [...prompts.filter((p) => p !== current), prompt].sort(byName));
-    return prompt;
+    return this.publicPrompt(prompt, this.collectRedactionValues());
   }
 
   deletePrompt(id: string): boolean {
-    const prompts = this.listPrompts();
+    const prompts = this.readPrompts();
     const next = prompts.filter((p) => p.id !== id);
     if (next.length === prompts.length) return false;
     this.store.setSetting("settings:prompts", next);
     return true;
   }
 
-  private readSecrets(): Record<string, SecretRecord> {
-    return this.read("secrets", {}, (value) => {
-      const result: Record<string, SecretRecord> = {};
-      if (!isRecord(value)) return result;
-      for (const [key, row] of Object.entries(value)) {
-        if (validKey(key) && isRecord(row) && typeof row.updatedAt === "number" && validSecret(row.value)) {
-          result[key] = { value: row.value, updatedAt: row.updatedAt };
-        }
+  private readSecrets(forWrite = false): Record<string, SecretRecord> {
+    let value: unknown;
+    try {
+      value = this.store.getSetting("settings:secrets", {});
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      if (forWrite) throw new SettingsError("密钥数据损坏，无法保存", 409);
+      return {};
+    }
+    const result: Record<string, SecretRecord> = {};
+    if (!isRecord(value)) {
+      if (forWrite) throw new SettingsError("密钥数据损坏，无法保存", 409);
+      return {};
+    }
+    for (const [key, row] of Object.entries(value)) {
+      if (!validKey(key) || !isRecord(row) || typeof row.updatedAt !== "number" || !validSecret(row.value)) {
+        if (forWrite) throw new SettingsError("密钥数据损坏，无法保存", 409);
+        continue;
       }
-      return result;
-    });
+      // A damaged optional note must never invalidate the credential or its siblings.
+      const record: SecretRecord = { value: row.value, updatedAt: row.updatedAt };
+      try {
+        Object.assign(record, secretNote(row.note, row.value));
+      } catch (error) {
+        if (!(error instanceof SettingsError)) throw error;
+      }
+      result[key] = record;
+    }
+    return result;
   }
 
   collectPrivateEnvKeys(): Set<string> {
     return new Set([...PRIVATE_PROVIDER_ENV_KEYS, ...this.providers.map(p => p.apiKeyEnv),
-      ...this.listSecrets().map(s => s.key)].map(key => key.toUpperCase()));
+      ...Object.keys(this.readSecrets())].map(key => key.toUpperCase()));
   }
 
   private secretValues(): Set<string> {
@@ -321,23 +455,31 @@ export class SettingsManager {
   }
 
   listSecrets(): SecretMetadata[] {
-    return Object.entries(this.readSecrets()).map(([key, { updatedAt }]) => ({ key, updatedAt }));
+    // A later key rotation can make a previously harmless note sensitive.
+    const rows = Object.entries(this.readSecrets());
+    const values = rows.some(([,row])=>row.note) ? this.collectRedactionValues() : [];
+    return rows.map(([key,{updatedAt,note}]) => ({
+      key, updatedAt, ...(note && {note:redactText(note,values)}),
+    }));
   }
 
-  setSecret(key: string, value: string): SecretMetadata {
+  setSecret(key: string, value: string, note?: unknown): SecretMetadata {
     if (!validKey(key)) throw new SettingsError("无效或保留的环境变量名");
     if (!validSecret(value)) throw new SettingsError("值须非空、无 NUL 且不超过 16384 字节");
-    const secrets = this.readSecrets();
+    const secrets = this.readSecrets(true);
     if (!secrets[key] && Object.keys(secrets).length >= 100) throw new SettingsError("最多保存 100 条密钥");
     const updatedAt = Date.now();
-    secrets[key] = { value, updatedAt };
+    const metadata = { updatedAt, ...secretNote(note,value) };
+    if (metadata.note && redactText(metadata.note,this.collectRedactionValues()) !== metadata.note)
+      throw new SettingsError("备注不能包含密钥");
+    secrets[key] = { value, ...metadata };
     this.store.setSetting("settings:secrets", secrets);
-    return { key, updatedAt };
+    return {key,...metadata};
   }
 
   deleteSecret(key: string): boolean {
     if (!validKey(key)) throw new SettingsError("无效或保留的环境变量名");
-    const secrets = this.readSecrets();
+    const secrets = this.readSecrets(true);
     if (!secrets[key]) return false;
     delete secrets[key];
     this.store.setSetting("settings:secrets", secrets);

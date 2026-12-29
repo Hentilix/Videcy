@@ -1,11 +1,11 @@
 import { mergeUsage } from "../core/context";
-import type { MessageTraceMeta } from "../core/types";
+import type { MessageTraceMeta, ToolCardExpandMode } from "../core/types";
 
-export function MessageMetrics({durationMs, usage: rawUsage}: MessageTraceMeta) {
+export function MessageMetrics({durationMs, usage: rawUsage, showTokenUsage=true}: MessageTraceMeta & {showTokenUsage?:boolean}) {
   const usage = rawUsage ? mergeUsage(undefined, rawUsage) : undefined;
   return <>
     {typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 && <span className="msg-duration">{durationMs} ms</span>}
-    {usage && Object.keys(usage).length > 0 && <span className="msg-usage">
+    {showTokenUsage && usage && Object.keys(usage).length > 0 && <span className="msg-usage">
       {usage.inputTokens !== undefined && "输入 " + usage.inputTokens + " Token "}
       {usage.outputTokens !== undefined && "输出 " + usage.outputTokens + " Token "}
       {usage.cachedInputTokens !== undefined && "缓存 " + usage.cachedInputTokens + " "}
@@ -16,7 +16,10 @@ export function MessageMetrics({durationMs, usage: rawUsage}: MessageTraceMeta) 
   </>;
 }
 
-export function MessageTrace({thinking, toolCalls}: MessageTraceMeta) {
+export function MessageTrace({thinking, toolCalls, streaming=false, hasOutputText=false,
+  autoCollapseReasoning=true, toolCardDefaultExpand="auto"}: MessageTraceMeta & {
+  streaming?:boolean; hasOutputText?:boolean; autoCollapseReasoning?:boolean; toolCardDefaultExpand?:ToolCardExpandMode;
+}) {
   const tools = Array.isArray(toolCalls) ? toolCalls.filter(tool =>
     tool !== null && typeof tool === "object" &&
     typeof tool.id === "string" && typeof tool.name === "string" &&
@@ -24,11 +27,12 @@ export function MessageTrace({thinking, toolCalls}: MessageTraceMeta) {
     (tool.output === undefined || typeof tool.output === "string")
   ) : [];
   return <>
-    {typeof thinking === "string" && thinking && <details className="trace-thinking">
+    {typeof thinking === "string" && thinking && <details className="trace-thinking" open={!autoCollapseReasoning || (streaming && !hasOutputText)}>
       <summary>思考</summary><pre>{thinking}</pre>
     </details>}
     {tools.map(tool => (
-      <details key={tool.id} className="trace-tool" data-status={tool.status}>
+      <details key={tool.id} className="trace-tool" data-status={tool.status}
+        open={toolCardDefaultExpand==="always" || (toolCardDefaultExpand==="auto" && tool.status!=="ok")}>
         <summary>{tool.name} · <span>{tool.status}</span></summary>
         <pre>{typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input, null, 2)}</pre>
         {tool.output !== undefined && <pre>{tool.output}</pre>}
