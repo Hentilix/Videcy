@@ -1,3 +1,4 @@
+import { isWindows, terminateProcessTree } from "../core/process";
 import type { AgentBackend, RunRequest, UnifiedEvent } from "../core/types";
 import { formatHandoffPrompt } from "./cli-codex";
 
@@ -53,9 +54,9 @@ export function createAgyBackend(): AgentBackend {
         stderr: "pipe",
       });
 
-      const onAbort = () => proc.kill();
+      const onAbort = () => (isWindows ? terminateProcessTree(proc.pid, true) : proc.kill());
       req.signal.addEventListener("abort", onAbort, { once: true });
-      if (req.signal.aborted) proc.kill();
+      if (req.signal.aborted) onAbort();
 
       try {
         const reader = proc.stdout.getReader();

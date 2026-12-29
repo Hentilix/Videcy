@@ -2,6 +2,37 @@ import { readdirSync, readFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import type { VidecyPlugin } from "../src/core/types";
 
+const isWindows = process.platform === "win32";
+
+async function writeStdinFrame(
+  stdin: Bun.FileSink,
+  bytes: Uint8Array,
+  shouldStop: () => boolean,
+): Promise<void> {
+  if (shouldStop()) return;
+  if (process.platform === "linux") {
+    const fd = (stdin as Bun.FileSink & { _getFd(): number })._getFd();
+    for (let offset = 0; offset < bytes.length && !shouldStop();) {
+      try {
+        offset += writeSync(fd, bytes, offset);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+        await Bun.sleep(5);
+      }
+    }
+    return;
+  }
+  stdin.write(bytes);
+  await stdin.flush();
+}
+
+function terminateWindowsProcessTree(pid: number, force = false): boolean {
+  if (!isWindows || !Number.isInteger(pid) || pid <= 0) return false;
+  const args = ["taskkill", "/PID", String(pid), "/T"];
+  if (force) args.push("/F");
+  return Bun.spawnSync(args, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+}
+
 export interface McpServerConfig {
   command: string;
   args?: string[];
@@ -264,6 +295,7 @@ function processStart(pid: number) {
 }
 
 function collectDescendants(pid: number, connId: string, children: Set<number>) {
+  if (isWindows) return;
   const tree = new Map<number, number[]>();
   function record(child: number, parent: number) {
     const siblings = tree.get(parent) ?? [];
@@ -341,7 +373,7 @@ class McpStdioConnection {
     this.proc = Bun.spawn([cfg.command, ...cfg.args], {
       cwd: resolve(cfg.cwd ?? process.cwd()),
       env: { ...process.env, ...cfg.env, VIDECY_MCP_CONN_ID: this.connId },
-      detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      detached: !isWindows, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     this.stdout = this.proc.stdout.getReader();
     this.stderr = this.proc.stderr.getReader();
@@ -407,19 +439,10 @@ class McpStdioConnection {
   }
 
   private send(frame: JsonObject) {
-    // Bun 1.5 FileSink.flush uses socket sends even on restricted POSIX pipes.
     this.writing = this.writing.then(async () => {
       if (this.failure) return;
       const bytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
-      const fd = (this.proc.stdin as Bun.FileSink & { _getFd(): number })._getFd();
-      for (let offset = 0; offset < bytes.length && !this.failure;) {
-        try {
-          offset += writeSync(fd, bytes, offset);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
-          await Bun.sleep(5);
-        }
-      }
+      await writeStdinFrame(this.proc.stdin, bytes, () => Boolean(this.failure));
     }).catch(error => this.close(error));
     return this.writing;
   }
@@ -518,6 +541,18 @@ class McpStdioConnection {
   private async shutdown() {
     const proc = this.proc;
     const running = () => proc.exitCode === null && !proc.signalCode;
+    if (isWindows) {
+      proc.stdin.end();
+      if (running()) terminateWindowsProcessTree(proc.pid, false);
+      const deadline = performance.now() + 170;
+      while (performance.now() < deadline && running()) {
+        await Bun.sleep(15);
+      }
+      if (running()) terminateWindowsProcessTree(proc.pid, true);
+      await proc.exited;
+      await Promise.all([this.stdout.cancel(), this.stderr.cancel(), this.writing]);
+      return;
+    }
     const children = new Set<number>();
     const childrenAlive = () => [...children].some(pid => signal(pid, 0));
     const collect = () => {

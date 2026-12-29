@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { PluginStatus, PluginVerifyResult, VidecyPlugin } from "./types";
 import type { SessionStore } from "./store";
 import { PluginScope, toSafeError, VidecyKernel } from "./kernel";
+import { isPathInside } from "./process";
 
 const VALID_EXTS = new Set([".ts", ".js", ".mts", ".mjs"]);
 
@@ -87,13 +88,13 @@ async function copyVerifySource(pluginsDir: string, filename: string, source: st
       if (kind !== "import-statement" || !/^\.\.?\//.test(path)) continue;
       const dep = Bun.resolveSync(path, dirname(file));
       const rel = relative(project, dep);
-      if (rel.split(sep).some(part => part === ".." || ignored.has(part))) {
+      if (!isPathInside(project, dep) || rel.split(sep).some(part => ignored.has(part))) {
         throw new Error(`Cannot verify import outside local project files: ${path}`);
       }
       if (modules.has(dep)) continue;
       const ext = extname(dep);
       if (ext !== ".json" && !VALID_EXTS.has(ext)) continue;
-      if (!dep.startsWith(plugins + sep)) {
+      if (!isPathInside(plugins, dep)) {
         const dest = join(tempRoot, rel);
         await mkdir(dirname(dest), {recursive:true});
         await copyFile(dep, dest);
@@ -107,7 +108,7 @@ async function copyVerifySource(pluginsDir: string, filename: string, source: st
 function clearVerifyCache(tempRoot: string) {
   const urlPrefix = pathToFileURL(tempRoot).href + "/";
   for (const key of Object.keys(require.cache)) {
-    if (key.startsWith(tempRoot + sep) || key.startsWith(urlPrefix)) delete require.cache[key];
+    if (isPathInside(tempRoot, key) || key.startsWith(urlPrefix)) delete require.cache[key];
   }
 }
 

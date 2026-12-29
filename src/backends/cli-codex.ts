@@ -1,4 +1,5 @@
 import { contextHistory } from "../core/context";
+import { isWindows, terminateProcessTree } from "../core/process";
 import type { AgentBackend, MessageRecord, RunRequest, UnifiedEvent } from "../core/types";
 
 export function formatHandoffPrompt(
@@ -66,9 +67,9 @@ export function createCodexBackend(): AgentBackend {
         stderr: "pipe",
       });
 
-      const onAbort = () => proc.kill();
+      const onAbort = () => (isWindows ? terminateProcessTree(proc.pid, true) : proc.kill());
       req.signal.addEventListener("abort", onAbort, { once: true });
-      if (req.signal.aborted) proc.kill();
+      if (req.signal.aborted) onAbort();
 
       try {
         const reader = proc.stdout.getReader();

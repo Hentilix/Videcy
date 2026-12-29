@@ -5,6 +5,7 @@ import { extname, join, resolve } from "node:path";
 import { builtinBackendsPlugin } from "../backends/builtin-plugin";
 import { VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
+import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
 import { RunManager } from "../core/run-manager";
 
@@ -93,11 +94,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const method = req.method;
 
     if (method === "GET" && pathname === "/api/health") {
+      const instanceToken = process.env.VIDECY_INSTANCE_TOKEN;
       return json({
         ok: true,
         cwd: options.cwd,
         pluginsDir: options.pluginsDir,
         pluginsCount: kernel.listPlugins().length,
+        ...(instanceToken ? { instanceToken } : {}),
       });
     }
 
@@ -501,7 +504,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
 
     const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     let target = resolve(staticDir, rel);
-    if (!target.startsWith(staticDir) || !existsSync(target)) {
+    if (!isPathInside(staticDir, target) || !existsSync(target) || !statSync(target).isFile()) {
       target = join(staticDir, "index.html");
     }
     const file = Bun.file(target);

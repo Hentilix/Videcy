@@ -9,4 +9,6 @@ dist/
 *.db-wal
 *.db-shm
 *.log
+desktop/videcy-desktop
+desktop/*.exe
 

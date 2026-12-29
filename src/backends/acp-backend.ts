@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, readFileSync, writeSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { contextHistory } from "../core/context";
+import { isWindows, terminateProcessTree, writeStdinFrame } from "../core/process";
 import type { AgentBackend, RunRequest, UnifiedEvent, UsageInfo } from "../core/types";
 
 export interface AcpBackendConfig {
@@ -116,6 +117,7 @@ function collectDescendants(pid: number, runId: string, descendants: Set<number>
   // A detached child can be reparented before the agent's exit is observable.
   // Match complete environment entries, never process names or command lines.
   try {
+    if (isWindows) return;
     if (process.platform !== "linux") return collectProcessTree(pid, descendants);
     const marker = Buffer.from(`VIDECY_ACP_RUN_ID=${runId}\0`);
     for (const entry of readdirSync("/proc")) {
@@ -187,7 +189,7 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
       const proc = Bun.spawn([command, ...(config.args ?? [])], {
         cwd,
         env: { ...process.env, ...config.env, VIDECY_ACP_RUN_ID: runId },
-        detached: true,
+        detached: !isWindows,
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
@@ -221,23 +223,10 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
         fail(error);
       }
 
-      // Bun 1.5 FileSink.flush() uses socket sends even for child stdin, blocked
-      // in restricted Linux environments. Use POSIX writes on the same pipe.
       let writing = Promise.resolve();
       function send(frame: JsonObject) {
         const bytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
-        writing = writing.then(async () => {
-          if (forced || stdinClosed) return;
-          const fd = (proc.stdin as Bun.FileSink & { _getFd(): number })._getFd();
-          for (let offset = 0; offset < bytes.length && !forced && !stdinClosed;) {
-            try {
-              offset += writeSync(fd, bytes, offset);
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
-              await Bun.sleep(5);
-            }
-          }
-        });
+        writing = writing.then(() => writeStdinFrame(proc.stdin, bytes, () => forced || stdinClosed));
         return writing;
       }
       let buffer = "";
@@ -358,7 +347,7 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
       let reason: string | undefined;
       // Detached process group covers descendants that outlive the agent and inherit its pipes.
       const exited = proc.exited.then(async (code) => {
-        if (signal(-proc.pid, "SIGTERM")) {
+        if (!isWindows && signal(-proc.pid, "SIGTERM")) {
           await Bun.sleep(200);
           signal(-proc.pid, "SIGKILL");
         }
@@ -387,14 +376,22 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
         stdinClosed = true;
         proc.stdin.end();
         if (!forced) await waitBriefly(exited, 250);
-        // Include children created during EOF or shutdown, even after an abrupt exit.
-        collectDescendants(proc.pid, runId, descendants);
-        for (const child of [...descendants].reverse()) signal(child, "SIGTERM");
-        if (running()) signalled = signal(proc.pid, "SIGTERM");
-        if (signalled || descendants.size) {
-          await Bun.sleep(200);
-          for (const child of [...descendants].reverse()) signal(child, "SIGKILL");
-          if (running()) signal(proc.pid, "SIGKILL");
+        if (isWindows) {
+          if (running()) signalled = terminateProcessTree(proc.pid, false);
+          if (running()) {
+            await Bun.sleep(200);
+            if (running()) signalled = terminateProcessTree(proc.pid, true) || signalled;
+          }
+        } else {
+          // Include children created during EOF or shutdown, even after an abrupt exit.
+          collectDescendants(proc.pid, runId, descendants);
+          for (const child of [...descendants].reverse()) signal(child, "SIGTERM");
+          if (running()) signalled = signal(proc.pid, "SIGTERM");
+          if (signalled || descendants.size) {
+            await Bun.sleep(200);
+            for (const child of [...descendants].reverse()) signal(child, "SIGKILL");
+            if (running()) signal(proc.pid, "SIGKILL");
+          }
         }
         await reader.cancel();
         await stdout;
@@ -406,7 +403,9 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend {
       }
       if (req.signal.aborted) return aborted();
       // A SIGTERM handler can choose its own exit code. Only suppress actual signal deaths.
-      const killed = signalled && (proc.signalCode === "SIGTERM" || proc.signalCode === "SIGKILL");
+      const killed = signalled && (isWindows
+        ? proc.signalCode !== null || code !== 0
+        : proc.signalCode === "SIGTERM" || proc.signalCode === "SIGKILL");
       if (failure || (!killed && code !== 0)) {
         const message = failure instanceof Error ? failure.message : failure;
         const exit = !killed && code !== 0 ? `ACP exited with code ${code}` : "";

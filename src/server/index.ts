@@ -30,11 +30,25 @@ console.log(`Videcy daemon listening on http://127.0.0.1:${server.port}`);
 console.log(`Workspace: ${cwd}`);
 console.log(`Plugins:   ${pluginsDir}`);
 
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   server.stop();
-  await app.close();
-  process.exit(0);
+  try {
+    await app.close();
+  } catch (error) {
+    console.error("Videcy shutdown failed:", error);
+  } finally {
+    process.exit(0);
+  }
 };
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+if (process.env.VIDECY_EXIT_ON_STDIN_EOF === "1") {
+  process.stdin.resume();
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
+}

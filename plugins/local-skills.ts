@@ -52,7 +52,7 @@ export default {
         for (const dir of dirs) {
           if (typeof dir !== "string" || !dir.trim() || dir.includes("\0")) continue;
           const path = dir.trim();
-          roots.add(path === "~" || path.startsWith("~/")
+          roots.add(path === "~" || path.startsWith("~/") || path.startsWith("~\\")
             ? resolve(homedir(), path.slice(2)) : resolve(cwd, path));
         }
       }
