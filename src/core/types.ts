@@ -468,3 +468,74 @@ export interface RunManagerEventMap {
     queue: QueuedTurn[];
   };
 }
+
+export type ThemeMode = "dark" | "light";
+export type UiFontSize = "sm" | "md" | "lg";
+export type UiDensity = "compact" | "comfortable";
+
+export interface GeneralSettings {
+  defaultBackendId: string;
+  theme: ThemeMode;
+  fontSize: UiFontSize;
+  density: UiDensity;
+}
+
+export interface ProviderDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  baseUrlEnv: string;
+  apiKeyEnv: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+}
+
+export interface ProviderRuntimeOverride {
+  baseUrl?: string;
+  apiKey?: string;
+  defaultModel?: string;
+}
+
+export interface ProviderConfigPatch {
+  baseUrl?: string | null;
+  apiKey?: string | null;
+  defaultModel?: string | null;
+}
+
+export interface ProviderStatusView extends ProviderDescriptor {
+  baseUrl: string;
+  baseUrlSource: "settings" | "env" | "default";
+  apiKeyConfigured: boolean;
+  apiKeySource: "settings" | "env" | "none";
+  apiKeyMask: string | null;
+  updatedAt?: number;
+}
+
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  description?: string;
+  content: string;
+  updatedAt: number;
+}
+
+export interface SecretMetadata {
+  key: string;
+  updatedAt: number;
+}
+
+export interface SecretsService {
+  listKeys(): SecretMetadata[];
+  /** Server-side output filtering only. Never include in public settings or child environments. */
+  getRedactionValues(): readonly string[];
+  has(key: string): boolean;
+  resolveEnv(keys: readonly string[]): Record<string, string>;
+}
+
+export interface PublicSettingsSnapshot {
+  general: GeneralSettings;
+  providers: ProviderStatusView[];
+  prompts: PromptTemplate[];
+  secrets: SecretMetadata[];
+}

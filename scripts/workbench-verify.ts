@@ -920,6 +920,8 @@ try {
   get(".brand button").click();
   await wait(() => !area().disabled && all(".msg").length === 0 && all(".session-item").length === 3, "New during A");
   const parallel = app.store.listSessions()[0]!;
+  assert.equal(parallel.backendId, "local:harness");
+  await changeBackend(parallel.id, "test:b");
   assert.equal(preset(), "");
   choose("#preset-select", "agent-b");
   await send("parallel B");
@@ -2611,4 +2613,524 @@ try {
   r17Root.unmount();
   await r17App.close();
   await rm(r17Dir, { recursive: true, force: true });
+}
+
+// R19 · isolate settings and drafts from prior workbench fixtures.
+{
+  const oldKey = process.env.DEEPSEEK_API_KEY;
+  delete process.env.DEEPSEEK_API_KEY;
+  const settingsApp = await createVidecyApp({
+    cwd: process.cwd(),
+    pluginsDir: resolve("plugins"),
+    dbPath: ":memory:",
+    watchPlugins: false,
+  });
+  const snapshot = async () => (await settingsApp.fetch(new Request("http://localhost/api/settings"))).json();
+  const gate = Promise.withResolvers<void>();
+  const initial = await snapshot();
+  persistent.clear();
+  storage.clear();
+  const credentials = [crypto.randomUUID(), crypto.randomUUID()];
+  intercept = async (url, init) => {
+    if (url === "/api/settings") {
+      await gate.promise;
+      return Response.json(initial);
+    }
+    const res = await settingsApp.fetch(new Request("http://localhost" + url, init));
+    if (url.startsWith("/api/settings/")) {
+      const text = await res.clone().text();
+      for (const value of credentials) assert.ok(!text.includes(value));
+    }
+    return res;
+  };
+  function key(target: string, key: string, mods: Partial<KeyboardEvent> = {}) {
+    const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(event, { key, ...mods });
+    get(target).dispatchEvent(event);
+    return event;
+  }
+  async function fill(selector: string, value: string) {
+    const input = get<HTMLInputElement>(selector);
+    const proto = input.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await Bun.sleep(10);
+  }
+  const chat = ".composer textarea";
+  const modal = '.settings-modal[role="dialog"][aria-modal="true"]';
+  const tab = async (name: string) => {
+    get('[data-settings-tab="' + name + '"]').click();
+    await wait(() => document.querySelector('.settings-body[data-section="' + name + '"]'), "settings " + name);
+  };
+  const saved = () => !document.querySelector('.settings-body[aria-busy="true"]');
+  const action = (name: string) => get('.settings-body [data-action="' + name + '"]').click();
+  let root = mount();
+  try {
+    await wait(
+      () => document.querySelector(chat) && !area().disabled && all("#backend-select option").length > 2,
+      "R19 bootstrap",
+    );
+    get(".theme-toggle").click();
+    await wait(() => document.documentElement.getAttribute("data-theme") === "light", "early toggle");
+    gate.resolve();
+    key(chat, ",", { ctrlKey: true });
+    await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
+    assert.equal(all("[data-settings-tab]").length, 5);
+    assert.equal(document.documentElement.getAttribute("data-theme"), "light");
+    for (const [name, value, attr] of [
+      ["theme", "dark", "theme"],
+      ["density", "compact", "density"],
+      ["fontSize", "lg", "font-size"],
+    ]) {
+      choose('.settings-body select[name="' + name + '"]', value);
+      await wait(() => saved() && document.documentElement.getAttribute("data-" + attr) === value, "apply " + name);
+    }
+    choose('.settings-body select[name="defaultBackendId"]', "api:openai");
+    await wait(
+      () => saved() && settingsApp.store.getSetting<any>("settings:general")?.defaultBackendId === "api:openai",
+      "save default",
+    );
+    assert.deepEqual((await snapshot()).general, {
+      theme: "dark",
+      density: "compact",
+      fontSize: "lg",
+      defaultBackendId: "api:openai",
+    });
+    key(modal, "Escape");
+    await wait(() => !document.querySelector(modal), "close settings");
+    get(".brand .btn-primary").click();
+    await wait(
+      () => get<HTMLSelectElement>("#backend-select").value === "api:openai" && !area().disabled,
+      "new with configured backend",
+    );
+    get(".settings-toggle").click();
+    await wait(() => document.querySelector(modal), "gear opens settings");
+    await tab("keybindings");
+    for (const shortcut of [
+      "⌘K",
+      "⌘,",
+      "⌘⇧F",
+      "⌘B",
+      "⌘⌥⇧A",
+      "⌘⇧I",
+      "⌘⇧E",
+      "⌘S",
+      "⌘⇧P",
+      "Enter",
+      "Shift+Enter",
+      "@",
+      "/",
+      "Esc",
+    ]) {
+      assert.ok(get(".settings-body").textContent?.includes(shortcut), shortcut);
+    }
+    get(".settings-backdrop").click();
+    await wait(() => !document.querySelector(modal), "backdrop closes settings");
+    get(".command-palette-trigger").click();
+    await wait(() => all(".command-palette-group").length === 5, "R19 palette groups");
+    get('[data-item-id="action:settings"]').click();
+    await wait(
+      () => document.querySelector(modal) && !document.querySelector(".command-palette"),
+      "palette settings action",
+    );
+    key(modal, "k", { metaKey: true });
+    await wait(() => document.querySelector(".command-palette"), "palette over settings");
+    key(".command-palette-input", "Escape");
+    await wait(() => !document.querySelector(".command-palette"), "close topmost");
+    assert.ok(document.querySelector(modal));
+    console.log("PASS · R19 settings entry points, modal order, keybindings, appearance race and default backend");
+
+    await tab("providers");
+    const deepseek = '[data-provider="api:deepseek"] ';
+    const keyField = deepseek + 'input[name="apiKey"]';
+    const available = () => get('#backend-select option[value="api:deepseek"]').textContent?.startsWith("●");
+    assert.equal(available(), false);
+    assert.equal(get(keyField).getAttribute("type"), "password");
+    await fill(deepseek + 'input[name="baseUrl"]', "http://localhost:1234/v1/");
+    await fill(deepseek + 'input[name="defaultModel"]', "r19-model");
+    await fill(keyField, credentials[0]!);
+    action("save-provider");
+    await wait(() => saved() && available() && !get<HTMLInputElement>(keyField).value, "provider live refresh");
+    assert.ok(get(deepseek.trim()).textContent?.includes("••••"));
+    const view = (await snapshot()).providers.find((p: { id: string }) => p.id === "api:deepseek");
+    assert.equal(view.baseUrl, "http://localhost:1234/v1");
+    assert.equal(view.defaultModel, "r19-model");
+    action("reset-url");
+    await wait(
+      () => get<HTMLInputElement>(deepseek + 'input[name="baseUrl"]').value !== view.baseUrl && saved(),
+      "reset URL",
+    );
+    assert.ok(available());
+    action("clear-key");
+    await wait(() => saved() && !available(), "provider cleared");
+
+    await tab("secrets");
+    const secretInput = '.settings-body input[name="value"]';
+    assert.equal(get(secretInput).getAttribute("type"), "password");
+    await fill('.settings-body input[name="key"]', "R19_DEPLOY");
+    await fill(secretInput, credentials[1]!);
+    action("save-secret");
+    await wait(
+      () => document.querySelector('[data-secret="R19_DEPLOY"]') && !get<HTMLInputElement>(secretInput).value,
+      "write secret",
+    );
+    assert.deepEqual(Object.keys((await snapshot()).secrets[0]).sort(), ["key", "updatedAt"]);
+    for (const value of credentials) {
+      assert.ok(!document.body.innerHTML.includes(value));
+      assert.ok(!JSON.stringify([...persistent, ...storage]).includes(value));
+    }
+    action("delete-secret");
+    await wait(() => !document.querySelector('[data-secret="R19_DEPLOY"]'), "delete secret");
+    assert.deepEqual((await snapshot()).secrets, []);
+    console.log("PASS · R19 live providers, write-only secrets and browser storage isolation");
+
+    await tab("prompts");
+    await fill('.settings-body input[name="name"]', "/Review");
+    await fill('.settings-body input[name="title"]', "Code review");
+    await fill('.settings-body input[name="description"]', "inspect");
+    await fill('.settings-body textarea[name="content"]', "Review my code");
+    action("save-prompt");
+    await wait(() => document.querySelector('[data-prompt="review"]'), "create template");
+    action("edit-prompt");
+    await wait(() => get<HTMLInputElement>('.settings-body input[name="name"]').value === "review", "edit template");
+    await fill('.settings-body textarea[name="content"]', "Check the diff");
+    action("save-prompt");
+    await wait(
+      () => settingsApp.store.getSetting<any[]>("settings:prompts")?.[0]?.content === "Check the diff" && saved(),
+      "update template",
+    );
+    let focused = false;
+    const focus = area().focus;
+    Object.defineProperty(area(), "focus", {
+      configurable: true,
+      value: () => {
+        focused = true;
+        focus.call(area());
+      },
+    });
+    action("insert-prompt");
+    await wait(() => focused, "focus composer after insert");
+    Reflect.deleteProperty(area(), "focus");
+    await wait(() => !document.querySelector(modal) && area().value === "Check the diff", "insert from modal");
+    const count = runs.length;
+    for (const accept of ["Enter", "Tab"]) {
+      await type("before /rev");
+      assert.ok(document.querySelector('.prompt-popover[role="listbox"]'));
+      key(chat, "ArrowDown");
+      key(chat, accept);
+      await wait(
+        () => area().value === "before Check the diff" && !document.querySelector(".prompt-popover"),
+        "complete " + accept,
+      );
+      assert.equal(runs.length, count);
+    }
+    await type("/rev");
+    get(".cmd-pill").click();
+    await wait(() => !document.querySelector(".prompt-popover"), "command replaces completion draft");
+    await type("/inspect");
+    assert.ok(document.querySelector(".prompt-popover"));
+    key(chat, "Escape");
+    await wait(() => !document.querySelector(".prompt-popover"), "dismiss completion");
+    choose("#backend-select", "local:harness");
+    await wait(
+      () => !area().disabled && get<HTMLSelectElement>("#backend-select").value === "local:harness",
+      "offline slash backend",
+    );
+    await type("/help");
+    assert.equal(document.querySelector(".prompt-popover"), null);
+    key(chat, "Enter");
+    await wait(
+      () =>
+        runs.length === count + 1 && document.querySelector(".messages")?.textContent?.includes("Mounted Slash Commands"),
+      "slash command",
+    );
+    key(chat, "Unidentified", { metaKey: true, code: "Comma" });
+    await wait(() => document.querySelector(modal), "Cmd+Comma");
+    await tab("prompts");
+    action("delete-prompt");
+    await wait(() => !document.querySelector('[data-prompt="review"]'), "delete template");
+    assert.deepEqual((await snapshot()).prompts, []);
+    console.log("PASS · R19 prompt CRUD, insert, Enter/Tab completion, Escape and /help dispatch");
+    await tab("general");
+    const settingsFetch = intercept!;
+    const delayed = Promise.withResolvers<void>();
+    const savedFont = Promise.withResolvers<void>();
+    intercept = async (url, init) => {
+      const response = await settingsFetch(url, init)!;
+      if (url === "/api/settings/general" && JSON.parse(String(init?.body)).fontSize) {
+        savedFont.resolve();
+        await delayed.promise;
+      }
+      return response;
+    };
+    choose('.settings-body select[name="fontSize"]', "sm");
+    await savedFont.promise;
+    key(modal, "Escape");
+    await wait(() => !document.querySelector(modal), "close during save");
+    get(".theme-toggle").click();
+    await wait(() => document.documentElement.getAttribute("data-theme") === "light", "theme after pending font save");
+    delayed.resolve();
+    await wait(() => document.documentElement.getAttribute("data-font-size") === "sm", "late font change applied");
+    assert.equal(document.documentElement.getAttribute("data-theme"), "light");
+    assert.equal((await snapshot()).general.theme, "light");
+    get(".settings-toggle").click();
+    await wait(() => document.querySelector(modal + " select"), "reopen settings after late save");
+    assert.equal(get<HTMLSelectElement>('.settings-body select[name="theme"]').value, "light");
+    console.log("PASS · R19 late font response preserves a newer theme and merges the font change");
+
+    const firstSave = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    intercept = async (url, init) => {
+      const response = await settingsFetch(url, init)!;
+      if (url === "/api/settings/general" && JSON.parse(String(init?.body)).fontSize === "md") {
+        firstSave.resolve();
+        await releaseSave.promise;
+      }
+      return response;
+    };
+    choose('.settings-body select[name="fontSize"]', "md");
+    await firstSave.promise;
+    key(modal, "Escape");
+    await wait(() => !document.querySelector(modal), "close while medium font save pending");
+    get(".settings-toggle").click();
+    await wait(() => document.querySelector(modal + " select"), "new settings instance");
+    choose('.settings-body select[name="fontSize"]', "lg");
+    await Bun.sleep(20);
+    const pendingFont = (await snapshot()).general.fontSize;
+    releaseSave.resolve();
+    await wait(() => document.documentElement.getAttribute("data-font-size") === "lg", "newer font saved");
+    assert.equal(pendingFont, "md", "the second save waits for the first response");
+    await Bun.sleep(30);
+    assert.equal(document.documentElement.getAttribute("data-font-size"), "lg");
+    assert.equal((await snapshot()).general.fontSize, "lg");
+    console.log("PASS · R19 stale response cannot revert a newer save of the same setting");
+
+    // Delay dispatch (before the real API sees the PUT), not just its response.
+    const themeGate = Promise.withResolvers<void>();
+    const themes: string[] = [];
+    intercept = async (url, init) => {
+      if (url === "/api/settings/general") {
+        themes.push(JSON.parse(String(init?.body)).theme);
+        if (themes.length === 1) await themeGate.promise;
+      }
+      return settingsFetch(url, init)!;
+    };
+    key(modal, "A", { ctrlKey: true, altKey: true, shiftKey: true });
+    await wait(
+      () => themes.length === 1 && document.documentElement.getAttribute("data-theme") === "dark",
+      "theme pending",
+    );
+    choose('.settings-body select[name="theme"]', "light");
+    await Bun.sleep(20);
+    const sentBeforeRelease = themes.length;
+    themeGate.resolve();
+    await wait(() => themes.length === 2 && saved(), "queued theme persisted");
+    await Bun.sleep(20);
+    assert.equal(sentBeforeRelease, 1);
+    assert.deepEqual(themes, ["dark", "light"]);
+    assert.equal((await snapshot()).general.theme, "light");
+    assert.equal(document.documentElement.getAttribute("data-theme"), "light");
+    console.log("PASS · R19 shortcut and modal serialize theme PUTs before SQLite writes");
+
+    async function reopen(section: string) {
+      key(modal, "Escape");
+      await wait(() => !document.querySelector(modal), "close during " + section);
+      get(".settings-toggle").click();
+      await wait(() => document.querySelector(modal), "reopen during " + section);
+      await tab(section);
+    }
+
+    const font = '.settings-body select[name="fontSize"]';
+    const confirmed = Promise.withResolvers<void>();
+    const respond = Promise.withResolvers<void>();
+    const fontWrites: string[] = [];
+    intercept = async (url, init) => {
+      if (url !== "/api/settings/general") return settingsFetch(url, init)!;
+      fontWrites.push(JSON.parse(String(init?.body)).fontSize);
+      if (fontWrites.length === 2) return Response.json({ error: "write failed" }, { status: 503 });
+      const response = await settingsFetch(url, init)!;
+      if (fontWrites.length === 1) {
+        confirmed.resolve();
+        await respond.promise;
+      }
+      return response;
+    };
+    choose(font, "md");
+    await confirmed.promise;
+    await reopen("general");
+    choose(font, "sm");
+    respond.resolve();
+    await wait(() => saved() && document.querySelector('.settings-body [role="alert"]')?.textContent?.includes("503"),
+      "failed queued font write");
+    assert.deepEqual(fontWrites, ["md", "sm"]);
+    assert.equal((await snapshot()).general.fontSize, "md");
+    assert.equal(document.documentElement.getAttribute("data-font-size"), "md");
+    assert.equal(get<HTMLSelectElement>(font).value, "md");
+    choose(font, "lg");
+    await wait(() => saved() && fontWrites.length === 3 && get<HTMLSelectElement>(font).value === "lg", "font queue recovers");
+    assert.equal((await snapshot()).general.fontSize, "lg");
+    console.log("PASS · R19 failed queued write restores the last confirmed General value and permits retry");
+
+    const shortcutGate = Promise.withResolvers<void>();
+    let shortcutWrites = 0;
+    intercept = async (url, init) => {
+      if (url !== "/api/settings/general") return settingsFetch(url, init)!;
+      if (++shortcutWrites === 2) return Response.json({ error: "write failed" }, { status: 503 });
+      const response = await settingsFetch(url, init)!;
+      await shortcutGate.promise;
+      return response;
+    };
+    key(modal, "A", { ctrlKey: true, altKey: true, shiftKey: true });
+    await wait(() => document.documentElement.getAttribute("data-theme") === "dark", "first shortcut");
+    key(modal, "A", { ctrlKey: true, altKey: true, shiftKey: true });
+    await wait(() => document.documentElement.getAttribute("data-theme") === "light", "optimistic shortcut");
+    shortcutGate.resolve();
+    await wait(() => shortcutWrites === 2 && document.documentElement.getAttribute("data-theme") === "dark",
+      "failed shortcut rolls back");
+    assert.equal((await snapshot()).general.theme, "dark");
+    assert.equal(get<HTMLSelectElement>('.settings-body select[name="theme"]').value, "dark");
+    console.log("PASS · R19 failed optimistic shortcut restores the previous successful theme");
+
+    await tab("providers");
+    const baseField = deepseek + 'input[name="baseUrl"]';
+    const saveButton = deepseek + '[data-action="save-provider"]';
+    const address = "https://new-address.invalid/v1";
+    const urlGate = Promise.withResolvers<void>();
+    let urlHeld = false;
+    intercept = async (url, init) => {
+      const response = await settingsFetch(url, init)!;
+      if (url.startsWith("/api/settings/providers/")) {
+        urlHeld = true;
+        await urlGate.promise;
+      }
+      return response;
+    };
+    await fill(baseField, address);
+    action("save-provider");
+    await wait(() => urlHeld, "hold URL write");
+    await reopen("providers");
+    assert.ok(get<HTMLInputElement>(keyField).disabled);
+    assert.ok(get<HTMLButtonElement>(saveButton).disabled);
+    urlGate.resolve();
+    await wait(() => !get<HTMLButtonElement>(saveButton).disabled, "URL confirmed");
+    assert.equal(get<HTMLInputElement>(baseField).value, address);
+    await fill(baseField, address + "?invalid");
+    action("save-provider");
+    await wait(() => document.querySelector('.settings-body [role="alert"]') && saved(), "invalid URL rejected");
+    assert.ok(!get<HTMLButtonElement>(saveButton).disabled);
+    await reopen("providers");
+    assert.equal(get<HTMLInputElement>(baseField).value, address);
+    console.log("PASS · R19 reopened provider waits for a confirmed URL and unlocks on failure");
+
+    for (const section of ["providers", "prompts", "secrets"]) {
+      intercept = settingsFetch;
+      await tab(section);
+      if (section === "providers") {
+        await fill(keyField, credentials[0]!);
+        action("save-provider");
+        await wait(() => saved() && available(), "configure before delayed clear");
+      }
+      const release = Promise.withResolvers<void>();
+      let writes = 0;
+      let held = false;
+      intercept = async (url, init) => {
+        if (!url.startsWith("/api/settings/" + section)) return settingsFetch(url, init)!;
+        const order = ++writes;
+        const response = await settingsFetch(url, init)!;
+        if (order === 1) {
+          held = true;
+          await release.promise;
+        }
+        return response;
+      };
+      let issued = 0;
+      for (const name of ["older", "newer"]) {
+        if (section === "providers") {
+          if (name === "older") action("clear-key");
+          else {
+            for (const actionName of ["save-provider", "reset-url", "clear-key"]) {
+              const button = get<HTMLButtonElement>(deepseek + '[data-action="' + actionName + '"]');
+              assert.ok(button.disabled, "pending provider " + actionName + " must stay locked after reopening");
+              button.click();
+            }
+            assert.ok(!get<HTMLButtonElement>('[data-provider="api:openai"] [data-action="save-provider"]').disabled);
+            issued = writes;
+            release.resolve();
+            await wait(() => !get<HTMLButtonElement>(deepseek + '[data-action="save-provider"]').disabled,
+              "provider unlocks on completion");
+            await fill(keyField, credentials[1]!);
+            action("save-provider");
+          }
+        } else if (section === "prompts") {
+          await fill('.settings-body input[name="name"]', name);
+          await fill('.settings-body input[name="title"]', name);
+          await fill('.settings-body textarea[name="content"]', "template " + name);
+          action("save-prompt");
+        } else {
+          await fill('.settings-body input[name="key"]', name.toUpperCase());
+          await fill(secretInput, credentials[1]!);
+          action("save-secret");
+        }
+        if (name === "older") {
+          await wait(() => held, "hold first " + section + " response");
+          await reopen(section);
+        }
+      }
+      await Bun.sleep(20);
+      if (section !== "providers") {
+        issued = writes;
+        release.resolve();
+      }
+      await wait(() => writes === 2 && saved(), "finish " + section + " writes");
+      await Bun.sleep(20);
+      const current = await snapshot();
+      if (section === "providers") {
+        const mask = current.providers.find((p: { id: string }) => p.id === "api:deepseek").apiKeyMask;
+        assert.ok(mask.endsWith(credentials[1]!.slice(-4)));
+        assert.ok(get(deepseek.trim()).textContent?.includes(mask));
+        await wait(available, "provider available after delayed clear");
+      } else if (section === "prompts") {
+        assert.equal(current.prompts.length, 2);
+        assert.equal(all("[data-prompt]").length, 2);
+        assert.ok(document.querySelector('[data-prompt="newer"]'));
+      } else {
+        assert.equal(current.secrets.length, 2);
+        assert.equal(all("[data-secret]").length, 2);
+        assert.ok(document.querySelector('[data-secret="NEWER"]'));
+      }
+      assert.equal(issued, 1, "same-section writes must stay ordered across dialogs");
+      console.log("PASS · R19 " + section + " writes survive close and reopen with delayed responses");
+    }
+
+    for (const manual of [true, false]) {
+      root.unmount();
+      let attempts = 0;
+      intercept = async (url, init) => {
+        if (url === "/api/settings" && ++attempts <= (manual ? 2 : 1)) {
+          return Response.json({ error: "temporary outage" }, {status:503});
+        }
+        return settingsApp.fetch(new Request("http://localhost" + url, init));
+      };
+      root = mount();
+      await wait(() => attempts === 1 && document.querySelector(chat) && !area().disabled, "failed initial settings load");
+      get(".settings-toggle").click();
+      if (manual) {
+        await wait(() => document.querySelector('.settings-body [role="alert"]')?.textContent?.includes("503"), "settings error");
+        assert.equal(attempts, 2);
+        get('.settings-body [data-action="retry-settings"]').click();
+      }
+      await wait(() => document.querySelector(modal + " select"), "settings retry succeeds");
+      assert.equal(attempts, manual ? 3 : 2);
+      assert.equal(document.querySelector('.settings-body [role="alert"]'), null);
+      assert.equal(get<HTMLSelectElement>('.settings-body select[name="fontSize"]').value, "lg");
+    }
+    console.log("PASS · R19 failed settings load retries on open and supports explicit retry after 503");
+  } finally {
+    gate.resolve();
+    root.unmount();
+    intercept = undefined;
+    if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = oldKey;
+    await settingsApp.close();
+  }
 }

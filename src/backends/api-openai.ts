@@ -1,13 +1,9 @@
-import type { AgentBackend, KernelView, RunRequest, UnifiedEvent } from "../core/types";
+import { normalizeProviderBaseUrl } from "../core/settings";
+import { createStreamRedactor } from "../core/redaction";
+import type { AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, UnifiedEvent } from "../core/types";
 
-export interface OpenAiCompatConfig {
-  id: string;
-  name: string;
-  description: string;
-  baseUrlEnv: string;
-  apiKeyEnv: string;
-  defaultBaseUrl: string;
-  defaultModel: string;
+export interface OpenAiCompatConfig extends ProviderDescriptor {
+  resolveOverride?: () => ProviderRuntimeOverride | undefined;
   kernel?: KernelView;
   maxToolRounds?: number;
 }
@@ -49,9 +45,15 @@ interface StreamChunk {
 }
 
 export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBackend {
-  const resolveApiKey = () => process.env[config.apiKeyEnv]?.trim() || "";
-  const resolveBaseUrl = () =>
-    (process.env[config.baseUrlEnv]?.trim() || config.defaultBaseUrl).replace(/\/+$/, "");
+  const resolveApiKey = (override?: ProviderRuntimeOverride) =>
+    override?.apiKey?.trim() || process.env[config.apiKeyEnv]?.trim() || "";
+  const resolveBaseUrl = (override?: ProviderRuntimeOverride) => {
+    const raw = override?.baseUrl || process.env[config.baseUrlEnv];
+    if (!raw?.trim()) return config.defaultBaseUrl.replace(/\/+$/, "");
+    const url = normalizeProviderBaseUrl(raw);
+    if (!url) throw new Error(`Invalid Base URL. Check Settings or ${config.baseUrlEnv}.`);
+    return url;
+  };
   const maxToolRounds =
     typeof config.maxToolRounds === "number" && Number.isFinite(config.maxToolRounds) && config.maxToolRounds >= 0
       ? Math.floor(config.maxToolRounds)
@@ -62,18 +64,43 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
     name: config.name,
     kind: "api",
     description: config.description,
-    defaultModel: config.defaultModel,
+    get defaultModel() {
+      return config.resolveOverride?.()?.defaultModel?.trim() || config.defaultModel;
+    },
     available() {
-      return resolveApiKey().length > 0;
+      return resolveApiKey(config.resolveOverride?.()).length > 0;
     },
     async run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void> {
-      const apiKey = resolveApiKey();
+      const override = config.resolveOverride?.();
+      const apiKey = resolveApiKey(override);
       if (!apiKey) {
-        throw new Error(`Missing environment variable ${config.apiKeyEnv} for ${config.name}.`);
+        throw new Error(`Configure ${config.name} in Settings → Providers or set ${config.apiKeyEnv}.`);
       }
 
-      const baseUrl = resolveBaseUrl();
-      const model = req.model?.trim() || config.defaultModel;
+      const tokenCount = (value: unknown) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && String(value) !== apiKey
+          ? value : undefined;
+      const redact = (text: string) => text.replaceAll(apiKey, "[REDACTED]");
+      const safeError = (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        return message.includes(apiKey) ? new Error(redact(message)) : error;
+      };
+      // Check wire order as well as each logical stream (reasoning and text can interleave).
+      type Delta = "thinking_delta" | "text_delta";
+      // Channel buffers can release text in a different order from the wire.
+      const merged = createStreamRedactor<Delta>([apiKey], (type, text) => emit({ type, text }));
+      const channels = {
+        text_delta: createStreamRedactor([apiKey], merged.write),
+        thinking_delta: createStreamRedactor([apiKey], merged.write),
+      };
+      const wire = createStreamRedactor<Delta>([apiKey], (type, text) => channels[type].write(type, text));
+      function delta(type: Delta, text: string) {
+        // Resolve an earlier prefix on this channel before matching across channels.
+        if (channels[type].hasPending) wire.flush();
+        wire.write(type, text);
+      }
+      const baseUrl = resolveBaseUrl(override);
+      const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const messages: OpenAiMessage[] = [
         ...(req.systemPrompt.trim() ? [{ role: "system" as const, content: req.systemPrompt.trim() }] : []),
         ...req.history.map((m) => ({
@@ -131,12 +158,12 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             emit({ type: "done", finishReason: "aborted" });
             return;
           }
-          throw err;
+          throw safeError(err);
         }
 
         if (!response.ok || !response.body) {
           const errBody = await response.text().catch(() => "");
-          throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 300)}`);
+          throw new Error(`HTTP ${response.status}: ${redact(errBody).slice(0, 300)}`);
         }
 
         const reader = response.body.getReader();
@@ -156,49 +183,51 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             sawDone = true;
             return true;
           }
+          let chunk: StreamChunk;
           try {
-            const chunk = JSON.parse(payload) as StreamChunk;
-            const choice = chunk.choices?.[0];
-            if (choice?.delta?.reasoning_content) {
-              reasoningContent += choice.delta.reasoning_content;
-              emit({ type: "thinking_delta", text: choice.delta.reasoning_content });
-            }
-            if (choice?.delta?.content) {
-              assistantContent += choice.delta.content;
-              emit({ type: "text_delta", text: choice.delta.content });
-            }
-            if (Array.isArray(choice?.delta?.tool_calls)) {
-              for (const tc of choice.delta.tool_calls) {
-                const idx = typeof tc.index === "number" ? tc.index : toolCallMap.size;
-                let entry = toolCallMap.get(idx);
-                if (!entry) {
-                  entry = { id: "", name: "", arguments: "" };
-                  toolCallMap.set(idx, entry);
-                }
-                if (typeof tc.id === "string" && tc.id) entry.id = tc.id;
-                if (typeof tc.function?.name === "string" && tc.function.name) {
-                  entry.name += tc.function.name;
-                }
-                if (typeof tc.function?.arguments === "string" && tc.function.arguments) {
-                  entry.arguments += tc.function.arguments;
-                }
+            chunk = JSON.parse(payload);
+          } catch (err) {
+            if (err instanceof SyntaxError) return false; // Ignore non-JSON keep-alives.
+            throw err;
+          }
+          const choice = chunk?.choices?.[0];
+          if (typeof choice?.delta?.reasoning_content === "string") {
+            reasoningContent += choice.delta.reasoning_content;
+            delta("thinking_delta", choice.delta.reasoning_content);
+          }
+          if (typeof choice?.delta?.content === "string") {
+            assistantContent += choice.delta.content;
+            delta("text_delta", choice.delta.content);
+          }
+          if (Array.isArray(choice?.delta?.tool_calls)) {
+            for (const tc of choice.delta.tool_calls) {
+              if (!tc) continue;
+              const idx = typeof tc.index === "number" ? tc.index : toolCallMap.size;
+              let entry = toolCallMap.get(idx);
+              if (!entry) {
+                entry = { id: "", name: "", arguments: "" };
+                toolCallMap.set(idx, entry);
+              }
+              if (typeof tc.id === "string" && tc.id) entry.id = tc.id;
+              if (typeof tc.function?.name === "string" && tc.function.name) {
+                entry.name += tc.function.name;
+              }
+              if (typeof tc.function?.arguments === "string" && tc.function.arguments) {
+                entry.arguments += tc.function.arguments;
               }
             }
-            if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
-              finishReason = choice.finish_reason;
+          }
+          if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+          if (chunk?.usage) {
+            const inputTokens = tokenCount(chunk.usage.prompt_tokens);
+            const outputTokens = tokenCount(chunk.usage.completion_tokens);
+            const cachedInputTokens = tokenCount(chunk.usage.prompt_tokens_details?.cached_tokens)
+              ?? tokenCount(chunk.usage.prompt_cache_hit_tokens);
+            if (inputTokens !== undefined || outputTokens !== undefined || cachedInputTokens !== undefined) {
+              emit({ type: "usage", inputTokens, outputTokens, cachedInputTokens, contextTokens: inputTokens });
             }
-            if (chunk.usage) {
-              emit({
-                type: "usage",
-                inputTokens: chunk.usage.prompt_tokens,
-                outputTokens: chunk.usage.completion_tokens,
-                cachedInputTokens:
-                  chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens,
-                contextTokens: chunk.usage.prompt_tokens,
-              });
-            }
-          } catch {
-            // Ignore malformed SSE keep-alive frames
           }
           return false;
         };
@@ -228,7 +257,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             emit({ type: "done", finishReason: "aborted" });
             return;
           }
-          throw err;
+          throw safeError(err);
         } finally {
           if (sawDone) {
             await reader.cancel().catch(() => {});
@@ -244,14 +273,20 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         const pendingToolCalls = Array.from(toolCallMap.entries())
           .sort((a, b) => a[0] - b[0])
           .map(([idx, tc]) => ({
-            id: tc.id || `call_${round}_${idx}`,
-            name: tc.name,
-            arguments: tc.arguments,
+            id: redact(tc.id) || `call_${round}_${idx}`,
+            name: redact(tc.name),
+            arguments: redact(tc.arguments),
           }))
           .filter((tc) => tc.name.length > 0);
 
+        if (!pendingToolCalls.length || round >= maxToolRounds) {
+          wire.flush();
+          channels.thinking_delta.flush();
+          channels.text_delta.flush();
+          merged.flush();
+        }
         if (pendingToolCalls.length === 0) {
-          emit({ type: "done", finishReason: finishReason || "stop" });
+          emit({ type: "done", finishReason: redact(finishReason || "stop") });
           return;
         }
 
@@ -263,8 +298,8 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
 
         messages.push({
           role: "assistant",
-          content: assistantContent || null,
-          ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+          content: redact(assistantContent) || null,
+          ...(reasoningContent ? { reasoning_content: redact(reasoningContent) } : {}),
           tool_calls: pendingToolCalls.map((tc) => ({
             id: tc.id,
             type: "function",
@@ -285,14 +320,20 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             parsedArgs = {};
           } else {
             try {
-              parsedArgs = JSON.parse(rawArgs);
+              parsedArgs = JSON.parse(rawArgs, (_key, value) => {
+                if (typeof value === "string") return redact(value);
+                if (value && typeof value === "object" && !Array.isArray(value)) {
+                  return Object.fromEntries(Object.entries(value).map(([key, v]) => [redact(key), v]));
+                }
+                return value;
+              });
             } catch (err) {
               parseError = err instanceof Error ? err.message : String(err);
             }
           }
 
           if (parseError !== undefined) {
-            const errOutput = `Invalid JSON arguments: ${parseError}`;
+            const errOutput = redact(`Invalid JSON arguments: ${parseError}`);
             emit({ type: "tool_call", id: tc.id, name: tc.name, input: tc.arguments });
             emit({ type: "tool_result", id: tc.id, name: tc.name, output: errOutput, isError: true });
             messages.push({ role: "tool", tool_call_id: tc.id, content: errOutput });
@@ -309,14 +350,15 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
               })
             : { output: `Unknown tool: ${tc.name}`, isError: true };
 
+          const output = redact(result.output);
           emit({
             type: "tool_result",
             id: tc.id,
             name: tc.name,
-            output: result.output,
+            output,
             isError: result.isError === true,
           });
-          messages.push({ role: "tool", tool_call_id: tc.id, content: result.output });
+          messages.push({ role: "tool", tool_call_id: tc.id, content: output });
 
           if (req.signal.aborted) {
             emit({ type: "done", finishReason: "aborted" });

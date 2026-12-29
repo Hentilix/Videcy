@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
+import { SettingsModal } from "./SettingsModal";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
 import { Markdown } from "./Markdown";
@@ -8,6 +9,11 @@ import { applyToolEvent, contextHistory, mergeUsage, withQuote } from "../core/c
 import {
   isCompletedReply,
   type AgentPreset,
+  type PublicSettingsSnapshot,
+  type GeneralSettings,
+  type ThemeMode,
+  type UiDensity,
+  type UiFontSize,
   type MessageRecord,
   type PluginStatus,
   type PluginVerifyResult,
@@ -266,9 +272,23 @@ const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "a
 const compareSessions = (a: SessionRecord, b: SessionRecord) =>
   (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
+type SettingsSection = Exclude<keyof PublicSettingsSnapshot, "general">;
+
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
   const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState("");
+  const settingsRequest = useRef<AbortController | null>(null);
+  const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
+  const [fontSize, setFontSize] = useState<UiFontSize>("md");
+  const [density, setDensity] = useState<UiDensity>("comfortable");
+  const [savingProviders, setSavingProviders] = useState<string[]>([]);
+  const confirmedGeneral = useRef<Partial<GeneralSettings>>({});
+  const initialTheme = useRef(theme);
+  const settingsWrites = useRef(new Map<keyof GeneralSettings | SettingsSection, Promise<void>>());
+  const generalVersions = useRef({theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
+  const appearanceDirtyRef = useRef<ThemeMode | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [backends, setBackends] = useState<BackendInfo[] | null>(null);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
@@ -307,21 +327,101 @@ export function App() {
   const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
   useLayoutEffect(() => { saveDrafts(drafts); }, [drafts]);
   useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-font-size", fontSize);
+    root.setAttribute("data-density", density);
     try {
-      document.documentElement.dataset.theme = theme;
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch { /* ignore in restricted environments */ }
-  }, [theme]);
+  }, [theme, fontSize, density]);
+
+  const loadSettings = useCallback(async () => {
+    if (settingsRequest.current) return;
+    const controller = new AbortController();
+    settingsRequest.current = controller;
+    setSettingsLoadError("");
+    try {
+      const res = await api("/api/settings", {signal: controller.signal});
+      const next: PublicSettingsSnapshot = await res.json();
+      if (controller.signal.aborted) return;
+      // A shortcut may already have completed while the initial GET was in flight.
+      confirmedGeneral.current = { ...next.general, ...confirmedGeneral.current };
+      if (appearanceDirtyRef.current) next.general.theme = appearanceDirtyRef.current;
+      setSettings(next);
+      setTheme(next.general.theme);
+      setFontSize(next.general.fontSize);
+      setDensity(next.general.density);
+    } catch (error) {
+      if (!controller.signal.aborted) setSettingsLoadError(errorText(error));
+    } finally {
+      if (settingsRequest.current === controller) settingsRequest.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+    return () => {
+      settingsRequest.current?.abort();
+      settingsRequest.current = null;
+    };
+  }, [loadSettings]);
+
+  useEffect(() => {
+    if (settingsOpen && !settings) void loadSettings();
+  }, [settingsOpen, settings, loadSettings]);
+
+  // Modal instances can disappear during a write. Serialize at the App level
+  // so a later PUT cannot reach SQLite before its predecessor.
+  const enqueueSettingsWrite = useCallback((key: keyof GeneralSettings | SettingsSection, write: () => Promise<void>) => {
+    const queue = settingsWrites.current;
+    const previous = queue.get(key);
+    const current = previous ? previous.then(write, write) : write();
+    queue.set(key, current);
+    return current.finally(() => {
+      if (queue.get(key) === current) queue.delete(key);
+    });
+  }, []);
+
+  const saveGeneral = useCallback((field: keyof GeneralSettings, value: string) => {
+    const version = ++generalVersions.current[field];
+    return enqueueSettingsWrite(field, async () => {
+      try {
+        const res = await api("/api/settings/general", {
+          method: "PUT", headers: {"Content-Type":"application/json"}, body: JSON.stringify({[field]: value}),
+        });
+        const { general }: { general: GeneralSettings } = await res.json();
+        // Older successes still establish the rollback value for the next queued write.
+        confirmedGeneral.current = { ...confirmedGeneral.current, [field]: general[field] };
+      } finally {
+        if (version === generalVersions.current[field]) {
+          const confirmed = confirmedGeneral.current;
+          setSettings(prev => prev && {...prev, general: {...prev.general, [field]: confirmed[field]}});
+          if (field === "theme") {
+            appearanceDirtyRef.current = confirmed.theme ?? null;
+            setTheme(confirmed.theme ?? initialTheme.current);
+          }
+          if (field === "fontSize" && confirmed.fontSize) setFontSize(confirmed.fontSize);
+          if (field === "density" && confirmed.density) setDensity(confirmed.density);
+        }
+      }
+    });
+  }, [enqueueSettingsWrite]);
 
   const toggleTheme = useCallback(() => {
-    setTheme(prev => (prev === "dark" ? "light" : "dark"));
-  }, []);
+    const next = theme === "dark" ? "light" : "dark";
+    appearanceDirtyRef.current = next;
+    setTheme(next);
+    setSettings(prev => prev && {...prev, general: {...prev.general, theme: next}});
+    void saveGeneral("theme", next).catch(() => console.warn("主题未能保存到服务器"));
+  }, [theme, saveGeneral]);
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed(prev => !prev);
   }, []);
 
   function updateDraft(id: string, text: string) {
+    setPromptPopoverState(null);
     setDrafts(previous => {
       const next = { ...previous };
       if (text) next[id] = text;
@@ -376,6 +476,8 @@ export function App() {
   const workspaceFilesCacheRef = useRef<Map<string, { files: string[]; fetchedAt: number }>>(new Map());
   const mentionLoadReqRef = useRef(0);
   const [mentionState, setMentionState] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [promptPopoverState, setPromptPopoverState] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [promptPopoverIndex, setPromptPopoverIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
 
@@ -510,6 +612,22 @@ export function App() {
     void refresh("widgets");
     return refresh("plugins");
   }, []);
+
+  function saveSection(section: SettingsSection, method: "POST" | "PUT" | "DELETE", id?: string, body?: object) {
+    const providerId = section === "providers" ? id : undefined;
+    if (providerId) setSavingProviders(prev => [...prev, providerId]);
+    return enqueueSettingsWrite(section, async () => {
+      const path = "/api/settings/" + section + (id ? "/" + encodeURIComponent(id) : "");
+      const res = await api(path, {
+        method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      setSettings(prev => prev && { ...prev, [section]: data[section] });
+      if (section === "providers") void refreshMetadata();
+    }).finally(() => {
+      if (providerId) setSavingProviders(prev => prev.filter(id => id !== providerId));
+    });
+  }
 
   const loadMessages = useCallback(async (sessionId: string | null) => {
     const reqId = ++loadReqIdRef.current;
@@ -660,7 +778,7 @@ export function App() {
     await refreshSessions();
   }, [refreshSessions, selectSession]);
 
-  const createSession = useCallback(async (backendId: string) => {
+  const createSession = useCallback(async (backendId?: string) => {
     setChangingSession(true);
     try {
       const res = await api("/api/sessions", {
@@ -684,7 +802,7 @@ export function App() {
     setChangingSession(true);
     void refreshSessions().then(async list => {
       if (disposed || !list) return;
-      if (!list.length) await createSession("local:harness");
+      if (!list.length) await createSession();
     }).catch(reportError).finally(() => {
       if (!disposed) {
         setChangingSession(false);
@@ -1038,7 +1156,30 @@ export function App() {
   useEffect(() => {
     setMentionState(null);
     setMentionIndex(0);
+    setPromptPopoverState(null);
   }, [activeSessionId, activeSession?.cwd]);
+
+  const promptMatches = promptPopoverState && settings
+    ? settings.prompts.filter(p => [p.name, p.title, p.description].some(
+        part => part?.toLowerCase().includes(promptPopoverState.query),
+      )).slice(0, 8)
+    : [];
+
+  function handleInsertPrompt(content: string, range?: { start: number; end: number }) {
+    if (!activeSession || composerDisabled) return;
+    const prefix = range ? prompt.slice(0, range.start) : prompt + (prompt && !/\s$/.test(prompt) ? "\n" : "");
+    const nextCaret = prefix.length + content.length;
+    updateDraft(activeSession.id, prefix + content + (range ? prompt.slice(range.end) : ""));
+    setMentionState(null);
+    setTab("chat");
+    setTimeout(() => {
+      const el = composerRef.current;
+      if (el && activeSessionIdRef.current === activeSession.id) {
+        el.focus();
+        el.setSelectionRange?.(nextCaret, nextCaret);
+      }
+    }, 0);
+  }
 
   const mentionMatches = mentionState
     ? (() => {
@@ -1096,6 +1237,7 @@ export function App() {
     if (!text || sendDisabled || !activeSession) return;
     const { id, backendId, model, cwd } = activeSession;
     setMentionState(null);
+    setPromptPopoverState(null);
     setSending(previous => new Set(previous).add(id));
     const submittingDraft = overridePrompt === undefined && !isActiveRunning;
     // Persist the cleared composer even if this view unmounts before the POST headers arrive.
@@ -1428,7 +1570,19 @@ export function App() {
         setPaletteOpen(false);
         return;
       }
+      if (settingsOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSettingsOpen(false);
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
+      if (!e.altKey && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen(open => !open);
+        return;
+      }
       const key = e.key.toLowerCase();
       if (e.altKey && e.shiftKey && (key === "a" || key === "å" || e.code === "KeyA")) {
         e.preventDefault();
@@ -1461,7 +1615,7 @@ export function App() {
     }
     document.addEventListener("keydown", shortcut, true);
     return () => document.removeEventListener("keydown", shortcut, true);
-  }, [paletteOpen, toggleInspector, toggleArtifacts, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
+  }, [paletteOpen, settingsOpen, toggleInspector, toggleArtifacts, toggleTheme, toggleSidebar, toggleStash, tab, activeSessionId, activeSession]);
 
   async function exportSession(sessionId: string, format: "md" | "json") {
     setExporting(true);
@@ -1561,7 +1715,7 @@ export function App() {
 
   const paletteItems: CommandPaletteItem[] = paletteOpen ? [
     {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
-      onSelect:() => createSession(activeSession?.backendId || "local:harness")},
+      onSelect:() => createSession()},
     {id:"action:chat",group:"action",label:"切换到工作台",keywords:"Workbench",active:tab === "chat",
       onSelect:() => setTab("chat")},
     {id:"action:plugins",group:"action",label:"切换到 Plugin Studio",keywords:"插件",active:tab === "plugins",
@@ -1572,6 +1726,8 @@ export function App() {
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:"⌘B",
       onSelect:toggleSidebar},
+    {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets keybindings",badge:"⌘,",
+      onSelect:() => setSettingsOpen(true)},
     {id:"action:theme",group:"action",label:theme === "dark" ? "切换到亮色主题" : "切换到暗色主题",keywords:"theme light dark appearance",badge:"⌘⌥⇧A",
       onSelect:toggleTheme},
     {id:"action:pin",group:"action",label:activeSession?.pinnedAt ? "取消置顶当前会话" : "置顶当前会话",keywords:"pin sidebar",
@@ -1644,7 +1800,7 @@ export function App() {
             <strong>Videcy</strong>
             <span className="pill">ADE v0</span>
           </div>
-          <button className="btn btn-primary" disabled={sessionBusy} onClick={() => void createSession(activeSession?.backendId || "local:harness")}>
+          <button className="btn btn-primary" disabled={sessionBusy} onClick={() => void createSession()}>
             + New
           </button>
         </div>
@@ -1772,6 +1928,8 @@ export function App() {
           <div className="topbar-actions">
             <button className="btn sidebar-toggle" type="button" aria-pressed={!sidebarCollapsed}
               title="切换侧边栏 (⌘B)" onClick={toggleSidebar}>{sidebarCollapsed ? "☰" : "◧"}</button>
+            <button className="btn settings-toggle" type="button" title="设置中心 (⌘,)" aria-haspopup="dialog"
+              aria-expanded={settingsOpen} onClick={() => { setPaletteOpen(false); setSettingsOpen(true); }}>⚙</button>
             <button className="btn theme-toggle" type="button" data-theme={theme}
               title="切换亮色/暗色主题 (⌘⌥⇧A)" onClick={toggleTheme}>{theme === "dark" ? "☀" : "☾"}</button>
             {tab === "chat" && <button className="btn artifacts-toggle" aria-expanded={artifactsOpen}
@@ -1953,6 +2111,18 @@ export function App() {
                 </div>
               )}
               {renderWidgets("composer")}
+              {promptPopoverState && promptMatches.length > 0 && (
+                <div className="prompt-popover" role="listbox" aria-label="Prompt 模板补全">
+                  {promptMatches.map((p, i) => (
+                    <button key={p.id} type="button" role="option" aria-selected={i === promptPopoverIndex}
+                      className={i === promptPopoverIndex ? "mention-item active" : "mention-item"}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => handleInsertPrompt(p.content, promptPopoverState)}>
+                      <strong>/{p.name}</strong> {p.title} {p.description && <small>{p.description}</small>}
+                    </button>
+                  ))}
+                </div>
+              )}
               {mentionState && mentionMatches.length > 0 && (
                 <div className="mention-popover" role="listbox" aria-label="工作区文件补全">
                   {mentionMatches.map((filePath, idx) => (
@@ -1984,9 +2154,32 @@ export function App() {
                     const nextVal = e.target.value;
                     updateDraft(activeSession.id, nextVal);
                     const caret = typeof e.target.selectionStart === "number" ? e.target.selectionStart : nextVal.length;
+                    const slash = /(?:^|\s)\/([^\s/]*)$/.exec(nextVal.slice(0, caret));
+                    setPromptPopoverState(slash ? {
+                      start: caret - slash[1].length - 1, end: caret, query: slash[1].toLowerCase(),
+                    } : null);
+                    setPromptPopoverIndex(0);
                     syncMentionState(nextVal, caret);
                   }}
                   onKeyDown={(e) => {
+                    if (promptPopoverState && promptMatches.length && !e.nativeEvent.isComposing) {
+                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                        e.preventDefault();
+                        const delta = e.key === "ArrowDown" ? 1 : -1;
+                        setPromptPopoverIndex(i => (i + delta + promptMatches.length) % promptMatches.length);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setPromptPopoverState(null);
+                        return;
+                      }
+                      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                        e.preventDefault();
+                        handleInsertPrompt(promptMatches[promptPopoverIndex % promptMatches.length].content, promptPopoverState);
+                        return;
+                      }
+                    }
                     if (mentionState && mentionMatches.length > 0) {
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
@@ -2249,6 +2442,10 @@ export function App() {
           if (file) void importSessionJson(file);
         }}
       />
+      <SettingsModal open={settingsOpen} settings={settings} backends={backends ?? []}
+        activeSessionReady={!composerDisabled} onClose={() => setSettingsOpen(false)}
+        loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
+        onGeneralChange={saveGeneral} onSectionChange={saveSection} onInsertPrompt={handleInsertPrompt} />
       <CommandPalette
         open={paletteOpen}
         items={paletteItems}

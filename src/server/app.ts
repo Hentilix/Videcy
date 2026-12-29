@@ -5,10 +5,11 @@ import {
   formatSessionMarkdown,
   validateSessionImportPayload,
 } from "../core/context";
-import type { PluginHostService, RuntimeService, SessionUpdatePatch } from "../core/types";
+import type { PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
 import { existsSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
-import { builtinBackendsPlugin } from "../backends/builtin-plugin";
+import { SettingsError, SettingsManager } from "../core/settings";
+import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
 import { PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
@@ -128,7 +129,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const eventStreams = new Set<() => void>();
   const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
 
-  await kernel.mountPlugin(builtinBackendsPlugin);
+  const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS);
+  const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
+  await kernel.mountPlugin({
+    name: "core:settings",
+    setup(ctx) {
+      ctx.provideService<SecretsService>("secrets", settings.createSecretsService());
+    },
+  });
+  await kernel.mountPlugin(createBuiltinBackendsPlugin({
+    resolveProviderOverride: id => settings.resolveProviderOverride(id),
+  }));
   await kernel.mountPlugin({
     name: "core:plugin-host",
     description: "Exposes minimal PluginHost capabilities via the plugin-host service.",
@@ -195,6 +206,56 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (method === "GET" && pathname === "/api/backends") {
       const backends = await kernel.listBackends();
       return json({ backends });
+    }
+
+    if (method === "GET" && pathname === "/api/settings") return json(settings.getPublicSnapshot());
+    if (method === "GET" && pathname === "/api/settings/secrets") return json({ secrets: settings.listSecrets() });
+
+    const setting = pathname.match(/^\/api\/settings\/(general|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body) return json({ error: "Invalid settings body" }, 400);
+      const section = setting[1];
+      try {
+        const id = setting[2] && decodeURIComponent(setting[2]);
+        if (method === "PUT" && section === "general" && !id) {
+          return json({ general: settings.updateGeneral(body, hasBackend) });
+        }
+        if (method === "PUT" && section === "providers" && id) {
+          const provider = settings.updateProvider(id, body);
+          return json({ provider, providers: settings.listProviders() });
+        }
+        if (section === "prompts") {
+          if (method === "POST" && !id) {
+            const prompt = settings.createPrompt(body as Parameters<SettingsManager["createPrompt"]>[0]);
+            return json({ prompt, prompts: settings.listPrompts() }, 201);
+          }
+          if (method === "PUT" && id) {
+            const prompt = settings.updatePrompt(id, body);
+            return json({ prompt, prompts: settings.listPrompts() });
+          }
+          if (method === "DELETE" && id) {
+            if (!settings.deletePrompt(id)) throw new SettingsError("模板不存在", 404);
+            return json({ ok: true, prompts: settings.listPrompts() });
+          }
+        }
+        if (section === "secrets" && id) {
+          if (method === "PUT") {
+            if (typeof body.value !== "string" || Object.keys(body).length !== 1) throw new SettingsError("无效的密钥");
+            const secret = settings.setSecret(id, body.value);
+            return json({ secret, secrets: settings.listSecrets() });
+          }
+          if (method === "DELETE") {
+            if (!settings.deleteSecret(id)) throw new SettingsError("密钥不存在", 404);
+            return json({ ok: true, secrets: settings.listSecrets() });
+          }
+        }
+      } catch (error) {
+        if (error instanceof SettingsError) return json({ error: error.message }, error.status);
+        if (error instanceof URIError) return json({ error: "Invalid setting ID encoding" }, 400);
+        throw error;
+      }
     }
 
     if (method === "GET" && pathname === "/api/stats") return json(store.getUsageStats());
@@ -302,7 +363,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (body.groupName != null && typeof body.groupName !== "string") return json({error:"Invalid groupName"}, 400);
       const session = store.createSession({
         title: body.title,
-        backendId: body.backendId || "local:harness",
+        backendId: body.backendId || settings.resolveDefaultBackendId(hasBackend),
         model: body.model,
         cwd: directory.cwd,
         groupName: body.groupName ?? undefined,

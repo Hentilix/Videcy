@@ -175,7 +175,7 @@ describe("workspace-runner plugin", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId: s1.id,
-          command: `${JSON.stringify(process.execPath)} -e 'process.stdout.write("Ready on http://0.0.0.0:43"); setTimeout(() => { process.stdout.write("21/demo\\n"); process.stderr.write("warn-line\\n"); }, 30);'`,
+          command: `${JSON.stringify(process.execPath)} -e 'const {writeSync} = require("node:fs"); writeSync(1, "Ready on http://0.0.0.0:43"); setTimeout(() => { writeSync(1, "21/demo\\n"); writeSync(2, "warn-line\\n"); }, 30);'`,
         }),
       }),
     );
@@ -445,4 +445,357 @@ describe("workspace-runner plugin", () => {
     expect(validatePreviewUrl("http://user:pass@localhost:3000", "http://localhost:5173").ok).toBe(false);
     expect(validatePreviewUrl("javascript:alert(1)", "http://localhost:3000").ok).toBe(false);
   });
+});
+
+test("only explicit runner requests receive selected secrets, never tool calls or replay buffers", async () => {
+  const cwd = await makeTempDir("videcy-runner-secrets-");
+  const command = "bun check.ts";
+  const app = await createTestApp(cwd, { enableTool: true, toolAllowedPrefixes: [command] });
+  const value = crypto.randomUUID();
+  const digest = new Bun.CryptoHasher("sha256").update(value).digest("hex");
+  await Bun.write(
+    join(cwd, "check.ts"),
+    `
+    const value = process.env.R19_DEPLOY;
+    if (process.env.R19_OTHER) throw Error("extra secret");
+    console.log(value ? new Bun.CryptoHasher("sha256").update(value).digest("hex") : "absent");
+    if (value) {
+      require("node:fs").writeSync(2, value.slice(0, 5));
+      await Bun.sleep(30);
+      require("node:fs").writeSync(2, value.slice(5) + "\\n");
+    }
+  `,
+  );
+  for (const name of ["R19_DEPLOY", "R19_OTHER"]) {
+    const res = await app.fetch(
+      new Request("http://localhost/api/settings/secrets/" + name, {
+        method: "PUT",
+        body: JSON.stringify({ value }),
+      }),
+    );
+    expect(res.status).toBe(200);
+  }
+  const base = "http://localhost/api/ext/workspace-runner/";
+  const run = (secretKeys?: unknown) =>
+    app.fetch(
+      new Request(base + "run", {
+        method: "POST",
+        body: JSON.stringify({ command, secretKeys }),
+      }),
+    );
+  for (const keys of [undefined, [], Array(40).fill("R19_DEPLOY")]) {
+    const res = await run(keys);
+    expect(res.status).toBe(201);
+    const text = await res.text();
+    expect(text.includes(value)).toBe(false);
+    const stream = () => app.fetch(new Request(base + "stream?runId=" + JSON.parse(text).runId));
+    for (let i = 0; i < 2; i++) {
+      const events = await readSseEvents(await stream());
+      const output = events.map((e) => ("text" in e ? e.text : "")).join("");
+      expect(output.includes(value)).toBe(false);
+      expect(output).toContain(keys?.length ? digest : "absent");
+      expect(events.at(-1)).toMatchObject({ type: "exit", exitCode: 0 });
+    }
+  }
+  expect((await (await app.fetch(new Request(base + "list"))).text()).includes(value)).toBe(false);
+  for (const keys of [["UNKNOWN"], ["PATH"], ["bad"], [null], null, "R19_DEPLOY"]) {
+    expect((await run(keys)).status).toBe(400);
+  }
+  const keys = Array.from({ length: 33 }, (_, i) => "R19_KEY_" + i);
+  for (const name of keys) {
+    const res = await app.fetch(
+      new Request("http://localhost/api/settings/secrets/" + name, {
+        method: "PUT",
+        body: JSON.stringify({ value }),
+      }),
+    );
+    expect(res.status).toBe(200);
+  }
+  expect((await run(keys)).status).toBe(400);
+  const ctx = { sessionId: "s", cwd, signal: new AbortController().signal };
+  const tool = (args: Record<string, unknown>) => app.kernel.callTool("workspace_run_command", args, ctx);
+  expect((await tool({ command })).output).toContain("absent");
+  expect((await tool({ command, secretKeys: ["R19_DEPLOY"] })).isError).toBe(true);
+  await app.kernel.unmountPlugin("core:settings");
+  expect((await run(["R19_DEPLOY"])).status).toBe(503);
+});
+
+test("runner strips startup credentials from terminal and tool child environments", async () => {
+  const cwd = await makeTempDir("videcy-runner-env-");
+  const pluginsDir = await makeTempDir("videcy-runner-env-plugins-");
+  const names = [
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "VIDECY_INSTANCE_TOKEN",
+  ];
+  await Bun.write(
+    join(cwd, "env-check.ts"),
+    `
+    const names = ${JSON.stringify(names)};
+    console.log(names.some(name => name in process.env) ? "inherited" : "clean");
+  `,
+  );
+  // Bun.spawn without env inherits the startup environment, not later process.env assignments.
+  const fixture = `
+    import { createVidecyApp } from "./src/server/app";
+    import runner from "./plugins/workspace-runner";
+    const cwd = ${JSON.stringify(cwd)};
+    const command = "bun env-check.ts";
+    const app = await createVidecyApp({cwd, pluginsDir:${JSON.stringify(pluginsDir)}, dbPath:":memory:", watchPlugins:false});
+    try {
+      await app.kernel.mountPlugin(runner, undefined, {config:{enableTool:true, toolAllowedPrefixes:[command]}});
+      const base = "http://localhost/api/ext/workspace-runner/";
+      const response = await app.fetch(new Request(base+"run", {method:"POST", body:JSON.stringify({command})}));
+      const stream = await app.fetch(new Request(base+"stream?runId="+(await response.json()).runId));
+      const tool = await app.kernel.callTool("workspace_run_command", {command}, {
+        sessionId:"s", cwd, signal:new AbortController().signal,
+      });
+      console.log(JSON.stringify([await stream.text(),JSON.parse(tool.output).output]));
+    } finally { await app.close(); }
+  `;
+  const proc = Bun.spawn([process.execPath, "-e", fixture], {
+    env: { ...process.env, ...Object.fromEntries(names.map((name) => [name, crypto.randomUUID()])) },
+    stdout: "pipe",
+  });
+  const output = await new Response(proc.stdout).text();
+  expect(await proc.exited).toBe(0);
+  const [terminal, tool] = JSON.parse(output);
+  expect(terminal).toContain("clean");
+  expect(tool.trim()).toBe("clean");
+});
+
+test("runner redacts across stdout and stderr in live and replay order", async () => {
+  const cwd = await makeTempDir("videcy-runner-streams-");
+  const app = await createTestApp(cwd);
+  const value = crypto.randomUUID();
+  await Bun.write(
+    join(cwd, "mixed.ts"),
+    `
+    const {writeSync} = require("node:fs");
+    const value = process.env.R19_MIXED;
+    writeSync(1, "before " + value.slice(0, 12));
+    await Bun.sleep(50);
+    writeSync(2, value.slice(12) + " after");
+  `,
+  );
+  const put = await app.fetch(
+    new Request("http://localhost/api/settings/secrets/R19_MIXED", {
+      method: "PUT",
+      body: JSON.stringify({ value }),
+    }),
+  );
+  expect(put.status).toBe(200);
+  const base = "http://localhost/api/ext/workspace-runner/";
+  const res = await app.fetch(
+    new Request(base + "run", {
+      method: "POST",
+      body: JSON.stringify({ command: "bun mixed.ts", secretKeys: ["R19_MIXED"] }),
+    }),
+  );
+  expect(res.status).toBe(201);
+  const { runId } = await res.json();
+  for (let i = 0; i < 2; i++) {
+    const events = await readSseEvents(await app.fetch(new Request(base + "stream?runId=" + runId)));
+    const text = events.map((e) => ("text" in e ? e.text : "")).join("");
+    expect(text.includes(value.slice(0, 12))).toBe(false);
+    expect(text.includes(value.slice(12))).toBe(false);
+    expect(text).toBe("before [REDACTED] after");
+    expect(events.some((e) => e.type === "stderr" && e.text.includes(" after"))).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: "exit", exitCode: 0 });
+  }
+});
+
+test("runner never reconstructs a secret from an interleaved preview URL or replay", async () => {
+  const cwd = await makeTempDir("videcy-runner-preview-");
+  const app = await createTestApp(cwd);
+  const value = crypto.randomUUID();
+  await Bun.write(
+    join(cwd, "interleaved.ts"),
+    `
+    const {writeSync} = require("node:fs");
+    const key = process.env.R19_PREVIEW;
+    writeSync(1, "http://localhost:4501/token/" + key.slice(0, 12));
+    await Bun.sleep(45);
+    writeSync(2, "warning\\n");
+    await Bun.sleep(45);
+    writeSync(1, key.slice(12) + "\\nhttp://localhost:4502/ok\\n");
+    await Bun.sleep(45);
+    writeSync(2, "diagnostic " + key.slice(0, 17));
+    await Bun.sleep(45);
+    writeSync(1, "notice\\n");
+    await Bun.sleep(45);
+    writeSync(2, key.slice(17) + "\\n");
+  `,
+  );
+  const base = "http://localhost/api/ext/workspace-runner/";
+  for (const [name, secret] of [
+    ["R19_PREVIEW", value],
+    ["R19_NORMALIZED", "127.0.0.1:4503"],
+  ]) {
+    const put = await app.fetch(
+      new Request("http://localhost/api/settings/secrets/" + name, {
+        method: "PUT",
+        body: JSON.stringify({ value: secret }),
+      }),
+    );
+    expect(put.status).toBe(200);
+  }
+  const res = await app.fetch(
+    new Request(base + "run", {
+      method: "POST",
+      body: JSON.stringify({
+        command: "bun interleaved.ts && echo http://0.0.0.0:4503/demo",
+        secretKeys: ["R19_PREVIEW", "R19_NORMALIZED"],
+      }),
+    }),
+  );
+  expect(res.status).toBe(201);
+  const { runId } = await res.json();
+  for (let i = 0; i < 2; i++) {
+    const events = await readSseEvents(await app.fetch(new Request(base + "stream?runId=" + runId)));
+    const list = await (await app.fetch(new Request(base + "list"))).text();
+    for (const serialized of [JSON.stringify(events), list]) {
+      expect(serialized.includes(value)).toBe(false);
+      expect(serialized.includes("127.0.0.1:4503")).toBe(false);
+    }
+    for (const stream of ["stdout", "stderr"]) {
+      const text = events.map((e) => (e.type === stream && "text" in e ? e.text : "")).join("");
+      expect(text.includes(value)).toBe(false);
+      expect(text).toContain("[REDACTED]");
+    }
+    expect(events.some((e) => e.type === "preview_url" && e.url === "http://localhost:4502/ok")).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: "exit", exitCode: 0 });
+  }
+});
+
+test("runner filters registered names from the parent env unless the stored value is explicitly requested", async () => {
+  const cwd = await makeTempDir("videcy-runner-shadow-");
+  const command = "bun shadow.ts";
+  const app = await createTestApp(cwd, { enableTool: true, toolAllowedPrefixes: [command] });
+  const stored = crypto.randomUUID();
+  const digest = new Bun.CryptoHasher("sha256").update(stored).digest("hex");
+  await Bun.write(
+    join(cwd, "shadow.ts"),
+    `
+    const value = process.env.R19_SHADOW;
+    console.log(!value ? "absent" : new Bun.CryptoHasher("sha256").update(value).digest("hex"));
+  `,
+  );
+  const put = await app.fetch(
+    new Request("http://localhost/api/settings/secrets/R19_SHADOW", {
+      method: "PUT",
+      body: JSON.stringify({ value: stored }),
+    }),
+  );
+  expect(put.status).toBe(200);
+  const prior = process.env.R19_SHADOW;
+  process.env.R19_SHADOW = crypto.randomUUID();
+  try {
+    const base = "http://localhost/api/ext/workspace-runner/";
+    for (const secretKeys of [undefined, [], ["R19_SHADOW"]]) {
+      const response = await app.fetch(
+        new Request(base + "run", { method: "POST", body: JSON.stringify({ command, secretKeys }) }),
+      );
+      expect(response.status).toBe(201);
+      const events = await readSseEvents(
+        await app.fetch(new Request(base + "stream?runId=" + (await response.json()).runId)),
+      );
+      const text = events
+        .map((e) => ("text" in e ? e.text : ""))
+        .join("")
+        .trim();
+      expect(text).toBe(secretKeys?.length ? digest : "absent");
+    }
+    const result = await app.kernel.callTool(
+      "workspace_run_command",
+      { command },
+      {
+        sessionId: "s",
+        cwd,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(JSON.parse(result.output).output.trim()).toBe("absent");
+  } finally {
+    if (prior === undefined) delete process.env.R19_SHADOW;
+    else process.env.R19_SHADOW = prior;
+  }
+});
+
+test("runner redacts unrequested stored secrets from commands, output, preview URLs and tool results", async () => {
+  const cwd = await makeTempDir("videcy-runner-unrequested-");
+  const command = "bun report.ts";
+  const app = await createTestApp(cwd, { enableTool: true, toolAllowedPrefixes: [command] });
+  const value = crypto.randomUUID();
+  const base = "http://localhost/api/ext/workspace-runner/";
+  for (const [name, stored] of [
+    ["R19_HIDDEN", value],
+    ["R19_HOST", "127.0.0.1:4505"],
+    ["R19_SELECTED", crypto.randomUUID()],
+  ]) {
+    const put = await app.fetch(
+      new Request("http://localhost/api/settings/secrets/" + name, {
+        method: "PUT",
+        body: JSON.stringify({ value: stored }),
+      }),
+    );
+    expect(put.status).toBe(200);
+    expect((await put.text()).includes(stored)).toBe(false);
+  }
+  await Bun.write(
+    join(cwd, "report.ts"),
+    `
+    const { writeSync } = require("node:fs");
+    if (process.env.R19_HIDDEN || process.env.R19_HOST) throw Error("unexpected injection");
+    console.log(process.env.R19_SELECTED ? "selected" : "none");
+    const value = ${JSON.stringify(value)};
+    writeSync(1, "http://localhost:4504/" + value.slice(0, 8));
+    await Bun.sleep(35);
+    writeSync(1, value.slice(8) + "\\nhttp://0.0.0.0:4505/demo\\n");
+    writeSync(2, "err " + value + "\\n");
+  `,
+  );
+  function check(text: string) {
+    expect(text.includes(value)).toBe(false);
+    expect(text.includes("127.0.0.1:4505")).toBe(false);
+  }
+  for (const secretKeys of [undefined, ["R19_SELECTED"]]) {
+    const result = await app.fetch(
+      new Request(base + "run", {
+        method: "POST",
+        body: JSON.stringify({ command: command + " " + value, secretKeys }),
+      }),
+    );
+    expect(result.status).toBe(201);
+    const summary = await result.text();
+    check(summary);
+    for (let i = 0; i < 2; i++) {
+      const events = await readSseEvents(
+        await app.fetch(new Request(base + "stream?runId=" + JSON.parse(summary).runId)),
+      );
+      check(JSON.stringify(events));
+      const text = events.map((e) => ("text" in e ? e.text : "")).join("");
+      check(text);
+      expect(text).toContain(secretKeys ? "selected" : "none");
+      expect(text).toContain("[REDACTED]");
+      expect(events.at(-1)).toMatchObject({ type: "exit", exitCode: 0 });
+    }
+    check(await (await app.fetch(new Request(base + "list"))).text());
+  }
+  const tool = await app.kernel.callTool(
+    "workspace_run_command",
+    { command },
+    {
+      sessionId: "s",
+      cwd,
+      signal: new AbortController().signal,
+    },
+  );
+  check(tool.output);
+  expect(JSON.parse(tool.output).output).toContain("none");
+  expect(JSON.parse(tool.output).output).toContain("[REDACTED]");
 });

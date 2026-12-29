@@ -1,8 +1,10 @@
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createStreamRedactor } from "../src/core/redaction";
 import { isPathInside, isWindows, terminateProcessTree } from "../src/core/process";
 import type {
   PluginRouteContext,
+  SecretsService,
   ToolExecutionResult,
   VidecyPlugin,
 } from "../src/core/types";
@@ -83,6 +85,11 @@ interface InternalRun {
   forceKillTimer?: ReturnType<typeof setTimeout>;
   done: Promise<void>;
 }
+
+const PRIVATE_ENV_KEYS = new Set([
+  "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+  "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "VIDECY_INSTANCE_TOKEN",
+]);
 
 const DEFAULT_TOOL_PREFIXES = [
   "bun test",
@@ -383,13 +390,14 @@ const workspaceRunnerPlugin: VidecyPlugin = {
       broadcast(run, { type: stream, text, ts });
     }
 
-    function recordPreviewUrls(run: InternalRun, candidateText: string): void {
+    function recordPreviewUrls(run: InternalRun, candidateText: string, secrets: readonly string[]): void {
       if (run.previewUrls.length >= MAX_PREVIEW_URLS) return;
       const urls = extractPreviewUrls(candidateText);
       const ts = Date.now();
       for (const url of urls) {
         if (run.previewUrls.length >= MAX_PREVIEW_URLS) break;
-        if (run.previewUrlSet.has(url)) continue;
+        // Normalization can itself introduce a secret (e.g. 0.0.0.0 -> 127.0.0.1).
+        if (run.previewUrlSet.has(url) || secrets.some(value => url.includes(value))) continue;
         run.previewUrlSet.add(url);
         run.previewUrls.push(url);
         broadcast(run, { type: "preview_url", url, ts });
@@ -437,6 +445,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
     function startCommand(opts: {
       command: string;
       argv?: string[];
+      injectedEnv?: Record<string, string>;
       cwd: string;
       sessionId?: string;
       timeoutMs: number;
@@ -445,11 +454,26 @@ const workspaceRunnerPlugin: VidecyPlugin = {
       const startedAt = Date.now();
       const doneDeferred = Promise.withResolvers<void>();
 
+      const privateNames = new Set(PRIVATE_ENV_KEYS);
+      const secrets = ctx.kernel.getService<SecretsService>("secrets");
+      if (secrets) {
+        for (const { key } of secrets.listKeys()) privateNames.add(key);
+      }
+      const env = { ...process.env };
+      for (const name of Object.keys(env)) {
+        if (privateNames.has(name.toUpperCase())) delete env[name];
+      }
+      // Filter all stored values, even when the process receives no secrets.
+      const values = [...new Set(secrets?.getRedactionValues() ?? [])].sort((a, b) => b.length - a.length);
+      const redact = (text: string) => {
+        for (const value of values) text = text.replaceAll(value, "•");
+        return text;
+      };
       const run: InternalRun = {
         runId,
         sessionId: opts.sessionId,
         cwd: opts.cwd,
-        command: opts.command,
+        command: redact(opts.command),
         status: "running",
         exitCode: null,
         startedAt,
@@ -470,6 +494,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
       try {
         proc = Bun.spawn(cmd, {
           cwd: opts.cwd,
+          env: { ...env, ...opts.injectedEnv },
           stdout: "pipe",
           stderr: "pipe",
           stdin: "ignore",
@@ -477,7 +502,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        appendChunk(run, "stderr", msg + "\n");
+        appendChunk(run, "stderr", redact(msg) + "\n");
         run.status = "error";
         run.finishedAt = Date.now();
         run.durationMs = run.finishedAt - run.startedAt;
@@ -501,6 +526,35 @@ const workspaceRunnerPlugin: VidecyPlugin = {
         killRun(run, false, "timed_out");
       }, opts.timeoutMs);
 
+      const lines = { stdout: "", stderr: "" };
+      // Final check in the merged order seen by subscribers and replay.
+      const output = createStreamRedactor(values, (kind: keyof typeof lines, text) => {
+        appendChunk(run, kind, text);
+        let pendingLine = lines[kind] + text;
+        const lastNl = pendingLine.lastIndexOf("\n");
+        if (lastNl >= 0) {
+          recordPreviewUrls(run, pendingLine.slice(0, lastNl + 1), values);
+          pendingLine = pendingLine.slice(lastNl + 1);
+        }
+        if (pendingLine.length > MAX_PENDING_LINE_LEN) {
+          const lastWs = pendingLine.lastIndexOf(" ");
+          const cut = lastWs > 0 ? lastWs : pendingLine.length - 256;
+          recordPreviewUrls(run, pendingLine.slice(0, cut), values);
+          pendingLine = pendingLine.slice(cut);
+        }
+        lines[kind] = pendingLine;
+      });
+
+      const channels = {
+        stdout: createStreamRedactor(values, output.write),
+        stderr: createStreamRedactor(values, output.write),
+      };
+      // Protect the original read order too: a channel may hold a partial
+      // match while the other channel receives the rest of that secret.
+      const incoming = createStreamRedactor(values, (kind: keyof typeof lines, text) => {
+        channels[kind].write(kind, text);
+      });
+
       const pumpStream = async (
         stream: ReadableStream<Uint8Array> | number | undefined,
         kind: "stdout" | "stderr",
@@ -508,39 +562,13 @@ const workspaceRunnerPlugin: VidecyPlugin = {
         if (!stream || typeof stream === "number") return;
         const reader = stream.getReader();
         const decoder = new TextDecoder();
-        let pendingLine = "";
         try {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            const text = decoder.decode(value, { stream: true });
-            if (text) {
-              appendChunk(run, kind, text);
-              pendingLine += text;
-              const lastNl = pendingLine.lastIndexOf("\n");
-              if (lastNl >= 0) {
-                recordPreviewUrls(run, pendingLine.slice(0, lastNl + 1));
-                pendingLine = pendingLine.slice(lastNl + 1);
-              }
-              if (pendingLine.length > MAX_PENDING_LINE_LEN) {
-                const lastWs = pendingLine.lastIndexOf(" ");
-                const cut = lastWs > 0 ? lastWs : pendingLine.length - 256;
-                recordPreviewUrls(run, pendingLine.slice(0, cut));
-                pendingLine = pendingLine.slice(cut);
-              }
-            }
+            incoming.write(kind, decoder.decode(value, { stream: true }));
           }
-          const rest = decoder.decode();
-          if (rest) {
-            appendChunk(run, kind, rest);
-            pendingLine += rest;
-          }
-          if (pendingLine) {
-            recordPreviewUrls(run, pendingLine);
-          }
-        } catch {
-          // Stream closed when process terminated
+          incoming.write(kind, decoder.decode());
         } finally {
           reader.releaseLock();
         }
@@ -549,12 +577,18 @@ const workspaceRunnerPlugin: VidecyPlugin = {
       void (async () => {
         let exitCode: number | null = null;
         try {
-          const [, , code] = await Promise.all([
+          const results = await Promise.allSettled([
             pumpStream(proc.stdout, "stdout"),
             pumpStream(proc.stderr, "stderr"),
             proc.exited,
           ]);
-          exitCode = code;
+          incoming.flush();
+          channels.stdout.flush();
+          channels.stderr.flush();
+          output.flush();
+          for (const line of Object.values(lines)) if (line) recordPreviewUrls(run, line, values);
+          if (results[2].status === "fulfilled") exitCode = results[2].value;
+          if (results.some(r => r.status === "rejected") && !run.pendingStatus) run.pendingStatus = "error";
         } catch {
           if (!run.pendingStatus) run.pendingStatus = "error";
         } finally {
@@ -631,6 +665,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
           sessionId?: unknown;
           cwd?: unknown;
           timeoutMs?: unknown;
+          secretKeys?: unknown;
         }>(routeCtx.req);
         if (!body) return json({ error: "Invalid JSON body" }, 400);
 
@@ -664,8 +699,24 @@ const workspaceRunnerPlugin: VidecyPlugin = {
             ? clampInt(body.timeoutMs, defaultTimeoutMs, 1_000, maxTimeoutMs)
             : defaultTimeoutMs;
 
+        let injectedEnv: Record<string, string> | undefined;
+        if (body.secretKeys !== undefined) {
+          if (!Array.isArray(body.secretKeys) || !body.secretKeys.every(k => typeof k === "string")) {
+            return json({ error: "secretKeys must be a string array" }, 400);
+          }
+          const keys = [...new Set(body.secretKeys)];
+          if (keys.length > 32) return json({ error: "At most 32 distinct secrets allowed" }, 400);
+          if (keys.length) {
+            const secrets = routeCtx.kernel.getService<SecretsService>("secrets");
+            if (!secrets) return json({ error: "Secrets service unavailable" }, 503);
+            const known = new Set(secrets.listKeys().map(item => item.key));
+            if (!keys.every(key => known.has(key))) return json({ error: "Invalid or missing secret" }, 400);
+            injectedEnv = secrets.resolveEnv(keys);
+          }
+        }
         const run = startCommand({
           command,
+          injectedEnv,
           cwd: ws.realRoot,
           sessionId: ws.sessionId,
           timeoutMs,
@@ -871,6 +922,7 @@ const workspaceRunnerPlugin: VidecyPlugin = {
           if (disposed) {
             return { output: "workspace-runner is shutting down", isError: true };
           }
+          if ("secretKeys" in args) return { output: "secretKeys is not allowed in tool mode", isError: true };
           const command = typeof args.command === "string" ? args.command.trim() : "";
           if (!command || command.includes("\0") || command.length > MAX_COMMAND_LEN) {
             return { output: "Invalid command", isError: true };

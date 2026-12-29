@@ -572,6 +572,10 @@ export class SessionStore {
     return row ? (JSON.parse(row.value_json) as T) : null;
   }
 
+  deleteSetting(key: string): boolean {
+    return this.db.query("DELETE FROM kv_settings WHERE key = ?").run(key).changes > 0;
+  }
+
   setSettings(settings: Record<string, unknown>): void {
     this.db.transaction(() => {
       for (const [key, value] of Object.entries(settings)) this.setSetting(key, value);
