@@ -44,6 +44,7 @@ export interface VidecyAppOptions {
   ownPort?: number;
   cwd: string;
   pluginsDir: string;
+  userPluginsDir?: string;
   dbPath: string;
   staticDir?: string;
   watchPlugins?: boolean;
@@ -217,7 +218,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       });
     },
   });
-  const pluginHost = new PluginHost(kernel, options.pluginsDir, store);
+  const resolvedUserPluginsDir =
+    options.userPluginsDir ??
+    (options.dbPath && options.dbPath !== ":memory:" ? join(dirname(resolve(options.dbPath)), "user-plugins") : undefined);
+  const pluginHost = new PluginHost(kernel, options.pluginsDir, store, resolvedUserPluginsDir);
   async function runUtilityTurn(
     spec: string,
     session: Pick<SessionRecord, "backendId" | "model" | "cwd">,
@@ -491,10 +495,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         get pluginsDir() {
           return pluginHost.pluginsDir;
         },
+        get userPluginsDir() {
+          return pluginHost.userPluginsDir;
+        },
         listPluginFiles: () => pluginHost.listPluginFiles(),
         readPluginSource: (filename) => pluginHost.readPluginSource(filename),
         verifyPluginSource: (filename, source, opts) => pluginHost.verifyPluginSource(filename, source, opts),
         saveAndReloadPlugin: (filename, source, opts) => pluginHost.saveAndReloadPlugin(filename, source, opts),
+        listDirectoryPlugins: () => pluginHost.listDirectoryPlugins(),
+        readDirectoryPlugin: (slug) => pluginHost.readDirectoryPlugin(slug),
+        verifyDirectoryPlugin: (slug, manifest, files, opts) =>
+          pluginHost.verifyDirectoryPlugin(slug, manifest, files, opts),
+        saveDirectoryPlugin: (slug, manifest, files, opts) =>
+          pluginHost.saveDirectoryPlugin(slug, manifest, files, opts),
+        deleteDirectoryPlugin: (slug) => pluginHost.deleteDirectoryPlugin(slug),
       });
     },
   });

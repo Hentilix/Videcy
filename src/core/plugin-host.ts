@@ -1,9 +1,15 @@
 import { lstatSync, watch, type FSWatcher } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { PluginStatus, PluginVerifyResult, VidecyPlugin } from "./types";
+import type {
+  DirectoryPluginEntry,
+  DirectoryPluginManifest,
+  PluginStatus,
+  PluginVerifyResult,
+  VidecyPlugin,
+} from "./types";
 import type { SessionStore } from "./store";
 import { PluginScope, toSafeError, VidecyKernel } from "./kernel";
 import { isPathInside } from "./process";
@@ -34,6 +40,221 @@ export const BUILTIN_PLUGIN_FILES = new Set([
 ]);
 
 const VALID_EXTS = new Set([".ts", ".js", ".mts", ".mjs"]);
+const PROMPT_EXTS = new Set([".md", ".txt"]);
+const DIR_SLUG_RE = /^[a-z0-9][a-z0-9-_]{0,60}$/;
+const RUNTIME_TOKEN_RE = /^[a-zA-Z0-9._/@:+-]+$/;
+const DEFAULT_SCRIPT_RUNTIMES: Record<string, string[]> = {
+  ".py": ["python3"],
+  ".sh": ["bash"],
+  ".ps1": ["pwsh", "-File"],
+  ".rb": ["ruby"],
+  ".pl": ["perl"],
+};
+
+function sanitizeToolName(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 60);
+  return cleaned && /^[a-z]/.test(cleaned) ? cleaned : `plugin_${cleaned || "tool"}`;
+}
+
+function validateSafeRelPath(relPath: string, label: string): string {
+  if (typeof relPath !== "string" || !relPath.trim() || relPath.includes("\0") || isAbsolute(relPath)) {
+    throw new Error(`Invalid ${label}: "${String(relPath)}"`);
+  }
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const parts = normalized.split("/");
+  if (parts.some(p => !p || p === "." || p === ".." || p === ".git" || p === "node_modules")) {
+    throw new Error(`Unsafe ${label}: "${relPath}"`);
+  }
+  return normalized;
+}
+
+function validateDirectoryManifest(raw: unknown): DirectoryPluginManifest {
+  if (!isObject(raw)) throw new Error("manifest.json must be a JSON object");
+  if (!localName(raw.name)) throw new Error('manifest.name must be a non-empty string without "core:" prefix');
+  const entry = validateSafeRelPath(String(raw.entry ?? ""), "manifest.entry");
+  const scope = raw.scope === undefined ? "on-demand" : raw.scope;
+  if (scope !== "on-demand" && scope !== "mode") {
+    throw new Error('manifest.scope must be "on-demand" or "mode"');
+  }
+  if (raw.description !== undefined && typeof raw.description !== "string") {
+    throw new Error("manifest.description must be a string");
+  }
+  if (raw.runtime !== undefined && (typeof raw.runtime !== "string" || !raw.runtime.trim())) {
+    throw new Error("manifest.runtime must be a non-empty string");
+  }
+  if (raw.timeoutMs !== undefined && (typeof raw.timeoutMs !== "number" || !Number.isFinite(raw.timeoutMs))) {
+    throw new Error("manifest.timeoutMs must be a finite number");
+  }
+  if (raw.parameters !== undefined && (!isObject(raw.parameters) || !isJson(raw.parameters))) {
+    throw new Error("manifest.parameters must be a JSON object");
+  }
+  return {
+    name: raw.name,
+    description: raw.description as string | undefined,
+    scope,
+    entry,
+    language: typeof raw.language === "string" ? raw.language : undefined,
+    runtime: raw.runtime as string | undefined,
+    timeoutMs: raw.timeoutMs as number | undefined,
+    toolName: typeof raw.toolName === "string" ? raw.toolName : undefined,
+    parameters: raw.parameters as Record<string, unknown> | undefined,
+    mode: isObject(raw.mode)
+      ? {
+          id: typeof raw.mode.id === "string" ? raw.mode.id : undefined,
+          name: typeof raw.mode.name === "string" ? raw.mode.name : undefined,
+          description: typeof raw.mode.description === "string" ? raw.mode.description : undefined,
+          goodAt: typeof raw.mode.goodAt === "string" ? raw.mode.goodAt : undefined,
+        }
+      : undefined,
+  };
+}
+
+function resolveScriptRuntime(entry: string, runtimeOverride?: string): string[] {
+  if (runtimeOverride) {
+    const tokens = runtimeOverride.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length || !tokens.every(t => RUNTIME_TOKEN_RE.test(t))) {
+      throw new Error(`Invalid manifest.runtime "${runtimeOverride}"`);
+    }
+    return tokens;
+  }
+  const ext = extname(entry).toLowerCase();
+  return DEFAULT_SCRIPT_RUNTIMES[ext] ? [...DEFAULT_SCRIPT_RUNTIMES[ext]] : [];
+}
+
+function buildPromptPlugin(slug: string, manifest: DirectoryPluginManifest, content: string): VidecyPlugin {
+  if (!content.trim()) throw new Error(`Prompt entry "${manifest.entry}" is empty`);
+  const description = manifest.description ?? `Prompt plugin (${slug})`;
+  return {
+    name: manifest.name,
+    description,
+    setup(ctx) {
+      if (manifest.scope === "mode") {
+        ctx.registerPreset({
+          id: manifest.mode?.id?.trim() || slug,
+          name: manifest.mode?.name?.trim() || manifest.name.replace(/^user:/, ""),
+          description: manifest.mode?.description ?? description,
+          goodAt: manifest.mode?.goodAt,
+          instructions: content,
+        });
+        return;
+      }
+      ctx.registerTool({
+        name: sanitizeToolName(manifest.toolName || `use_${slug}`),
+        description,
+        parameters: manifest.parameters ?? {
+          type: "object",
+          properties: {
+            context: { type: "string", description: "Optional task context" },
+          },
+        },
+        execute() {
+          return { output: content };
+        },
+      });
+    },
+  };
+}
+
+function buildScriptPlugin(
+  slug: string,
+  pluginDir: string,
+  entryPath: string,
+  manifest: DirectoryPluginManifest,
+  runtimeCmd: string[],
+): VidecyPlugin {
+  const description = manifest.description ?? `Script plugin (${slug})`;
+  const timeoutMs = Math.max(500, Math.min(60_000, Math.floor(manifest.timeoutMs ?? 15_000)));
+  const toolName = sanitizeToolName(manifest.toolName || slug);
+  return {
+    name: manifest.name,
+    description,
+    setup(ctx) {
+      ctx.registerTool({
+        name: toolName,
+        description,
+        parameters: manifest.parameters ?? {
+          type: "object",
+          properties: {
+            input: { type: "string", description: "Input text or JSON payload" },
+          },
+        },
+        async execute(args, execCtx) {
+          const dataDir = join(pluginDir, ".data");
+          await mkdir(dataDir, { recursive: true });
+          const cmd = runtimeCmd.length ? [...runtimeCmd, entryPath] : [entryPath];
+          const payload = JSON.stringify({
+            args: args ?? {},
+            pluginDir,
+            dataDir,
+            sessionId: execCtx.sessionId,
+            cwd: execCtx.cwd,
+          });
+          const proc = Bun.spawn(cmd, {
+            cwd: pluginDir,
+            stdin: new Blob([payload]),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          let timedOut = false;
+          const timer = setTimeout(() => {
+            timedOut = true;
+            try { proc.kill(); } catch {}
+          }, timeoutMs);
+          const onAbort = () => {
+            try { proc.kill(); } catch {}
+          };
+          execCtx.signal?.addEventListener("abort", onAbort, { once: true });
+          try {
+            const [stdout, stderr, exitCode] = await Promise.all([
+              new Response(proc.stdout).text(),
+              new Response(proc.stderr).text(),
+              proc.exited,
+            ]);
+            if (timedOut) {
+              return { output: `Script plugin "${manifest.name}" timed out after ${timeoutMs}ms`, isError: true };
+            }
+            if (exitCode !== 0) {
+              return { output: (stderr || stdout || `Exited with code ${exitCode}`).trim(), isError: true };
+            }
+            const trimmed = stdout.trim();
+            if (trimmed.startsWith("{")) {
+              try {
+                const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+                if (isObject(parsed) && "output" in parsed) {
+                  return {
+                    output: typeof parsed.output === "string" ? parsed.output : JSON.stringify(parsed.output),
+                    isError: Boolean(parsed.isError),
+                  };
+                }
+              } catch {}
+            }
+            return { output: stdout.trimEnd() };
+          } finally {
+            clearTimeout(timer);
+            execCtx.signal?.removeEventListener("abort", onAbort);
+          }
+        },
+      });
+    },
+  };
+}
+
+async function listRelativeFiles(dir: string, prefix = ""): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const out: string[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...(await listRelativeFiles(join(dir, entry.name), rel)));
+    else if (entry.isFile()) out.push(rel);
+  }
+  return out;
+}
 
 export class PluginHostError extends Error {
   constructor(public readonly status: 400 | 403 | 404 | 503, message: string) {
@@ -208,11 +429,15 @@ export class PluginHost {
   private readonly conflicts = new Map<string, string>();
   private readonly savedSources = new Map<string, string>();
 
+  public readonly userPluginsDir: string;
+
   constructor(
     private readonly kernel: VidecyKernel,
     public readonly pluginsDir: string,
     private readonly store?: SessionStore,
+    userPluginsDir?: string,
   ) {
+    this.userPluginsDir = userPluginsDir ? resolve(userPluginsDir) : resolve(pluginsDir);
     if (!store) return;
     const enabled = readSetting(store, "plugins:enabled");
     if (Array.isArray(enabled)) for (const name of enabled) if (localName(name)) this.enabledOverrides.add(name);
@@ -336,15 +561,37 @@ export class PluginHost {
 
   private async initialize(enableWatch: boolean): Promise<PluginStatus[]> {
     await mkdir(this.pluginsDir, { recursive: true });
+    if (this.userPluginsDir !== resolve(this.pluginsDir)) {
+      await mkdir(this.userPluginsDir, { recursive: true });
+    }
     const entries = await readdir(this.pluginsDir, { withFileTypes: true });
     const statuses: PluginStatus[] = [];
     const paths = new Map<VidecyPlugin, string>();
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || !this.isPluginFile(entry.name)) continue;
-      const path = resolve(this.pluginsDir, entry.name);
-      const result = await this.importFile(path);
-      if ("setup" in result) paths.set(result, path);
-      else statuses.push(result);
+      if (entry.isFile() && this.isPluginFile(entry.name)) {
+        const path = resolve(this.pluginsDir, entry.name);
+        const result = await this.importFile(path);
+        if ("setup" in result) paths.set(result, path);
+        else statuses.push(result);
+      } else if (entry.isDirectory() && DIR_SLUG_RE.test(entry.name)) {
+        const manifestPath = resolve(this.pluginsDir, entry.name, "manifest.json");
+        if (await Bun.file(manifestPath).exists()) {
+          const result = await this.importDirectory(resolve(this.pluginsDir, entry.name));
+          if ("setup" in result) paths.set(result, manifestPath);
+          else statuses.push(result);
+        }
+      }
+    }
+    if (this.userPluginsDir !== resolve(this.pluginsDir)) {
+      const userEntries = await readdir(this.userPluginsDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of userEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory() || !DIR_SLUG_RE.test(entry.name)) continue;
+        const manifestPath = resolve(this.userPluginsDir, entry.name, "manifest.json");
+        if (!(await Bun.file(manifestPath).exists())) continue;
+        const result = await this.importDirectory(resolve(this.userPluginsDir, entry.name));
+        if ("setup" in result) paths.set(result, manifestPath);
+        else statuses.push(result);
+      }
     }
 
     const enabled: VidecyPlugin[] = [];
@@ -437,7 +684,9 @@ export class PluginHost {
 
   private async reload(fullPath: string): Promise<PluginStatus> {
     const absPath = resolve(fullPath);
-    const result = await this.importFile(absPath);
+    const result = basename(absPath) === "manifest.json"
+      ? await this.importDirectory(dirname(absPath))
+      : await this.importFile(absPath);
     return "setup" in result ? this.mount(result, absPath) : result;
   }
 
@@ -465,6 +714,77 @@ export class PluginHost {
       return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled);
     }
     return status;
+  }
+
+  private async importDirectory(pluginDir: string): Promise<VidecyPlugin | PluginStatus> {
+    const absDir = resolve(pluginDir);
+    const slug = basename(absDir);
+    const manifestPath = join(absDir, "manifest.json");
+    const prevName = this.fileToPluginName.get(manifestPath);
+    this.conflicts.delete(manifestPath);
+    let declaredName: string | undefined;
+    try {
+      const raw = JSON.parse(await readFile(manifestPath, "utf8")) as unknown;
+      const manifest = validateDirectoryManifest(raw);
+      declaredName = manifest.name;
+      const entryPath = resolve(absDir, manifest.entry);
+      if (!isPathInside(absDir, entryPath)) {
+        throw new Error(`Entry "${manifest.entry}" escapes plugin directory "${slug}"`);
+      }
+      if (!(await Bun.file(entryPath).exists())) {
+        throw new Error(`Entry file "${manifest.entry}" not found in "${slug}"`);
+      }
+      const ext = extname(entryPath).toLowerCase();
+      let plugin: VidecyPlugin;
+      if (PROMPT_EXTS.has(ext) && !manifest.runtime) {
+        const content = await readFile(entryPath, "utf8");
+        plugin = buildPromptPlugin(slug, manifest, content);
+      } else if (VALID_EXTS.has(ext) && !manifest.runtime) {
+        const specifier = `${pathToFileURL(entryPath).href}?v=${++this.reloadSeq}-${Date.now()}`;
+        const mod = (await import(specifier)) as { default?: VidecyPlugin };
+        const loaded = mod.default;
+        if (!loaded || !localName(loaded.name)) {
+          throw new Error(`Invalid local plugin export in "${slug}/${manifest.entry}"`);
+        }
+        if (loaded.name !== manifest.name) {
+          throw new Error(`Plugin name mismatch: manifest has "${manifest.name}", entry exports "${loaded.name}"`);
+        }
+        plugin = loaded;
+      } else {
+        const runtimeCmd = resolveScriptRuntime(manifest.entry, manifest.runtime);
+        if (runtimeCmd.length && !Bun.which(runtimeCmd[0])) {
+          throw new Error(`Runtime "${runtimeCmd[0]}" not found in PATH for plugin "${manifest.name}"`);
+        }
+        plugin = buildScriptPlugin(slug, absDir, entryPath, manifest, runtimeCmd);
+      }
+      const snapshot = snapshotPlugin(plugin.name, plugin);
+      const owner = this.owner(plugin.name);
+      if (owner && owner !== manifestPath) {
+        if (await Bun.file(owner).exists()) {
+          this.conflicts.set(manifestPath, plugin.name);
+          throw new Error(`Duplicate plugin "${plugin.name}" already owned by "${basename(owner)}"`);
+        }
+        await this.detach(owner);
+      }
+      if (prevName && prevName !== plugin.name) await this.detach(manifestPath);
+      this.fileToPluginName.set(manifestPath, plugin.name);
+      if (snapshot.defaultDisabled) this.defaultDisabledPlugins.add(plugin.name);
+      else this.defaultDisabledPlugins.delete(plugin.name);
+      return snapshot;
+    } catch (err) {
+      const message = toSafeError(err).message;
+      let errorName = prevName ?? declaredName ?? `dir:${slug}`;
+      while (this.owner(errorName) && this.owner(errorName) !== manifestPath) {
+        errorName = `dir:${slug}:${errorName}`;
+      }
+      const previous = this.kernel.listPlugins().find(p => p.name === errorName);
+      if (prevName) await this.detach(manifestPath);
+      this.fileToPluginName.set(manifestPath, errorName);
+      if (this.isDisabled(errorName)) {
+        return this.kernel.markPluginDisabled(errorName, manifestPath, previous?.description, previous?.dependencies, message);
+      }
+      return this.kernel.recordPluginError(errorName, manifestPath, message);
+    }
   }
 
   private async importFile(absPath: string): Promise<VidecyPlugin | PluginStatus> {
@@ -687,6 +1007,261 @@ export class PluginHost {
     }
 
     return { status, rolledBack: false, path: fullPath };
+  }
+
+  async listDirectoryPlugins(): Promise<DirectoryPluginEntry[]> {
+    const dirs = [resolve(this.pluginsDir)];
+    if (this.userPluginsDir !== dirs[0]) dirs.push(this.userPluginsDir);
+    const seen = new Map<string, DirectoryPluginEntry>();
+    for (const root of dirs) {
+      await mkdir(root, { recursive: true });
+      const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory() || !DIR_SLUG_RE.test(entry.name)) continue;
+        const dir = resolve(root, entry.name);
+        const manifestPath = join(dir, "manifest.json");
+        if (!(await Bun.file(manifestPath).exists())) continue;
+        let manifest: DirectoryPluginManifest | undefined;
+        try {
+          manifest = validateDirectoryManifest(JSON.parse(await readFile(manifestPath, "utf8")));
+        } catch {}
+        const files = await listRelativeFiles(dir);
+        seen.set(entry.name, {
+          slug: entry.name,
+          dir,
+          manifestPath,
+          manifest,
+          pluginName: this.fileToPluginName.get(manifestPath) ?? manifest?.name,
+          files,
+        });
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  async readDirectoryPlugin(slug: string): Promise<{
+    slug: string;
+    dir: string;
+    manifest: DirectoryPluginManifest;
+    files: Record<string, string>;
+  }> {
+    if (!DIR_SLUG_RE.test(slug)) throw new PluginHostError(400, `Invalid directory plugin slug "${slug}"`);
+    const candidates = [resolve(this.userPluginsDir, slug)];
+    const fallback = resolve(this.pluginsDir, slug);
+    if (fallback !== candidates[0]) candidates.push(fallback);
+    let targetDir: string | undefined;
+    for (const dir of candidates) {
+      if (await Bun.file(join(dir, "manifest.json")).exists()) {
+        targetDir = dir;
+        break;
+      }
+    }
+    if (!targetDir) throw new PluginHostError(404, `Directory plugin "${slug}" not found`);
+    const manifest = validateDirectoryManifest(JSON.parse(await readFile(join(targetDir, "manifest.json"), "utf8")));
+    const relFiles = await listRelativeFiles(targetDir);
+    const files: Record<string, string> = {};
+    for (const rel of relFiles) {
+      if (rel === "manifest.json") continue;
+      files[rel] = await readFile(join(targetDir, rel), "utf8");
+    }
+    return { slug, dir: targetDir, manifest, files };
+  }
+
+  async verifyDirectoryPlugin(
+    slug: string,
+    manifestInput: DirectoryPluginManifest,
+    files: Record<string, string>,
+    options?: { config?: unknown; timeoutMs?: number },
+  ): Promise<PluginVerifyResult> {
+    if (this.closed) throw new PluginHostError(503, "Plugin host closed");
+    const config = options?.config;
+    if (config !== undefined && (!isObject(config) || !isJson(config))) {
+      throw new PluginHostError(400, "Config must be a JSON object");
+    }
+    const configSnapshot = structuredClone(config ?? {});
+    const timeoutMs = options?.timeoutMs ?? 3000;
+    const started = performance.now();
+    const result: PluginVerifyResult = {
+      ok: false,
+      capabilities: { commands: [], presets: [], widgets: [], backends: [], routes: [], tools: [] },
+      durationMs: 0,
+    };
+    if (!DIR_SLUG_RE.test(slug)) {
+      result.error = `Invalid directory plugin slug "${slug}"`;
+      result.durationMs = performance.now() - started;
+      return result;
+    }
+
+    const tempKernel = new VidecyKernel({ disposeTimeoutMs: 1000 });
+    const tempRoot = await mkdtemp(join(tmpdir(), "videcy-dir-verify-"));
+    let scope: PluginScope | undefined;
+    try {
+      const manifest = validateDirectoryManifest(manifestInput);
+      const pluginDir = join(tempRoot, slug);
+      await mkdir(pluginDir, { recursive: true });
+      await writeFile(join(pluginDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+      if (!isObject(files)) throw new Error("files must be a record of relative path -> content");
+      for (const [relRaw, content] of Object.entries(files)) {
+        if (typeof content !== "string") throw new Error(`File "${relRaw}" content must be a string`);
+        const rel = validateSafeRelPath(relRaw, "file path");
+        if (rel === "manifest.json") continue;
+        const dest = resolve(pluginDir, rel);
+        if (!isPathInside(pluginDir, dest)) throw new Error(`File "${relRaw}" escapes plugin directory`);
+        await mkdir(dirname(dest), { recursive: true });
+        await writeFile(dest, content, "utf8");
+      }
+      const entryPath = resolve(pluginDir, manifest.entry);
+      if (!(await Bun.file(entryPath).exists())) {
+        throw new Error(`Entry file "${manifest.entry}" is missing from files`);
+      }
+
+      const ext = extname(entryPath).toLowerCase();
+      let plugin: VidecyPlugin;
+      if (PROMPT_EXTS.has(ext) && !manifest.runtime) {
+        plugin = buildPromptPlugin(slug, manifest, await readFile(entryPath, "utf8"));
+      } else if (VALID_EXTS.has(ext) && !manifest.runtime) {
+        const tempPlugins = join(tempRoot, basename(resolve(this.pluginsDir)));
+        const copyTarget = join(tempPlugins, slug, manifest.entry);
+        await mkdir(dirname(copyTarget), { recursive: true });
+        await cp(pluginDir, join(tempPlugins, slug), { recursive: true });
+        const specifier = `${pathToFileURL(copyTarget).href}?v=${++this.reloadSeq}-${Date.now()}`;
+        const loading = import(specifier);
+        const mod = await verifyWithin(loading, "import", timeoutMs).catch(error => {
+          const clear = () => clearVerifyCache(tempRoot);
+          void loading.then(clear, clear);
+          throw error;
+        });
+        const loaded = mod.default as VidecyPlugin | undefined;
+        if (!loaded || !localName(loaded.name)) throw new Error('Invalid local plugin name (empty or reserved "core:" prefix)');
+        if (loaded.name !== manifest.name) {
+          throw new Error(`Plugin name mismatch: manifest has "${manifest.name}", entry exports "${loaded.name}"`);
+        }
+        plugin = loaded;
+      } else {
+        const runtimeCmd = resolveScriptRuntime(manifest.entry, manifest.runtime);
+        if (runtimeCmd.length && !Bun.which(runtimeCmd[0])) {
+          throw new Error(`Runtime "${runtimeCmd[0]}" not found in PATH`);
+        }
+        plugin = buildScriptPlugin(slug, pluginDir, entryPath, manifest, runtimeCmd);
+      }
+
+      const snapshot = snapshotPlugin(plugin.name, plugin);
+      Object.assign(result, {
+        pluginName: snapshot.name,
+        description: snapshot.description,
+        dependencies: snapshot.dependencies,
+      });
+      const direct = [...new Set(snapshot.dependencies ?? [])];
+      for (const dep of direct) await tempKernel.mountPlugin({ name: dep, setup() {} });
+
+      scope = new PluginScope(snapshot.name);
+      const ctx = tempKernel.createContext(scope, configSnapshot);
+      await verifyWithin(Promise.resolve(snapshot.setup(ctx)), "setup", timeoutMs);
+      result.disposablesCount = scope.size;
+      result.capabilities = {
+        commands: tempKernel.listCommands().map(c => c.name),
+        presets: tempKernel.listPresets().map(p => p.id),
+        widgets: tempKernel.listWidgets().map(w => w.id),
+        backends: (await verifyWithin(tempKernel.listBackends(), "backend.available", timeoutMs)).map(b => b.id),
+        routes: tempKernel.listRoutes().map(r => `${r.method} ${r.fullPath}`),
+        tools: tempKernel.listTools().map(t => t.name),
+      };
+      result.ok = true;
+    } catch (error) {
+      result.error = toSafeError(error).message;
+    } finally {
+      try {
+        if (scope) {
+          const errors = await scope.dispose(1000);
+          if (errors.length) {
+            result.ok = false;
+            result.error = [result.error, ...errors.map(e => `Dispose failed: ${e.message}`)].filter(Boolean).join("\n");
+          }
+        }
+        await tempKernel.disposeAll(1000);
+      } finally {
+        clearVerifyCache(tempRoot);
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    }
+    result.durationMs = performance.now() - started;
+    return result;
+  }
+
+  saveDirectoryPlugin(
+    slug: string,
+    manifestInput: DirectoryPluginManifest,
+    files: Record<string, string>,
+    options: { rollbackOnError?: boolean } = {},
+  ): Promise<{ status: PluginStatus; rolledBack: boolean; dir: string }> {
+    return this.enqueueOp(async () => {
+      if (!DIR_SLUG_RE.test(slug)) throw new PluginHostError(400, `Invalid directory plugin slug "${slug}"`);
+      const manifest = validateDirectoryManifest(manifestInput);
+      if (!isObject(files)) throw new PluginHostError(400, "files must be a record of relative path -> content");
+      const validatedFiles: Array<[string, string]> = [];
+      for (const [relRaw, content] of Object.entries(files)) {
+        if (typeof content !== "string") throw new PluginHostError(400, `File "${relRaw}" content must be a string`);
+        const rel = validateSafeRelPath(relRaw, "file path");
+        if (rel === "manifest.json") continue;
+        validatedFiles.push([rel, content]);
+      }
+
+      await mkdir(this.userPluginsDir, { recursive: true });
+      const targetDir = resolve(this.userPluginsDir, slug);
+      const manifestPath = join(targetDir, "manifest.json");
+      const existed = Boolean(lstatSync(targetDir, { throwIfNoEntry: false }));
+      const backupRoot = existed ? await mkdtemp(join(tmpdir(), "videcy-dir-backup-")) : null;
+      const backupDir = backupRoot ? join(backupRoot, slug) : null;
+      try {
+        if (existed && backupDir) {
+          await cp(targetDir, backupDir, { recursive: true });
+          // Remove stale files while preserving .data directory if present.
+          const existing = await readdir(targetDir, { withFileTypes: true });
+          for (const entry of existing) {
+            if (entry.name === ".data") continue;
+            await rm(join(targetDir, entry.name), { recursive: true, force: true });
+          }
+        } else {
+          await mkdir(targetDir, { recursive: true });
+        }
+
+        await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+        for (const [rel, content] of validatedFiles) {
+          const dest = resolve(targetDir, rel);
+          if (!isPathInside(targetDir, dest)) throw new PluginHostError(400, `File "${rel}" escapes plugin directory`);
+          await mkdir(dirname(dest), { recursive: true });
+          await writeFile(dest, content, "utf8");
+        }
+
+        const status = await this.reload(manifestPath);
+        if (status.error && options.rollbackOnError) {
+          await rm(targetDir, { recursive: true, force: true });
+          if (existed && backupDir) {
+            await cp(backupDir, targetDir, { recursive: true });
+            await this.reload(manifestPath);
+          } else {
+            this.conflicts.delete(manifestPath);
+            await this.detach(manifestPath);
+          }
+          return { status, rolledBack: true, dir: targetDir };
+        }
+        return { status, rolledBack: false, dir: targetDir };
+      } finally {
+        if (backupRoot) await rm(backupRoot, { recursive: true, force: true });
+      }
+    });
+  }
+
+  deleteDirectoryPlugin(slug: string): Promise<void> {
+    return this.enqueueOp(async () => {
+      if (!DIR_SLUG_RE.test(slug)) throw new PluginHostError(400, `Invalid directory plugin slug "${slug}"`);
+      const targetDir = resolve(this.userPluginsDir, slug);
+      const manifestPath = join(targetDir, "manifest.json");
+      if (lstatSync(targetDir, { throwIfNoEntry: false })) {
+        await rm(targetDir, { recursive: true, force: true });
+      }
+      await this.forgetFile(manifestPath);
+    });
   }
 
   deletePlugin(filename: string): Promise<void> {

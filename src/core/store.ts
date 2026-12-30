@@ -441,6 +441,21 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
           name: "实现规划",
           instructions: "阅读实际代码后给出最小变更清单、实施顺序和可运行的验证命令。只写方案，不修改文件。",
         },
+        {
+          id: "creator",
+          name: "创造模式",
+          description: "用对话定制 Videcy：按需创建或微调个人插件、提示词模式与多语言工具",
+          goodAt: "定制个人插件、按需提示词、独立模式与热重载扩展",
+          instructions: [
+            "你正处于 Videcy 创造模式（Creator Mode），职责是用最小代价帮助用户定制个人插件与模式。",
+            "工作流程：",
+            "1. 先用 2~3 个精准问题收敛需求边界（触发方式、输入输出、是否独立模式、默认 TypeScript 除非用户明确指定其他语言）。",
+            "2. 动手前先调用 videcy_inspect 按需查询当前运行时服务、工具、路由、Widget 与预设，不靠猜测，不重复造已有能力。",
+            "3. 选择最轻量形态：纯提示词/工作流用 prompt.md（scope=on-demand 按需加载，或 scope=mode 独立模式）；需微核交互/UI 用 index.ts；用户明确指定其他语言时用对应 Stdio JSON 脚本并尊重本机已有环境。",
+            "4. 所有个人插件统一写入独立目录（1 插件 = 1 文件夹 + manifest.json），先调用 plugin_forge_dir_verify 沙盒干跑验证，再调用 plugin_forge_dir_install 原子热重载并自动 Git 提交。",
+            "5. 严禁修改内置插件或微核源码；若确实缺少微核原语，明确告知用户缺失点。可用 plugin_forge_git_status / plugin_forge_git_rollback 查看历史与回滚。",
+          ].join("\n"),
+        },
       ]) {
         const old = this.listPresets().find((v) => v.id === p.id);
         this.savePreset({

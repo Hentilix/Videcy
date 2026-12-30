@@ -535,8 +535,36 @@ export interface PluginVerifyResult {
   durationMs: number;
 }
 
+export interface DirectoryPluginManifest {
+  name: string;
+  description?: string;
+  scope?: "on-demand" | "mode";
+  entry: string;
+  language?: string;
+  runtime?: string;
+  timeoutMs?: number;
+  toolName?: string;
+  parameters?: Record<string, unknown>;
+  mode?: {
+    id?: string;
+    name?: string;
+    description?: string;
+    goodAt?: string;
+  };
+}
+
+export interface DirectoryPluginEntry {
+  slug: string;
+  dir: string;
+  manifestPath: string;
+  manifest?: DirectoryPluginManifest;
+  pluginName?: string;
+  files: string[];
+}
+
 export interface PluginHostService {
   readonly pluginsDir: string;
+  readonly userPluginsDir: string;
   listPluginFiles(): Promise<Array<{ filename: string; path: string; pluginName?: string }>>;
   readPluginSource(filename: string): Promise<{ filename: string; path: string; source: string }>;
   verifyPluginSource(
@@ -549,6 +577,26 @@ export interface PluginHostService {
     source: string,
     options?: { rollbackOnError?: boolean },
   ): Promise<{ status: PluginStatus; rolledBack: boolean; path: string }>;
+  listDirectoryPlugins(): Promise<DirectoryPluginEntry[]>;
+  readDirectoryPlugin(slug: string): Promise<{
+    slug: string;
+    dir: string;
+    manifest: DirectoryPluginManifest;
+    files: Record<string, string>;
+  }>;
+  verifyDirectoryPlugin(
+    slug: string,
+    manifest: DirectoryPluginManifest,
+    files: Record<string, string>,
+    options?: { config?: unknown; timeoutMs?: number },
+  ): Promise<PluginVerifyResult>;
+  saveDirectoryPlugin(
+    slug: string,
+    manifest: DirectoryPluginManifest,
+    files: Record<string, string>,
+    options?: { rollbackOnError?: boolean },
+  ): Promise<{ status: PluginStatus; rolledBack: boolean; dir: string }>;
+  deleteDirectoryPlugin(slug: string): Promise<void>;
 }
 
 export interface CommandSavingRecord {
@@ -714,6 +762,7 @@ export interface KernelView {
   listTools(): ToolMetadata[];
   callTool(name: string, args: unknown, ctx: ToolExecutionContext): Promise<ToolExecutionResult>;
   listPlugins(): PluginStatus[];
+  listServices(): string[];
   getService<T = unknown>(key: string): T | undefined;
 }
 

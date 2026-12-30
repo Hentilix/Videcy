@@ -208,7 +208,7 @@ export class PluginScope {
 }
 
 export function isMutatingTool(name: string) {
-  return name.startsWith("mcp__") || ["people_save","image_generate","workspace_hashline_edit","workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
+  return name.startsWith("mcp__") || ["people_save","image_generate","workspace_hashline_edit","workspace_write_file","workspace_run_command","plugin_forge_install","plugin_forge_dir_install","plugin_forge_dir_delete","plugin_forge_git_rollback","plugin_forge_git_sync","lead_spawn","lead_send"].includes(name);
 }
 
 export function isHighRiskToolCall(name: string, args: unknown) {
@@ -818,6 +818,10 @@ export class VidecyKernel implements KernelView {
 
   listPlugins(): PluginStatus[] {
     return Array.from(this.pluginStatuses.values(), status => structuredClone(status));
+  }
+
+  listServices(): string[] {
+    return Array.from(this.services.keys()).sort();
   }
 
   getService<T = unknown>(key: string): T | undefined {
