@@ -5029,3 +5029,444 @@ try {
     await server.close();
   }
 }
+
+// Direction C · Domino has no layout or activeElement tracking. Supply only those DOM primitives.
+{
+  persistent.clear();
+  storage.clear();
+  let focused: HTMLElement = document.body;
+  const prototypes = ["div", "button", "input", "select", "textarea"].map(tag =>
+    Object.getPrototypeOf(document.createElement(tag)));
+  for (const prototype of prototypes) {
+    Object.defineProperty(prototype, "focus", {
+      configurable: true, value(this: HTMLElement) { focused = this; },
+    });
+  }
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => focused });
+  window.HTMLElement.prototype.getClientRects = function () {
+    return this.closest("[hidden]") ? [] : [{ width: 10, height: 10 }];
+  };
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
+  });
+  intercept = (url, init) => server.fetch(new Request("http://localhost" + url, init));
+  const session = server.store.createSession({ title: "Focus", cwd: process.cwd(), backendId: "local:harness" });
+  server.store.appendMessage({
+    sessionId: session.id, role: "user", content: "image", meta: { attachments: [{
+      id: "focus", name: "focus.png", mimeType: "image/png", size: 68,
+      dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    }] },
+  });
+  const key = (key: string, shiftKey = false) => {
+    const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(event, { key, shiftKey });
+    document.activeElement!.dispatchEvent(event);
+    assert.ok(event.defaultPrevented, key);
+  };
+  const single = () => assert.equal(all('[role="dialog"][aria-modal="true"]').length, 1);
+  const root = mount();
+  try {
+    const preview = '[data-action="preview-image"]';
+    await wait(() => document.querySelector(preview), "image trigger");
+    get(".board-toggle").click();
+    await wait(() => document.querySelector(".board-modal"), "board");
+    get('[data-action="new-card"]').click();
+    await wait(() => document.querySelector(".board-editor"), "card editor");
+    single();
+    const first = get(".board-modal select");
+    const last = get(".board-editor button:last-child");
+    last.focus();
+    key("Tab");
+    assert.ok(document.activeElement === first, "forward board wrap");
+    key("Tab", true);
+    assert.ok(document.activeElement === last, "reverse board wrap");
+    key("Escape");
+    await wait(() => !document.querySelector(".board-editor"), "cancel draft");
+    single();
+    assert.ok(document.activeElement === get(".board-modal"), "board focus restored");
+    key("Escape");
+    await wait(() => !document.querySelector(".board-modal"), "close board");
+
+    const trigger = get(preview);
+    trigger.focus();
+    trigger.click();
+    await wait(() => document.querySelector(".lightbox-dialog"), "lightbox");
+    single();
+    const close = get('[data-action="close-lightbox"]');
+    assert.ok(document.activeElement === close);
+    key("Tab");
+    key("Tab", true);
+    assert.ok(document.activeElement === close);
+    key("Escape");
+    await wait(() => !document.querySelector(".lightbox-dialog"), "close lightbox");
+    assert.ok(document.activeElement === trigger, "image trigger focus restored");
+
+    get(".settings-toggle").click();
+    const search = '[data-action="settings-search"]';
+    await wait(() => document.querySelector(search), "settings search");
+    await editStudio(search, "标题生成规则");
+    get('[data-setting-result="models.titleInstructions"]').click();
+    const field = '[data-setting="models.titleInstructions"] textarea';
+    await wait(() => document.querySelector(field), "multiline title instructions");
+    single();
+    assert.ok(document.activeElement === get(field), "search focuses textarea");
+    const instructions = "第一行\n第二行";
+    await editStudio(field, instructions);
+    get(field).dispatchEvent(new window.Event("focusout", { bubbles: true }));
+    await wait(() => server.store.getSetting<{ titleInstructions: string }>("settings:models")?.titleInstructions === instructions,
+      "save multiline title instructions");
+    console.log("PASS · Direction C board Tab and layered Escape, lightbox focus and multiline settings search");
+  } finally {
+    root.unmount();
+    for (const prototype of prototypes) delete prototype.focus;
+    delete window.HTMLElement.prototype.getClientRects;
+    Reflect.deleteProperty(document, "activeElement");
+    intercept = undefined;
+    await server.close();
+  }
+}
+
+// Direction C · Plugin Studio unmounts while the workbench retains the unsaved draft.
+{
+  persistent.clear();
+  storage.clear();
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
+  });
+  server.store.createSession({ title: "Studio draft", cwd: process.cwd(), backendId: "local:harness" });
+  let reads = 0;
+  intercept = (url, init) => {
+    if (url.startsWith("/api/plugins/file/") && (init?.method ?? "GET") === "GET") reads++;
+    return server.fetch(new Request("http://localhost" + url, init));
+  };
+  const root = mount();
+  try {
+    await wait(() => document.querySelector(".session-item.active") && document.querySelector(".composer"), "chat ready");
+    get(".studio-toggle").click();
+    await wait(() => document.querySelector(".file-item.active"), "initial plugin loaded");
+    get('[data-action="new-plugin-template"]').click();
+    await wait(() => get(".editor-toolbar strong").textContent === "custom-plugin.ts", "new plugin template");
+    const source = get<HTMLTextAreaElement>(".code-editor").value + "\n// unsaved changes\n";
+    await editStudio(".code-editor", source);
+    assert.equal(get<HTMLTextAreaElement>(".code-editor").value, source);
+    assert.ok(reads > 0);
+    const before = reads;
+    get(".studio-toggle").click();
+    await wait(() => document.querySelector(".composer"), "return to chat");
+    assert.equal(document.querySelector(".plugins-pane, .plugin-editor, .code-editor"), null);
+    get(".studio-toggle").click();
+    await wait(() => document.querySelector(".code-editor"), "reopen Plugin Studio");
+    assert.equal(get(".editor-toolbar strong").textContent, "custom-plugin.ts");
+    assert.equal(get<HTMLTextAreaElement>(".code-editor").value, source);
+    assert.equal(reads, before, "restoring a draft must not start another plugin file read");
+    console.log("PASS · Plugin Studio preserves the unsaved template across chat tab switches without hidden DOM");
+  } finally {
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+  }
+}
+
+// Direction C · Delayed Studio DELETE responses must only invalidate the targeted draft.
+for (const scenario of ["unmounted", "remounted", "new template", "other file edit", "same file edit"]) {
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-studio-delete-"));
+  const source = (name: string) => `export default { name: "user:${name}", setup() {} };`;
+  for (const name of ["a", "b"]) await Bun.write(resolve(dir, name + ".ts"), source(name));
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false,
+  });
+  server.store.createSession({ title: "Studio delete", cwd: process.cwd(), backendId: "local:harness" });
+  const release = Promise.withResolvers<void>();
+  let pending = false, delivered = false, refreshed = false;
+  intercept = async (url, init) => {
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (url === "/api/plugins/file/a.ts" && init?.method === "DELETE" && res.ok) {
+      pending = true;
+      await release.promise;
+      delivered = true;
+    } else if (delivered && url === "/api/plugins" && res.ok) {
+      refreshed = true;
+    }
+    return res;
+  };
+  const root = mount();
+  const toggle = () => get(".studio-toggle").click();
+  const filename = () => document.querySelector(".editor-toolbar strong")?.textContent;
+  const code = () => get<HTMLTextAreaElement>(".code-editor").value;
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "delete fixture ready");
+    toggle();
+    await wait(() => filename() === "a.ts" && code() === source("a"), "load a.ts");
+    get(".editor-actions .btn-danger").click();
+    await wait(() => pending, "hold successful DELETE");
+    assert.deepEqual(await readdir(dir), ["b.ts"]);
+    let expectedFile = "b.ts", expectedSource = source("b");
+    if (scenario === "unmounted" || scenario === "remounted") {
+      toggle();
+      await wait(() => document.querySelector(".composer") && !document.querySelector(".plugin-editor"), "unmount Studio");
+      if (scenario === "remounted") {
+        toggle();
+        await wait(() => document.querySelector(".plugin-editor"), "remount before DELETE resolves");
+      }
+    } else {
+      if (scenario === "new template") {
+        get('[data-action="new-plugin-template"]').click();
+        await wait(() => filename() === "custom-plugin.ts", "template during DELETE");
+        expectedFile = "custom-plugin.ts";
+      } else if (scenario === "other file edit") {
+        all(".file-item").find(item => item.textContent === "b.ts")!.click();
+        await wait(() => filename() === "b.ts", "switch to b.ts during DELETE");
+      } else {
+        expectedFile = "a.ts";
+      }
+      expectedSource = code() + "\n// edited during DELETE";
+      await editStudio(".code-editor", expectedSource);
+    }
+    release.resolve();
+    await wait(() => refreshed, "refresh after DELETE");
+    if (scenario === "unmounted") toggle();
+    await wait(() => all(".file-item").length === 1 && get(".file-item").textContent === "b.ts", "only b.ts remains");
+    if (expectedFile === "b.ts") await wait(() => filename() === "b.ts", "select b.ts after DELETE " + scenario);
+    assert.equal(filename(), expectedFile, scenario);
+    assert.equal(code(), expectedSource, scenario);
+    console.log("PASS · delayed Plugin Studio DELETE · " + scenario);
+  } finally {
+    release.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// Direction C · A failed or interrupted read must not supersede the pending DELETE.
+for (const scenario of ["404", "unmounted read"]) {
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-studio-read-"));
+  const source = (name: string) => `export default { name: "user:${name}", setup() {} };`;
+  for (const name of ["a", "b"]) await Bun.write(resolve(dir, name + ".ts"), source(name));
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false,
+  });
+  server.store.createSession({ title: "Studio read", cwd: process.cwd(), backendId: "local:harness" });
+  const releaseDelete = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let deleting = false, pending = false, delivered = false, refreshed = false;
+  let readStatus: number | undefined;
+  const target = scenario === "404" ? "a.ts" : "b.ts";
+  intercept = async (url, init) => {
+    const isDelete = url === "/api/plugins/file/a.ts" && init?.method === "DELETE";
+    if (isDelete) deleting = true;
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (isDelete && res.ok) {
+      pending = true;
+      await releaseDelete.promise;
+      delivered = true;
+    } else if (deleting && url === "/api/plugins" && res.ok) {
+      // Hold SSE-triggered refreshes so the old file list is still clickable.
+      if (!delivered) await releaseDelete.promise;
+      else refreshed = true;
+    } else if (pending && !delivered && url === "/api/plugins/file/" + target) {
+      readStatus = res.status;
+      if (scenario === "unmounted read") await releaseRead.promise;
+    }
+    return res;
+  };
+  const root = mount();
+  const toggle = () => get(".studio-toggle").click();
+  const filename = () => document.querySelector(".editor-toolbar strong")?.textContent;
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "read fixture ready");
+    toggle();
+    await wait(() => filename() === "a.ts", "open a.ts");
+    get(".editor-actions .btn-danger").click();
+    await wait(() => pending, "hold successful DELETE for read");
+    assert.deepEqual(await readdir(dir), ["b.ts"]);
+    all(".file-item").find(item => item.textContent === target)!.click();
+    if (scenario === "404") await wait(() => document.querySelector(".notice-err"), "failed reread of a.ts");
+    else await wait(() => readStatus !== undefined, "hold b.ts response");
+    assert.equal(readStatus, scenario === "404" ? 404 : 200);
+    assert.equal(filename(), "a.ts");
+    toggle();
+    await wait(() => document.querySelector(".composer") && !document.querySelector(".plugin-editor"), "leave Studio");
+    releaseDelete.resolve();
+    await wait(() => refreshed, "metadata after DELETE");
+    toggle();
+    await wait(() => filename() === "b.ts", "reopen b.ts after " + scenario);
+    assert.deepEqual(all(".file-item").map(item => item.textContent), ["b.ts"]);
+    assert.equal(get<HTMLTextAreaElement>(".code-editor").value, source("b"));
+    console.log("PASS · Plugin Studio DELETE survives " + scenario);
+  } finally {
+    releaseRead.resolve();
+    releaseDelete.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// Direction C · A clean reread cannot revive a deletion or displace a later selection.
+for (const scenario of ["clean reread", "pending selection"]) {
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-studio-order-"));
+  const source = (name: string) => `export default { name: "user:${name}", setup() {} };`;
+  for (const name of ["a", "b", "c"]) await Bun.write(resolve(dir, name + ".ts"), source(name));
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false,
+  });
+  server.store.createSession({ title: "Studio order", cwd: process.cwd(), backendId: "local:harness" });
+  const releaseDelete = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let deleting = false, reading = false, deleted = false;
+  const reads: string[] = [];
+  intercept = async (url, init) => {
+    const isDelete = url === "/api/plugins/file/a.ts" && init?.method === "DELETE";
+    if (isDelete) {
+      deleting = true;
+      await releaseDelete.promise;
+    }
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (url === "/api/plugins") {
+      // Fix directory order across filesystems so b.ts is never the automatic choice.
+      const data = await res.json();
+      const order = ["a.ts", "c.ts", "b.ts"];
+      data.files.sort((x: {filename: string}, y: {filename: string}) => order.indexOf(x.filename) - order.indexOf(y.filename));
+      return Response.json(data, { status: res.status });
+    }
+    if (isDelete) deleted = res.ok;
+    else if (deleting && url.startsWith("/api/plugins/file/")) {
+      reads.push(url.slice("/api/plugins/file/".length));
+      if (url === "/api/plugins/file/b.ts" && res.ok) {
+        reading = true;
+        await releaseRead.promise;
+      }
+    }
+    return res;
+  };
+  const root = mount();
+  const toggle = () => get(".studio-toggle").click();
+  const filename = () => document.querySelector(".editor-toolbar strong")?.textContent;
+  const code = () => get<HTMLTextAreaElement>(".code-editor").value;
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "order fixture ready");
+    toggle();
+    await wait(() => filename() === "a.ts" && code() === source("a"), "initial a.ts");
+    get(".editor-actions .btn-danger").click();
+    await wait(() => deleting, "delay DELETE before filesystem change");
+    if (scenario === "clean reread") {
+      const reread = source("a") + "\n// reread from disk";
+      await Bun.write(resolve(dir, "a.ts"), reread);
+      get(".file-item.active").click();
+      await wait(() => code() === reread, "commit clean GET a.ts before DELETE");
+    } else {
+      all(".file-item").find(item => item.textContent === "b.ts")!.click();
+      await wait(() => reading, "delay successful GET b.ts");
+    }
+    releaseDelete.resolve();
+    await wait(() => deleted && all(".file-item").map(item => item.textContent).join() === "c.ts,b.ts", "DELETE and refresh");
+    if (scenario === "clean reread") {
+      toggle();
+      await wait(() => document.querySelector(".composer") && !document.querySelector(".plugin-editor"), "unmount after DELETE");
+      toggle();
+      await wait(() => filename() === "c.ts", "reopen first remaining file after clean reread");
+      assert.equal(code(), source("c"));
+    } else {
+      releaseRead.resolve();
+      await wait(() => filename() === "b.ts", "complete explicit selection after DELETE");
+      assert.equal(code(), source("b"));
+      assert.deepEqual(reads, ["b.ts"], "no automatic read may preempt the user selection");
+    }
+    console.log("PASS · Plugin Studio DELETE order · " + scenario);
+  } finally {
+    releaseDelete.resolve();
+    releaseRead.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// Direction C · DELETE a.ts must cancel a late reread even when b.ts is selected.
+{
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-studio-late-read-"));
+  const source = (name: string) => `export default { name: "user:${name}", setup() {} };`;
+  for (const name of ["a", "b"]) await Bun.write(resolve(dir, name + ".ts"), source(name));
+  const server = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false,
+  });
+  server.store.createSession({ title: "Late reread", cwd: process.cwd(), backendId: "local:harness" });
+  const releaseDelete = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let deleting = false, deleted = false, refreshed = false;
+  let lateRead: Response | undefined;
+  intercept = async (url, init) => {
+    const target = url === "/api/plugins/file/a.ts";
+    if (target && init?.method === "DELETE") {
+      deleting = true;
+      await releaseDelete.promise;
+    }
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (target && init?.method === "DELETE") deleted = res.ok;
+    else if (target && deleting) {
+      lateRead = res;
+      await releaseRead.promise;
+    } else if (deleted && url === "/api/plugins" && res.ok) refreshed = true;
+    return res;
+  };
+  const { act } = await import("react");
+  const root = mount();
+  const toggle = () => get(".studio-toggle").click();
+  const filename = () => document.querySelector(".editor-toolbar strong")?.textContent;
+  const assertB = () => {
+    assert.equal(filename(), "b.ts");
+    assert.equal(get<HTMLTextAreaElement>(".code-editor").value, source("b"));
+  };
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "late read fixture ready");
+    toggle();
+    await wait(() => filename() === "a.ts", "open a.ts before DELETE");
+    get(".editor-actions .btn-danger").click();
+    await wait(() => deleting, "hold DELETE a.ts");
+    all(".file-item").find(item => item.textContent === "b.ts")!.click();
+    await wait(() => filename() === "b.ts", "switch to b.ts");
+    all(".file-item").find(item => item.textContent === "a.ts")!.click();
+    await wait(() => lateRead, "hold GET a.ts");
+    assert.equal(lateRead!.status, 200);
+    releaseDelete.resolve();
+    await wait(() => refreshed && all(".file-item").length === 1 && get(".file-item").textContent === "b.ts", "DELETE committed");
+    assertB();
+    const env = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const previous = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => {
+        releaseRead.resolve();
+        await wait(() => lateRead!.bodyUsed, "consume stale GET a.ts");
+      });
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = previous;
+    }
+    assertB();
+    toggle();
+    await wait(() => document.querySelector(".composer") && !document.querySelector(".plugin-editor"), "unmount after late GET");
+    toggle();
+    await wait(() => document.querySelector(".code-editor"), "remount after late GET");
+    assertB();
+    console.log("PASS · DELETE a.ts invalidates late GET a.ts while b.ts stays selected across remount");
+  } finally {
+    releaseDelete.resolve();
+    releaseRead.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}

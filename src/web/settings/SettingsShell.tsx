@@ -179,7 +179,7 @@ export function SettingsShell(props: SettingsModalProps) {
     if (focusItem) {
       const row = dialog.current?.querySelector<HTMLElement>('[data-setting="' + focusItem + '"]');
       row?.scrollIntoView({ block: "center" });
-      row?.querySelector<HTMLElement>("input,select")?.focus();
+      row?.querySelector<HTMLElement>("input,select,textarea")?.focus();
     }
   }, [focusItem]);
 

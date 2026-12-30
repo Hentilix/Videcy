@@ -4,6 +4,7 @@ import {
   createContext,
   useContext,
   useState,
+  type AriaAttributes,
   type InputHTMLAttributes,
   type ReactNode,
 } from "react";
@@ -93,30 +94,49 @@ export function SettingToggle({ id, hint }: RowProps) {
     </SettingRow>
   );
 }
+type TextProps = AriaAttributes & {
+  multiline?: boolean;
+  placeholder?: string;
+  disabled?: boolean;
+  rows?: number;
+  maxLength?: number;
+};
+
 // Keep intermediate text (e.g. "0.") local until the user commits the field.
 function DraftInput({
   value,
   commit,
+  multiline,
+  rows = 3,
+  list,
   ...props
-}: InputHTMLAttributes<HTMLInputElement> & {
+}: TextProps & Pick<InputHTMLAttributes<HTMLInputElement>, "name" | "id" | "type" | "min" | "max" | "step" | "list"> & {
   value: string;
   commit: (text: string) => void;
 }) {
   const [draft, setDraft] = useState(value);
+  function onBlur() {
+    if (draft !== value) {
+      setDraft(value);
+      commit(draft.trim());
+    }
+  }
+  if (multiline) {
+    return (
+      <textarea rows={rows} maxLength={1000} {...props}
+        value={draft} onChange={e => setDraft(e.target.value)} onBlur={onBlur} />
+    );
+  }
   return (
     <input
       {...props}
+      list={list}
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
       onKeyDown={(e) => {
         if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur();
       }}
-      onBlur={() => {
-        if (draft !== value) {
-          setDraft(value);
-          commit(draft.trim());
-        }
-      }}
+      onBlur={onBlur}
     />
   );
 }
@@ -139,7 +159,7 @@ export function SettingNumber({ id, min, max, step }: RowProps & { min: number; 
     </SettingRow>
   );
 }
-export function SettingText({ id, hint, placeholder }: RowProps & { placeholder?: string }) {
+export function SettingText({ id, hint, ...props }: RowProps & TextProps) {
   const { field, value, save } = useField(id);
   const initial = Array.isArray(value) ? value.join(", ") : value;
   return (
@@ -149,7 +169,7 @@ export function SettingText({ id, hint, placeholder }: RowProps & { placeholder?
         name={field}
         id={"setting-" + field}
         value={initial}
-        placeholder={placeholder}
+        {...props}
         list={/Model$|fallbackModels/.test(id) ? "utility-models" : undefined}
         commit={(text) =>
           save(

@@ -1,4 +1,4 @@
-import { Fragment, memo, useState, type ReactNode } from "react";
+import { Fragment, memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 export function sanitizeLinkUrl(raw: string): string | null {
   try {
@@ -176,18 +176,36 @@ function diffClass(line: string) {
 type CodeOptions={showLineNumbers?:boolean;wordWrap?:boolean}
 export function CodeBlock({language, text,showLineNumbers,wordWrap}: {language: string; text: string}&CodeOptions) {
   const [copyLabel, setCopyLabel] = useState("复制");
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyId = useRef(0);
+  useLayoutEffect(() => {
+    setCopyLabel("复制");
+    return () => {
+      copyId.current++;
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
+  }, [text]);
   async function copy() {
+    const id = ++copyId.current;
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    let label = "已复制";
     try {
       await navigator.clipboard.writeText(text);
-      setCopyLabel("已复制");
     } catch (error) {
-      setCopyLabel("复制失败");
+      label = "复制失败";
       console.error("Clipboard write failed", error);
     }
+    if (id !== copyId.current) return;
+    setCopyLabel(label);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setCopyLabel("复制");
+    }, 2000);
   }
   const diff = language === "diff" || language === "patch";
   return <div className="code-block" data-line-numbers={showLineNumbers===undefined?undefined:showLineNumbers?"on":"off"} data-word-wrap={wordWrap===undefined?undefined:wordWrap?"on":"off"}>
-    <div className="code-bar"><span>{language || "text"}</span><button className="btn" onClick={copy}>{copyLabel}</button></div>
+    <div className="code-bar"><span>{language || "text"}</span><button className="btn" aria-live="polite" onClick={copy}>{copyLabel}</button></div>
     <pre><code>{diff||showLineNumbers ? text.split("\n").map((line, i) =>
       <Fragment key={i}>{i > 0 && "\n"}{showLineNumbers&&<span className="code-line-no" aria-hidden="true">{i+1}</span>}<span className={diff?diffClass(line):undefined}>{line}</span></Fragment>
     ) : text}</code></pre>

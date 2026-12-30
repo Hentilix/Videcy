@@ -1,5 +1,4 @@
 import {t} from "./i18n";
-import { resource } from "./settings/controls";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { SessionRecord, SessionUpdatePatch } from "../core/types";
 import type { ArtifactTab } from "./ArtifactPanel";
@@ -212,11 +211,16 @@ export function TopBar({
       >
         {overflow.map((k) => itemButton(k, true))}
         <button
-          onClick={() =>
-            void resource("system/open-editor", { method: "POST", body: JSON.stringify({ sessionId: s?.id }) }).catch(
-              reportError,
-            )
-          }
+          disabled={!s}
+          onClick={() => {
+            void fetch("/api/system/open-editor", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId: s?.id }),
+            }).then(async response => {
+              if (!response.ok) throw new Error((await response.json()).error);
+            }).catch(reportError);
+          }}
         >
           在编辑器中打开
         </button>

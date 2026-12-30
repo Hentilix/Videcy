@@ -1749,7 +1749,7 @@ svg { flex:none; }
 .msg-body blockquote { padding:10px 14px;background:var(--surface-subtle);border-radius:6px; }
 .msg-attachments { justify-content:end; }
 .empty-state { font-size:var(--text-body); }
-.skeleton { width:min(100%,var(--measure-reading));height:72px;margin:14px auto;background:repeating-linear-gradient(to bottom,var(--surface-active) 0 12px,transparent 12px 25px);clip-path:polygon(0 0,94% 0,94% 33%,100% 33%,100% 66%,60% 66%,60% 100%,0 100%); }
+.skeleton { animation: videcy-pulse 1.6s ease-in-out infinite; width:min(100%,var(--measure-reading));height:72px;margin:14px auto;background:repeating-linear-gradient(to bottom,var(--surface-active) 0 12px,transparent 12px 25px);clip-path:polygon(0 0,94% 0,94% 33%,100% 33%,100% 66%,60% 66%,60% 100%,0 100%); }
 .chat-pane { position:relative;container-type:inline-size; }
 .composer-wrap { position:relative;width:min(var(--measure-reading),calc(100% - 36px));margin:12px auto 20px;flex:none; }
 .composer-wrap:has(> [data-action="scroll-to-bottom"]) { margin-top:44px; }
@@ -1927,3 +1927,26 @@ svg { flex:none; }
 .swatch {display:inline-block;width:16px;height:16px;vertical-align:middle;border-radius:50%;border:1px solid var(--border-strong)}
 .settings-body [aria-invalid="true"],.settings-body [data-conflict="true"] {color:var(--err);outline:1px solid var(--err)}
 .artifact-panel.maximized {position:fixed;inset:0;width:100%;z-index:8;background:var(--surface-main)}
+
+.lazy-modal-loading, .lazy-panel-loading, .lazy-pane-loading {
+  min-width: 0;
+  padding: 24px;
+  color: var(--muted);
+  background: var(--panel);
+  overflow: auto;
+}
+.lazy-modal-loading {
+  width: min(720px, 90vw);
+  height: min(720px, 88dvh);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+}
+.board-backdrop .lazy-modal-loading { width: min(960px, 92vw); height: 90dvh; }
+.lazy-panel-loading { flex: none; width: 360px; border-left: 1px solid var(--border); }
+.lazy-pane-loading { flex: 1; }
+.lazy-error-card { color: var(--err); overflow-wrap: anywhere; }
+.lazy-error-card .btn + .btn { margin-left: 8px; }
+@media (width < 1080px) {
+  .lazy-panel-loading { position: absolute; inset: 0 0 0 auto; width: min(400px, 100%); z-index: 2; }
+}

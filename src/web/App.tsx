@@ -9,12 +9,13 @@ import { Sidebar } from "./Sidebar";
 import { TopBar, type RightPanel } from "./TopBar";
 import { OutlinePanel } from "./OutlinePanel";
 import { Icon } from "./icons";
-import { ArtifactPanel, type ArtifactTreeEntry } from "./ArtifactPanel";
-import { BoardModal } from "./BoardModal";
+import type { ArtifactTreeEntry } from "./ArtifactPanel";
+import type { CommandInfo, PluginFile, PresetWithOwner, RouteSummary, StudioDraft } from "./PluginStudio";
+import { createLazy, LazyPanelBoundary } from "./LazyPanel";
 import { SettingsModal } from "./SettingsModal";
 import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
 import { InspectorPanel, WidgetActions, widgetPayload } from "./InspectorPanel";
-import { SideChatPanel, type SideChatTurn } from "./SideChatPanel";
+import type { SideChatTurn } from "./SideChatPanel";
 import { getSpeechRecognitionCtor, getSpeechSynthesisApi, readImageFiles, stripMarkdownForSpeech, type SpeechRecognitionCtor } from "./media";
 import { Markdown } from "./Markdown";
 import { DEFAULT_GENERAL_SETTINGS, isThemeMode } from "../core/settings-schema";
@@ -22,7 +23,6 @@ import { MessageMetrics, MessageTrace } from "./MessageTrace";
 import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
 import {
   isCompletedReply,
-  type AgentPreset,
   type LeadService,
   type CompactSessionOptions,
   type PublicSettingsSnapshot,
@@ -36,10 +36,8 @@ import {
   type ImageAttachment,
   type MessageRecord,
   type PluginStatus,
-  type PluginVerifyResult,
   type PluginWidget,
   type PluginWidgetSummary,
-  type RegisteredPluginRoute,
   type SessionImportResult,
   type WidgetAction,
   type WidgetPayload,
@@ -54,6 +52,11 @@ import {
   type SessionContextSnapshot,
   type SessionRunSnapshot as SessionRunState,
 } from "../core/types";
+
+const LazyArtifactPanel = createLazy(async () => ({ default: (await import("./ArtifactPanel")).ArtifactPanel }));
+const LazySideChatPanel = createLazy(async () => ({ default: (await import("./SideChatPanel")).SideChatPanel }));
+const LazyPluginStudio = createLazy(async () => ({ default: (await import("./PluginStudio")).PluginStudio }));
+const LazyBoardModal = createLazy(async () => ({ default: (await import("./BoardModal")).BoardModal }));
 
 const DRAFTS_STORAGE_KEY = "videcy:drafts";
 const PENDING_QUEUE_KEY = "videcy:pending-queue";
@@ -127,143 +130,12 @@ interface BackendInfo {
   available: boolean;
 }
 
-interface PluginFile {
-  filename: string;
-  path: string;
-  pluginName?: string;
-}
-
 interface RenderedWidget {
   id: string;
   title: string;
   slot: PluginWidget["slot"];
   payload: WidgetPayload;
 }
-
-interface CommandInfo {
-  name: string;
-  description: string;
-  pluginName?: string;
-}
-
-type PresetWithOwner = AgentPreset & { pluginName?: string };
-type RouteSummary = Omit<RegisteredPluginRoute, "handler">;
-
-function summarizeToolParams(parameters: Record<string, unknown>): string {
-  const props = parameters.properties;
-  if (!props || typeof props !== "object" || Array.isArray(props)) return "无参数";
-  const keys = Object.keys(props as Record<string, unknown>);
-  if (!keys.length) return "无参数";
-  const required = new Set(
-    Array.isArray(parameters.required)
-      ? parameters.required.filter((item): item is string => typeof item === "string")
-      : [],
-  );
-  return keys.map((key) => (required.has(key) ? `${key}*` : key)).join(", ");
-}
-
-function buildStarterPluginTemplate(stem: string): string {
-  const safeSlug = stem.replace(/[^a-zA-Z0-9-]/g, "-").replace(/^-+|-+$/g, "") || "custom-plugin";
-  const toolName = `${safeSlug.replace(/-/g, "_")}_echo`.slice(0, 64);
-  const cmdName = `${safeSlug}-ping`;
-  return `import type { VidecyPlugin } from "../src/core/types";
-
-const plugin: VidecyPlugin = {
-  name: "user:${safeSlug}",
-  description: "Starter plugin with command, tool and HTTP route.",
-  setup(ctx) {
-    ctx.registerCommand({
-      name: "${cmdName}",
-      description: "Quick command check from user:${safeSlug}",
-      run(args) {
-        return \`pong: \${args || "ok"} (user:${safeSlug})\`;
-      },
-    });
-
-    ctx.registerTool({
-      name: "${toolName}",
-      description: "Echo input text for quick tool-bus verification",
-      parameters: {
-        type: "object",
-        properties: {
-          text: { type: "string", description: "Text to echo" },
-        },
-        required: ["text"],
-      },
-      execute(args) {
-        return String(args.text ?? "");
-      },
-    });
-
-    ctx.registerRoute({
-      method: "GET",
-      path: "/ping",
-      handler() {
-        return Response.json({ ok: true, plugin: "user:${safeSlug}" });
-      },
-    });
-  },
-};
-
-export default plugin;
-`;
-}
-
-const NEW_PLUGIN_TEMPLATE = `import type { VidecyPlugin } from "../src/core/types";
-
-const customPlugin: VidecyPlugin = {
-  name: "user:custom-demo",
-  description: "Personal hot-reloaded plugin created inside Videcy.",
-  setup(ctx) {
-    ctx.registerCommand({
-      name: "ping",
-      description: "Quick latency & plugin hot-reload check",
-      run(args) {
-        return \`pong! \${args ? \`(\${args})\` : ""} — live from user:custom-demo\`;
-      },
-    });
-  },
-};
-
-export default customPlugin;
-`;
-
-const PLUGIN_TEMPLATES = {
-  command: NEW_PLUGIN_TEMPLATE,
-  routing: `import type { VidecyPlugin } from "../src/core/types";
-
-export default {
-  name: "user:custom-demo",
-  description: "Route [local] prompts to the offline backend.",
-  setup(ctx) {
-    ctx.onBeforeRun(({ request }) => {
-      if (request.prompt.startsWith("[local]")) {
-        request.backendId = "local:harness";
-        request.prompt = request.prompt.slice(7).trim();
-      }
-    });
-  },
-} satisfies VidecyPlugin;
-`,
-  widget: `import type { VidecyPlugin } from "../src/core/types";
-
-export default {
-  name: "user:custom-demo",
-  description: "Show plugin status above the composer.",
-  setup(ctx) {
-    ctx.registerWidget({
-      id: ctx.pluginName,
-      title: "Workspace",
-      slot: "composer",
-      render: () => ({
-        badge: String(ctx.kernel.listPlugins().length),
-        actions: [{ label: "插件状态", command: "plugins" }],
-      }),
-    });
-  },
-} satisfies VidecyPlugin;
-`,
-};
 
 function upsertMessage(messages: MessageRecord[], message: MessageRecord) {
   return messages.some(m => m.id === message.id) ? messages : [...messages, message];
@@ -387,6 +259,13 @@ export function App() {
   const [dialog, setDialog] = useState<"settings" | "usage" | ImageAttachment | null>(null);
   const settingsOpen = dialog === "settings" || dialog === "usage";
   const lightboxImage = settingsOpen ? null : dialog;
+  const lightboxCloseRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!lightboxImage) return;
+    const previous = document.activeElement as HTMLElement | null;
+    lightboxCloseRef.current?.focus();
+    return () => previous?.focus();
+  }, [lightboxImage]);
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const settingsRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
@@ -440,6 +319,7 @@ export function App() {
     });
   }, []);
   const [plugins, setPlugins] = useState<PluginStatus[]>([]);
+  const studioDraftRef = useRef<StudioDraft | null>(null);
   const [pluginFiles, setPluginFiles] = useState<PluginFile[]>([]);
   const [commands, setCommands] = useState<CommandInfo[]>([]);
   const [pluginRoutes, setPluginRoutes] = useState<RouteSummary[]>([]);
@@ -700,24 +580,7 @@ export function App() {
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
 
-  // Plugin editor state
-  const [selectedFile, setSelectedFile] = useState<string>("");
-  const [editorSource, setEditorSource] = useState<string>("");
-  const [newFilename, setNewFilename] = useState<string>("");
-  const [template, setTemplate] = useState<keyof typeof PLUGIN_TEMPLATES>("command");
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>({});
-  const [configDraft, setConfigDraft] = useState<{name: string; text: string} | null>(null);
-  const [updatingPlugin, setUpdatingPlugin] = useState(false);
-  const [verifyingPlugin, setVerifyingPlugin] = useState(false);
-  const verifyReqId = useRef(0);
-  const selectedPlugin = pluginFiles.find(f => f.filename === selectedFile)?.pluginName;
-  const protectedFile = plugins.some(p => p.name === selectedPlugin && p.protected);
-  useEffect(() => setConfigDraft(null), [selectedPlugin]);
-  const configText = configDraft && configDraft.name === selectedPlugin ? configDraft.text
-    : JSON.stringify(selectedPlugin && Object.hasOwn(configs, selectedPlugin) ? configs[selectedPlugin] : {}, null, 2);
-  const [rollbackOnError, setRollbackOnError] = useState<boolean>(true);
-  const [pluginNotice, setPluginNotice] = useState<{ ok: boolean; text: string } | null>(null);
-
   const [pendingAttachmentsBySession, setPendingAttachments] = useState<Record<string,ImageAttachment[]>>({});
   const pending = activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : [];
   const [readingImages,setReadingImages] = useState(false);
@@ -1373,37 +1236,6 @@ export function App() {
     if(isNearBottomRef.current)scrollBottom();
   },[messages,streamingText,streamingThinking,streamingTools]);
 
-  const pluginError = (error: unknown) => setPluginNotice({ ok: false, text: errorText(error) });
-
-  const resetVerification = () => {
-    verifyReqId.current++;
-    setVerifyingPlugin(false);
-    setPluginNotice(null);
-  };
-
-  const openPluginFile = async (filename: string) => {
-    resetVerification();
-    // A later selection or a fresh template supersedes this asynchronous file read.
-    const requestId = verifyReqId.current;
-    try {
-      const res = await api(`/api/plugins/file/${encodeURIComponent(filename)}`);
-      const data = await res.json();
-      if (requestId !== verifyReqId.current) return;
-      resetVerification();
-      setSelectedFile(filename);
-      setConfigDraft(null);
-      setEditorSource(data.source);
-    } catch (error) {
-      if (requestId === verifyReqId.current) pluginError(error);
-    }
-  };
-
-  useEffect(() => {
-    if (tab === "plugins" && !selectedFile && pluginFiles.length > 0) {
-      void openPluginFile(pluginFiles[0]!.filename);
-    }
-  }, [tab, selectedFile, pluginFiles]);
-
   const rowBusy = (id: string) => sessionBusy || runsBySession[id]?.running || sending.has(id) || reading === id;
 
   const patchPendingRef = useRef(false);
@@ -1997,143 +1829,6 @@ export function App() {
     }
   };
 
-  const updatePlugin = async (name: string, field: "enabled" | "config", value: unknown) => {
-    setUpdatingPlugin(true);
-    resetVerification();
-    try {
-      await api(`/api/plugins/${encodeURIComponent(name)}/${field}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [field]: value }),
-      });
-      setPluginNotice({ ok: true, text: name + (field === "config" ? " 配置已保存" : value ? " 已启用" : " 已禁用") });
-    } catch (error) {
-      pluginError(error);
-    } finally {
-      await refreshMetadata();
-      setUpdatingPlugin(false);
-    }
-  };
-
-  const parseConfig = () => {
-    const config: unknown = JSON.parse(configText);
-    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("配置必须是 JSON 对象");
-    return config;
-  };
-
-  const saveConfig = (name: string) => {
-    try {
-      void updatePlugin(name, "config", parseConfig());
-    } catch (error) {
-      pluginError(error);
-    }
-  };
-
-  const handleVerifyPlugin = async () => {
-    const id = ++verifyReqId.current;
-    setPluginNotice(null);
-    try {
-      const config = selectedPlugin && !selectedPlugin.startsWith("core:") ? parseConfig() : undefined;
-      setVerifyingPlugin(true);
-      const res = await api("/api/plugins/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({filename: selectedFile.trim(), source: editorSource, config}),
-      });
-      const result: PluginVerifyResult = await res.json();
-      if (id !== verifyReqId.current) return;
-      const elapsed = `${result.durationMs.toFixed(1)} ms`;
-      if (!result.ok) return pluginError(`Verify failed (${elapsed}) · ${result.error}`);
-      const capabilities = Object.entries(result.capabilities)
-        .filter(([, names]) => names.length)
-        .map(([kind, names]) => `${kind}: ${names.join(", ")}`);
-      const summary = [
-        `Verified "${result.pluginName}" (${elapsed}, ${result.disposablesCount} disposables)`,
-        capabilities.join(" · ") || "无注册能力",
-      ];
-      if (result.missingDependencies?.length) summary.push("缺失依赖 " + result.missingDependencies.join(", "));
-      setPluginNotice({ok: true, text: summary.join(" · ")});
-    } catch (error) {
-      if (id === verifyReqId.current) pluginError(error);
-    } finally {
-      if (id === verifyReqId.current) setVerifyingPlugin(false);
-    }
-  };
-
-  const handleSavePlugin = async () => {
-    const filename = selectedFile.trim();
-    if (!filename) return;
-    resetVerification();
-    try {
-      const res = await api(`/api/plugins/file/${encodeURIComponent(filename)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: editorSource, rollbackOnError }),
-      });
-      const { status } = await res.json();
-      if (status.error) pluginError(status.error);
-      else setPluginNotice({
-        ok: true,
-        text: status.status === "disabled" ? `已保存 "${status.name}"，插件仍处于禁用状态。` : `Hot-reloaded "${status.name}" (${status.disposablesCount} disposables active).`,
-      });
-    } catch (error) {
-      pluginError(error);
-    }
-    await refreshMetadata();
-  };
-
-  const handleCreateNewPlugin = async () => {
-    const raw = newFilename.trim();
-    if (!raw) return;
-    const filename = /\.m?[jt]s$/.test(raw) ? raw : `${raw}.ts`;
-    const name = filename.replace(/\.m?[jt]s$/, "");
-    let source = PLUGIN_TEMPLATES[template];
-    if (/\.m?js$/.test(filename)) {
-      source = source.replace(/^import type .*?;\n\n/, "").replace(/: VidecyPlugin| satisfies VidecyPlugin/g, "");
-    }
-    resetVerification();
-    setSelectedFile(filename);
-    setConfigDraft(null);
-    setEditorSource(source.replace(/user:custom-demo/g, () => `user:${name}`));
-    setNewFilename("");
-    setPluginNotice({ ok: true, text: `Drafted ${filename}. Click "Save & Hot-Reload" to mount.` });
-  };
-
-  const handleNewPluginTemplate = () => {
-    const existingFiles = new Set(pluginFiles.map((f) => f.filename));
-    if (selectedFile) existingFiles.add(selectedFile);
-    const existingPlugins = new Set(plugins.map((p) => p.name));
-    let stem = "custom-plugin";
-    let index = 2;
-    while (existingFiles.has(`${stem}.ts`) || existingPlugins.has(`user:${stem}`)) {
-      stem = `custom-plugin-${index++}`;
-    }
-    const filename = `${stem}.ts`;
-    resetVerification();
-    setSelectedFile(filename);
-    setConfigDraft(null);
-    setEditorSource(buildStarterPluginTemplate(stem));
-    setPluginNotice({
-      ok: true,
-      text: `已预填最小插件模板 ${filename}，可直接点击 "Verify" → "Save & Hot-Reload"。`,
-    });
-  };
-
-  const handleDeletePlugin = async () => {
-    if (!selectedFile) return;
-    resetVerification();
-    try {
-      await api(`/api/plugins/file/${encodeURIComponent(selectedFile)}`, { method: "DELETE" });
-      await refreshMetadata();
-      resetVerification();
-      setSelectedFile("");
-      setEditorSource("");
-      setPluginNotice({ ok: true, text: `Unmounted and deleted ${selectedFile}.` });
-    } catch (error) {
-      pluginError(error);
-    }
-  };
-
   const [rightPanel, setRightPanel] = useState<RightPanel>("none");
   const inspectorOpen = rightPanel === "inspector";
   const sideChatOpen = rightPanel === "sidechat";
@@ -2191,6 +1886,7 @@ export function App() {
   const turnCursor = useRef<string | undefined>(undefined);
   const [paletteOpen, setPaletteOpen] = useState(false);
   useEffect(()=>{if(!paletteOpen)setQuickItems(undefined)},[paletteOpen]);
+  const boardEscapeRef = useRef<(() => boolean) | null>(null);
   const [boardOpen, setBoardOpen] = useState(false);
   const [boardRevision, setBoardRevision] = useState(0);
   const boardWrites = useRef<Promise<unknown>>(Promise.resolve());
@@ -2265,7 +1961,7 @@ export function App() {
       if (boardOpen && e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setBoardOpen(false);
+        if (!boardEscapeRef.current?.()) setBoardOpen(false);
         return;
       }
       const action = matchBinding(e, settings?.keybindings?.overrides);
@@ -3100,216 +2796,42 @@ export function App() {
             </div>
           </div>
           {rightPanel==="outline"&&<OutlinePanel messages={messages} close={()=>setRightPanel("none")}/>}
-          {sideChatOpen && activeSession && <SideChatPanel key={activeSession.id} session={activeSession}
-            backends={backends ?? []} turns={sideChatsBySession[activeSession.id] ?? []}
-            onTurnsChange={turns => setSideChats(prev => ({ ...prev, [activeSession.id]: turns }))}
-            composerDisabled={composerDisabled} onBringBack={bringBackSideChat} onClose={() => setRightPanel("none")} />}
+          {sideChatOpen && activeSession && (
+            <LazyPanelBoundary variant="panel" label="正在加载侧聊…" onRetry={LazySideChatPanel.reset}
+              onClose={() => setRightPanel("none")}>
+              <LazySideChatPanel.Component key={activeSession.id} session={activeSession}
+                backends={backends ?? []} turns={sideChatsBySession[activeSession.id] ?? []}
+                onTurnsChange={turns => setSideChats(prev => ({ ...prev, [activeSession.id]: turns }))}
+                composerDisabled={composerDisabled} onBringBack={bringBackSideChat} onClose={() => setRightPanel("none")} />
+            </LazyPanelBoundary>
+          )}
           {inspectId && <InspectorPanel data={inspection?.context.sessionId === inspectId ? inspection : null}
             onRunAction={runAction} runningAction={runningAction}
             isRunning={isActiveRunning} compacting={!!compactingId} onCompact={() => void handleCompact()}
             compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
           {artifactsOpen && tab === "chat" && activeSession && (
-            <ArtifactPanel maximized={maximized} request={panelRequest} ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
-              key={`${activeSession.id}:${activeSession.cwd}`}
-              sessionId={activeSession.id}
-              cwd={activeSession.cwd}
-              pluginVersion={pluginVersion}
-              onMentionFile={handleInsertFileMention}
-              onRefresh={() => workspaceFilesCacheRef.current.delete(activeSession.cwd)}
-              onClose={() => setRightPanel("none")}
-            />
+            <LazyPanelBoundary variant="panel" label="正在加载工作区…" onRetry={LazyArtifactPanel.reset}
+              onClose={() => setRightPanel("none")}>
+              <LazyArtifactPanel.Component maximized={maximized} request={panelRequest} ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
+                key={`${activeSession.id}:${activeSession.cwd}`}
+                sessionId={activeSession.id}
+                cwd={activeSession.cwd}
+                pluginVersion={pluginVersion}
+                onMentionFile={handleInsertFileMention}
+                onRefresh={() => workspaceFilesCacheRef.current.delete(activeSession.cwd)}
+                onClose={() => setRightPanel("none")}
+              />
+            </LazyPanelBoundary>
           )}
           </div>
         ) : (
-          <div className="plugins-pane">
-            <div className="plugins-list">
-              <div className="section-label">Mounted Kernel Plugins</div>
-              {plugins.map((p) => {
-                const pTools = p.status === "loaded" ? pluginTools.filter((t) => t.pluginName === p.name) : [];
-                const pRoutes = p.status === "loaded" ? pluginRoutes.filter((r) => r.pluginName === p.name) : [];
-                const pCommands = p.status === "loaded" ? commands.filter((c) => c.pluginName === p.name) : [];
-                const pWidgets = p.status === "loaded" ? pluginWidgets.filter((w) => w.pluginName === p.name) : [];
-                const pPresets = p.status === "loaded" ? presets.filter((pr) => pr.pluginName === p.name) : [];
-                const hasCapabilities = pTools.length + pRoutes.length + pCommands.length + pWidgets.length + pPresets.length > 0;
-                return (
-                <div key={p.name} className={`plugin-card ${p.status}`}>
-                  <div className="plugin-card-head">
-                    <strong>{p.name}</strong>
-                    <span className={`badge ${p.status === "error" ? "badge-err" : p.status === "disabled" ? "badge-disabled" : ""}`}>{p.status}</span>
-                  </div>
-                  {p.description && <div className="plugin-desc">{p.description}</div>}
-                  {!!p.dependencies?.length && <div className="plugin-meta">依赖 {p.dependencies.join(", ")}</div>}
-                  <div className="plugin-meta plugin-controls">
-                    <span>disposables: {p.disposablesCount}</span>
-                    {p.name.startsWith("core:") ? <span>内置核心</span> : p.filePath && (
-                      <button className="btn" data-action="toggle-plugin" disabled={updatingPlugin}
-                        onClick={() => void updatePlugin(p.name, "enabled", p.status === "disabled")}>
-                        {p.status === "disabled" ? "启用" : "禁用"}
-                      </button>
-                    )}
-                  </div>
-                  {hasCapabilities && (
-                    <div className="plugin-capabilities">
-                      {pTools.length > 0 && (
-                        <div className="plugin-cap-group">
-                          <span className="plugin-cap-label">Tools ({pTools.length})</span>
-                          <div className="plugin-cap-list">
-                            {pTools.map((t) => (
-                              <div key={t.name} className="plugin-cap-pill plugin-cap-tool" data-cap-kind="tool" title={t.description}>
-                                <code>{t.name}</code>
-                                <span className="plugin-cap-desc">{t.description}</span>
-                                <span className="plugin-cap-params">({summarizeToolParams(t.parameters)})</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {pRoutes.length > 0 && (
-                        <div className="plugin-cap-group">
-                          <span className="plugin-cap-label">Routes ({pRoutes.length})</span>
-                          <div className="plugin-cap-list">
-                            {pRoutes.map((r) => (
-                              <span key={`${r.method} ${r.fullPath}`} className="plugin-cap-pill" data-cap-kind="route">
-                                <code>{r.method} {r.fullPath}</code>
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {pCommands.length > 0 && (
-                        <div className="plugin-cap-group">
-                          <span className="plugin-cap-label">Commands ({pCommands.length})</span>
-                          <div className="plugin-cap-list">
-                            {pCommands.map((c) => (
-                              <span key={c.name} className="plugin-cap-pill" data-cap-kind="command" title={c.description}>
-                                <code>/{c.name}</code>
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {pWidgets.length > 0 && (
-                        <div className="plugin-cap-group">
-                          <span className="plugin-cap-label">Widgets ({pWidgets.length})</span>
-                          <div className="plugin-cap-list">
-                            {pWidgets.map((w) => (
-                              <span key={w.id} className="plugin-cap-pill" data-cap-kind="widget">
-                                {w.title} [{w.slot}]
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {pPresets.length > 0 && (
-                        <div className="plugin-cap-group">
-                          <span className="plugin-cap-label">Presets ({pPresets.length})</span>
-                          <div className="plugin-cap-list">
-                            {pPresets.map((pr) => (
-                              <span key={pr.id} className="plugin-cap-pill" data-cap-kind="preset">
-                                {pr.name}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {p.error && <div className="plugin-err">{p.error}</div>}
-                </div>
-                );
-              })}
-
-              <div className="section-label" style={{ marginTop: 16 }}>
-                Local Files (`plugins/`)
-              </div>
-              <div className="file-list">
-                {pluginFiles.map((f) => (
-                  <button
-                    key={f.filename}
-                    className={`file-item ${selectedFile === f.filename ? "active" : ""}`}
-                    onClick={() => void openPluginFile(f.filename)}
-                  >
-                    {f.filename}
-                  </button>
-                ))}
-              </div>
-
-              <div className="new-plugin-row">
-                <select className="template-select" aria-label="插件模板" value={template}
-                  onChange={e => setTemplate(e.target.value as keyof typeof PLUGIN_TEMPLATES)}>
-                  <option value="command">自定义命令</option>
-                  <option value="routing">智能路由策略</option>
-                  <option value="widget">UI 插槽挂件</option>
-                </select>
-                <input
-                  value={newFilename}
-                  onChange={(e) => setNewFilename(e.target.value)}
-                  placeholder="my-plugin.ts"
-                />
-                <button className="btn" onClick={() => void handleCreateNewPlugin()}>
-                  + Draft
-                </button>
-              </div>
-            </div>
-
-            <div className="plugin-editor">
-              <div className="editor-toolbar">
-                <strong>{selectedFile || "Select or draft a plugin"}</strong>
-                <div className="editor-actions">
-                  <button className="btn" data-action="new-plugin-template" onClick={handleNewPluginTemplate}>
-                    新建插件模板
-                  </button>
-                  <label className="checkbox-label">
-                    <input
-                      type="checkbox"
-                      checked={rollbackOnError}
-                      onChange={(e) => setRollbackOnError(e.target.checked)}
-                    />
-                    Rollback on error
-                  </label>
-                  <button className="btn" data-action="verify-plugin" disabled={!selectedFile || verifyingPlugin}
-                    onClick={() => void handleVerifyPlugin()}>
-                    {verifyingPlugin ? "Verifying..." : "Verify"}
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    disabled={!selectedFile || protectedFile}
-                    onClick={() => void handleSavePlugin()}
-                  >
-                    Save & Hot-Reload
-                  </button>
-                  <button className="btn btn-danger" disabled={!selectedFile} onClick={() => void handleDeletePlugin()}>
-                    Delete
-                  </button>
-                </div>
-              </div>
-
-              {pluginNotice && (
-                <div className={`notice ${pluginNotice.ok ? "notice-ok" : "notice-err"}`}>
-                  {pluginNotice.text}
-                </div>
-              )}
-
-              {selectedPlugin && !selectedPlugin.startsWith("core:") && (
-                <div className="plugin-config-box">
-                  <label htmlFor="plugin-config">JSON 配置 · {selectedPlugin}</label>
-                  <button className="btn" data-action="save-config" disabled={updatingPlugin}
-                    onClick={() => saveConfig(selectedPlugin)}>保存配置</button>
-                  <textarea id="plugin-config" className="config-editor" spellCheck={false} rows={4}
-                    value={configText} onChange={e => { resetVerification(); setConfigDraft({name: selectedPlugin, text: e.target.value}); }} />
-                </div>
-              )}
-              <textarea
-                className="code-editor"
-                readOnly={protectedFile}
-                value={editorSource}
-                onChange={(e) => { resetVerification(); setEditorSource(e.target.value); }}
-                spellCheck={false}
-                placeholder="Select a plugin file on the left to inspect or live-edit..."
-              />
-            </div>
-          </div>
+          <LazyPanelBoundary variant="pane" label="正在加载插件工作室…" onRetry={LazyPluginStudio.reset}
+            onClose={() => setTab("chat")}>
+            <LazyPluginStudio.Component draftRef={studioDraftRef} plugins={plugins} pluginFiles={pluginFiles} commands={commands}
+              pluginRoutes={pluginRoutes} pluginTools={pluginTools} pluginWidgets={pluginWidgets}
+              presets={presets} configs={configs} refreshMetadata={refreshMetadata} request={api} />
+          </LazyPanelBoundary>
         )}
       </main>
       <input
@@ -3327,15 +2849,25 @@ export function App() {
       {lightboxImage && (
         <div className="lightbox-backdrop" onClick={() => setDialog(null)}>
           <div className="lightbox-dialog" role="dialog" aria-modal="true" aria-label={lightboxImage.name}
+            onKeyDown={e => {
+              if (e.key !== "Tab") return;
+              e.preventDefault();
+              lightboxCloseRef.current?.focus();
+            }}
             onClick={e => e.stopPropagation()}>
             <img src={lightboxImage.dataUrl} alt={lightboxImage.name} />
-            <button autoFocus className="btn" data-action="close-lightbox" onClick={() => setDialog(null)}>关闭</button>
+            <button ref={lightboxCloseRef} className="btn" data-action="close-lightbox" onClick={() => setDialog(null)}>关闭</button>
           </div>
         </div>
       )}
-      <BoardModal open={boardOpen} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
-        backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
-        onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
+      {boardOpen && (
+        <LazyPanelBoundary variant="modal" backdropClass="board-backdrop" label="正在加载任务看板…"
+          onClose={() => setBoardOpen(false)} onRetry={LazyBoardModal.reset}>
+          <LazyBoardModal.Component open={boardOpen} escapeHandlerRef={boardEscapeRef} revision={boardRevision} onWrite={writeBoard} activeSession={activeSession} activeWorkspace={activeSession?.cwd}
+            backends={backends ?? []} runsBySession={runsBySession} onClose={()=>setBoardOpen(false)}
+            onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
+        </LazyPanelBoundary>
+      )}
       <SettingsModal key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}

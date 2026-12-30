@@ -83,7 +83,7 @@ export function GeneralSection({
           id="models.toolModelReasoning"
           options={{ default: "默认", low: "低", medium: "中", high: "高" }}
         />
-        <SettingText id="models.titleInstructions" />
+        <SettingText id="models.titleInstructions" multiline />
         <SettingToggle id="models.autoUpdateTitle" />
         <SettingText id="models.visionFallbackModel" hint="主模型不支持视觉时转写图片" />
         <SettingToggle id="chat.acpIdleSleepEnabled" />

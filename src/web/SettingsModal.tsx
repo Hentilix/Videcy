@@ -1,5 +1,7 @@
 import type { PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } from "../core/types";
-import { SettingsShell } from "./settings/SettingsShell";
+import { createLazy, LazyPanelBoundary } from "./LazyPanel";
+
+const LazySettingsShell = createLazy(async () => ({ default: (await import("./settings/SettingsShell")).SettingsShell }));
 
 export interface SettingsModalProps {
   initialTab?:import("../core/settings-schema").SettingsTab;
@@ -27,5 +29,11 @@ export interface SettingsModalProps {
 }
 
 export function SettingsModal(props: SettingsModalProps) {
-  return props.open ? <SettingsShell {...props} /> : null;
+  if (!props.open) return null;
+  return (
+    <LazyPanelBoundary variant="modal" backdropClass="settings-backdrop" label="正在加载设置中心…"
+      onClose={props.onClose} onRetry={LazySettingsShell.reset}>
+      <LazySettingsShell.Component {...props} />
+    </LazyPanelBoundary>
+  );
 }

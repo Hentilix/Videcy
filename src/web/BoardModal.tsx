@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type {
   BoardCardInput,
   BoardCardRecord,
@@ -9,6 +9,7 @@ import type {
 
 interface Props {
   open: boolean;
+  escapeHandlerRef?: RefObject<(() => boolean) | null>;
   revision: number;
   onWrite(method: string, path: string, body?: object): Promise<{session?: SessionRecord}>;
   activeSession: SessionRecord | null;
@@ -34,6 +35,7 @@ export function BoardModal(props: Props) {
 }
 
 function BoardDialog({
+  escapeHandlerRef,
   revision,
   onWrite,
   activeSession,
@@ -62,6 +64,17 @@ function BoardDialog({
     dialog.current?.focus();
     return () => previous?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    if (!escapeHandlerRef) return;
+    escapeHandlerRef.current = () => {
+      if (!draft) return false;
+      setDraft(null);
+      dialog.current?.focus();
+      return true;
+    };
+    return () => { escapeHandlerRef.current = null; };
+  }, [draft, escapeHandlerRef]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -114,7 +127,19 @@ function BoardDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="board-modal" role="dialog" aria-modal="true" aria-label="任务看板" tabIndex={-1} ref={dialog}>
+      <div className="board-modal" role="dialog" aria-modal="true" aria-label="任务看板" tabIndex={-1} ref={dialog}
+        onKeyDown={e => {
+          if (e.key !== "Tab") return;
+          const nodes = Array.from(e.currentTarget.querySelectorAll<HTMLElement>(
+            "button:enabled,input:enabled,textarea:enabled,select:enabled,summary,a[href]",
+          )).filter(node => node.getClientRects().length);
+          const first = nodes[0], last = nodes.at(-1);
+          if (!first || e.target === dialog.current || e.target === (e.shiftKey ? first : last)) {
+            e.preventDefault();
+            ((e.shiftKey ? last : first) ?? dialog.current)?.focus();
+          }
+        }}
+      >
         <header>
           <strong>任务看板</strong>
           <select
