@@ -947,6 +947,7 @@ export class PluginHost {
     const entries = await readdir(this.pluginsDir, { withFileTypes: true });
     return entries
       .filter((e) => e.isFile() && this.isPluginFile(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
       .map((e) => {
         const fullPath = resolve(this.pluginsDir, e.name);
         return {
