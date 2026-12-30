@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$RepoRoot = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")
 $BunCmd = Get-Command bun -ErrorAction SilentlyContinue
 if (-not $BunCmd) {
     Write-Error "Bun was not found on PATH. Install it with: powershell -c `"irm bun.sh/install.ps1 | iex`""
@@ -10,13 +10,20 @@ if (-not $BunCmd) {
 }
 
 $Port = if ($env:VIDECY_PORT) { $env:VIDECY_PORT } else { "3840" }
+if ($Port -notmatch '^[0-9]+$' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
+    throw "VIDECY_PORT must be an integer from 1 to 65535."
+}
+$Port = [int]$Port
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
 $AppUrl = "http://127.0.0.1:$Port"
 
-Push-Location $RepoRoot
+Push-Location -LiteralPath $RepoRoot.Path
 $Proc = $null
 try {
-    if (-not (Test-Path (Join-Path $RepoRoot "dist\web\index.html"))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "dist\web\index.html"))) {
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "node_modules") -PathType Container)) {
+            throw "Missing dist/web/index.html. Extract the complete portable ZIP or run bun install in the source checkout."
+        }
         Write-Host "Building Videcy Web UI..."
         & $BunCmd.Source run build
         if ($LASTEXITCODE -ne 0) {
@@ -24,6 +31,7 @@ try {
         }
     }
 
+    $env:VIDECY_INSTANCE_TOKEN = [guid]::NewGuid().ToString("N")
     $env:PORT = $Port
     $env:VIDECY_PORT = $Port
     $env:VIDECY_CWD = $RepoRoot.Path
@@ -42,13 +50,17 @@ try {
         }
         try {
             $Resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
-            if ($Resp.StatusCode -eq 200) {
-                $Ready = $true
-                break
-            }
-        } catch {
+        } catch [System.Net.WebException], [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
             Start-Sleep -Milliseconds 250
+            continue
         }
+        $Health = $Resp.Content | ConvertFrom-Json
+        if ($Resp.StatusCode -eq 200 -and $Health.ok -is [bool] -and $Health.ok -eq $true -and
+            $Health.PSObject.Properties["instanceToken"] -and $Health.instanceToken -ceq $env:VIDECY_INSTANCE_TOKEN) {
+            $Ready = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
     }
 
     if (-not $Ready) {
@@ -61,7 +73,12 @@ try {
 } finally {
     if ($Proc -and -not $Proc.HasExited) {
         Write-Host "Stopping Videcy daemon (PID $($Proc.Id))..."
-        & taskkill /PID $Proc.Id /T /F 2>$null | Out-Null
+        if (-not $Proc.WaitForExit(1500)) {
+            & taskkill /PID $Proc.Id /T /F
+            if ($LASTEXITCODE -ne 0 -and -not $Proc.HasExited) {
+                Write-Warning "taskkill failed with exit code $LASTEXITCODE"
+            }
+        }
     }
     Pop-Location
 }

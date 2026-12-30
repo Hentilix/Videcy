@@ -8,7 +8,8 @@
     "dev": "bun run src/server/index.ts",
     "dev:web": "vite --port 5173",
     "build": "vite build",
-    "build:exe": "bun run build && cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags=\"-s -w -H=windowsgui\" -o ../dist/Videcy.exe .",
+    "build:exe": "bun run build && cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags=\"-s -w -H=windowsgui\" -o ../dist/Videcy.exe .",
+    "package:windows": "bun run scripts/package-windows.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

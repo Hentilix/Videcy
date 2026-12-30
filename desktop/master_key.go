@@ -35,6 +35,7 @@ func EnsureMasterKey(dataDir string, p protector) (*MasterKeyBootstrap, error) {
 	legacy := filepath.Join(dataDir, "master.key")
 	path := legacy + ".dpapi"
 	plain, err := os.ReadFile(legacy)
+	defer clear(plain)
 	exists := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -46,6 +47,7 @@ func EnsureMasterKey(dataDir string, p protector) (*MasterKeyBootstrap, error) {
 	if os.IsNotExist(err) {
 		if !exists {
 			plain = make([]byte, 32)
+			defer clear(plain)
 			if _, err = rand.Read(plain); err != nil {
 				return nil, err
 			}
@@ -55,7 +57,11 @@ func EnsureMasterKey(dataDir string, p protector) (*MasterKeyBootstrap, error) {
 			return nil, err
 		}
 		verified, err := p.Unprotect(blob)
-		if err != nil || !bytes.Equal(plain, verified) {
+		defer clear(verified)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(plain, verified) {
 			return nil, errors.New("master key protection verification failed")
 		}
 		file, err := os.CreateTemp(dataDir, ".dpapi-*")
@@ -71,7 +77,10 @@ func EnsureMasterKey(dataDir string, p protector) (*MasterKeyBootstrap, error) {
 		if err != nil || closeErr != nil {
 			return nil, errors.Join(err, closeErr)
 		}
-		if err = os.Link(file.Name(), path); err != nil {
+		if err = os.Link(file.Name(), path); errors.Is(err, os.ErrExist) {
+			blob, err = os.ReadFile(path)
+		}
+		if err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -82,10 +91,12 @@ func EnsureMasterKey(dataDir string, p protector) (*MasterKeyBootstrap, error) {
 		return nil, err
 	}
 	if len(key) != 32 || exists && !bytes.Equal(key, plain) {
+		clear(key)
 		return nil, errors.New("invalid or conflicting master keys")
 	}
 	if exists {
-		if err = os.Remove(legacy); err != nil {
+		if err = os.Remove(legacy); err != nil && !errors.Is(err, os.ErrNotExist) {
+			clear(key)
 			return nil, err
 		}
 	}

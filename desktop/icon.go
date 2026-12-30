@@ -24,7 +24,7 @@ func trayIconPNGFor(variant, style string) ([]byte, bool) {
 	if template {
 		bg = color.NRGBA{}
 		border = bg
-		fg = color.NRGBA{255, 255, 255, 255}
+		fg = color.NRGBA{0, 0, 0, 255}
 	}
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {

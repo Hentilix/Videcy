@@ -5,6 +5,7 @@ package main
 import (
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -25,8 +26,8 @@ func killProcessTree(pid int) error {
 }
 
 func showErrorDialog(title, message string) {
-	titlePtr, err1 := syscall.UTF16PtrFromString(title)
-	msgPtr, err2 := syscall.UTF16PtrFromString(message)
+	titlePtr, err1 := syscall.UTF16PtrFromString(strings.ReplaceAll(title, "\x00", ""))
+	msgPtr, err2 := syscall.UTF16PtrFromString(strings.ReplaceAll(message, "\x00", ""))
 	if err1 != nil || err2 != nil {
 		return
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -296,15 +297,17 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   fetch(req) {
     if (new URL(req.url).pathname === "/api/health") {
+      setTimeout(() => {
+        server.stop();
+        console.error("RUNTIME_CRASH");
+        process.exit(3);
+      }, 150);
       return Response.json({ ok: true, instanceToken: token });
     }
     return new Response("not found", { status: 404 });
   },
 });
-setTimeout(() => {
-  server.stop();
-  process.exit(3);
-}, 150);
+
 `
 	d, err := StartDaemon(DaemonConfig{
 		WorkDir:       t.TempDir(),
@@ -327,6 +330,9 @@ setTimeout(() => {
 	}
 	if d.Err() == nil {
 		t.Fatal("expected non-nil Err() after exit(3)")
+	}
+	if !strings.Contains(d.StderrTail(), "RUNTIME_CRASH") {
+		t.Fatal("missing runtime stderr")
 	}
 }
 
@@ -360,5 +366,106 @@ func TestEnsureWebBuiltSkipsWhenPresent(t *testing.T) {
 	// Should succeed without invoking bun when dist/web/index.html already exists.
 	if err := ensureWebBuilt(root, "/nonexistent-bun-binary"); err != nil {
 		t.Fatalf("expected ensureWebBuilt to skip when bundle exists, got: %v", err)
+	}
+}
+
+func TestLoopbackClient(t *testing.T) {
+	client := newLoopbackHTTPClient(time.Second)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil || client.Timeout != time.Second {
+		t.Fatal("loopback transport must bypass proxies and honor timeout")
+	}
+}
+
+func TestDaemonBootstrapAndEOF(t *testing.T) {
+	dir := t.TempDir()
+	entry, err := filepath.Abs("../src/server/index.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VIDECY_DB_PATH", filepath.Join(dir, "test.db"))
+	t.Setenv("VIDECY_PLUGINS_DIR", filepath.Join(dir, "plugins"))
+	if err := os.Mkdir(filepath.Join(dir, "plugins"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := EnsureMasterKey(dir, testProtector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key.Key)
+	d, err := StartDaemon(DaemonConfig{WorkDir: dir, MasterKey: key, EntryArgs: []string{"run", entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	resp, err := newLoopbackHTTPClient(3 * time.Second).Get(d.URL() + "/api/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var settings struct {
+		SecretStorage struct {
+			Backend string
+			Ready   bool
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings.SecretStorage.Backend != "dpapi" || !settings.SecretStorage.Ready {
+		t.Fatal("stdin bootstrap failed")
+	}
+	d.Stop()
+	select {
+	case <-d.Done():
+		if err := d.Err(); err != nil {
+			t.Fatalf("EOF shutdown: %v", err)
+		}
+	default:
+		t.Fatal("still running after EOF")
+	}
+}
+
+func TestDaemonMemoryDatabase(t *testing.T) {
+	dir := t.TempDir()
+	entry, err := filepath.Abs("../src/server/index.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugins := filepath.Join(dir, "plugins")
+	if err := os.Mkdir(plugins, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VIDECY_PLUGINS_DIR", plugins)
+	t.Setenv("VIDECY_DB_PATH", " :memory: ")
+	d, err := StartDaemon(DaemonConfig{WorkDir: dir, EntryArgs: []string{"run", entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	for _, path := range []string{":memory:", ".videcy/videcy.db", "master.key"} {
+		if _, err := os.Stat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected disk state for %q: %v", path, err)
+		}
+	}
+	resp, err := newLoopbackHTTPClient(3*time.Second).Post(d.URL()+"/api/system/open-log-folder", "application/json", strings.NewReader(`{"dryRun":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var result struct {
+		OK, Spawned bool
+		Path        string
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !result.OK || result.Spawned || result.Path != filepath.Join(dir, ".videcy", "logs") {
+		t.Fatalf("unexpected logs response: %+v", result)
+	}
+	var opened string
+	bridge := DesktopBridge{logDir: filepath.Join(resolveDataDir(dir, os.Getenv("VIDECY_DB_PATH")), "logs"), openPath: func(path string) error { opened = path; return nil }}
+	if err := bridge.OpenPath(result.Path); err != nil || opened != result.Path {
+		t.Fatalf("bridge rejected daemon logs: %q %v", opened, err)
 	}
 }

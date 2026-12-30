@@ -22,3 +22,28 @@ func TestDesktopIcons(t *testing.T) {
 		}
 	}
 }
+
+func TestMonochromeForeground(t *testing.T) {
+	for _, variant := range []string{"default", "slate"} {
+		data, _ := trayIconPNGFor(variant, "monochrome")
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		visible := 0
+		for p := range img.Bounds().Dy() {
+			for q := range img.Bounds().Dx() {
+				r, g, b, a := img.At(q, p).RGBA()
+				if a > 0 {
+					visible++
+					if r != 0 || g != 0 || b != 0 {
+						t.Fatalf("%s: nonblack template at %d,%d", variant, q, p)
+					}
+				}
+			}
+		}
+		if visible == 0 {
+			t.Fatal("empty template")
+		}
+	}
+}

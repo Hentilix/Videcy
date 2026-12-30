@@ -30,12 +30,18 @@ func dpapi(proc *syscall.LazyProc, b []byte) ([]byte, error) {
 	salt := dataBlob{uint32(len(entropy)), &entropy[0]}
 	var out dataBlob
 	ok, _, err := proc.Call(uintptr(unsafe.Pointer(&in)), 0, uintptr(unsafe.Pointer(&salt)), 0, 0, cryptProtectUIForbidden, uintptr(unsafe.Pointer(&out)))
+	runtime.KeepAlive(b)
+	runtime.KeepAlive(entropy)
 	runtime.KeepAlive(in)
 	runtime.KeepAlive(salt)
 	if ok == 0 {
 		return nil, err
 	}
-	defer localFree.Call(uintptr(unsafe.Pointer(out.Data)))
+	if out.Data != nil {
+		defer localFree.Call(uintptr(unsafe.Pointer(out.Data)))
+	} else {
+		return nil, errors.New("empty DPAPI output")
+	}
 	result := unsafe.Slice(out.Data, out.Size)
 	defer clear(result)
 	return append([]byte(nil), result...), nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -59,6 +60,9 @@ func (c *DesktopController) ShouldMinimizeToTray() bool {
 }
 func (c *DesktopController) show() { c.window.Restore(); c.window.Show(); c.window.Focus() }
 func (c *DesktopController) Apply(s DesktopSettings) error {
+	if c.window == nil {
+		return errors.New("desktop not ready")
+	}
 	if s.HideTrayIcon || c.tray == nil {
 		s.CloseToTray = false
 		s.MinimizeToTray = false
@@ -98,6 +102,9 @@ func (c *DesktopController) power() {
 	}
 }
 func (c *DesktopController) Run(id string, start bool) {
+	if id == "" {
+		return
+	}
 	if c.runs == nil {
 		c.runs = map[string]bool{}
 	}
@@ -113,29 +120,50 @@ func (c *DesktopController) Stop() { clear(c.runs); c.power() }
 type DesktopBridge struct {
 	controller *DesktopController
 	logDir     string
+	runOnMain  func(func())
+	openPath   func(string) error
+	httpClient *http.Client
+}
+
+func (b *DesktopBridge) onMain(f func()) {
+	if b.runOnMain != nil {
+		b.runOnMain(f)
+		return
+	}
+	mygo.RunOnMain(f)
+}
+
+func (b *DesktopBridge) client() *http.Client {
+	if b.httpClient != nil {
+		return b.httpClient
+	}
+	return newLoopbackHTTPClient(0)
 }
 
 func (b *DesktopBridge) GetCapabilities() map[string]bool {
 	var tray bool
-	mygo.RunOnMain(func() { tray = b.controller.tray != nil })
+	b.onMain(func() { tray = b.controller.tray != nil })
 	return map[string]bool{"tray": tray}
 }
 func (b *DesktopBridge) SyncSettings(settings DesktopSettings) error {
 	var err error
-	mygo.RunOnMain(func() {
-		if b.controller.window == nil {
-			err = errors.New("desktop not ready")
-			return
-		}
+	b.onMain(func() {
 		err = b.controller.Apply(settings)
 	})
 	return err
 }
 func (b *DesktopBridge) OpenPath(path string) error {
-	if !strings.EqualFold(filepath.Clean(path), b.logDir) {
+	cleanLogDir := filepath.Clean(b.logDir)
+	if b.logDir == "" || !strings.EqualFold(filepath.Clean(path), cleanLogDir) {
 		return errors.New("only the log directory can be opened")
 	}
-	return mygo.Shell.OpenPath(b.logDir)
+	if err := os.MkdirAll(cleanLogDir, 0700); err != nil {
+		return err
+	}
+	if b.openPath != nil {
+		return b.openPath(cleanLogDir)
+	}
+	return mygo.Shell.OpenPath(cleanLogDir)
 }
 func (b *DesktopBridge) PickDirectory() (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Directory: true, Title: "选择同步目录"})
@@ -145,7 +173,7 @@ func (b *DesktopBridge) PickDirectory() (string, error) {
 	return paths[0], nil
 }
 
-func fetchDesktopSettings(ctx context.Context, url string) (DesktopSettings, error) {
+func (b *DesktopBridge) fetchDesktopSettings(ctx context.Context, url string) (DesktopSettings, error) {
 	var body struct {
 		Desktop *DesktopSettings `json:"desktop"`
 	}
@@ -155,7 +183,7 @@ func fetchDesktopSettings(ctx context.Context, url string) (DesktopSettings, err
 	if err != nil {
 		return DesktopSettings{}, err
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := b.client().Do(req)
 	if err != nil {
 		return DesktopSettings{}, err
 	}
@@ -188,7 +216,7 @@ func (b *DesktopBridge) subscribe(ctx context.Context, url string) error {
 	if err != nil {
 		return err
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := b.client().Do(req)
 	if err != nil {
 		return err
 	}
@@ -196,12 +224,18 @@ func (b *DesktopBridge) subscribe(ctx context.Context, url string) error {
 	if res.StatusCode != 200 {
 		return fmt.Errorf("events status %d", res.StatusCode)
 	}
+	const maxSSELineBytes = 1 << 20
 	scanner := bufio.NewScanner(res.Body)
+	scanner.Buffer(make([]byte, 0, 16*1024), maxSSELineBytes+2) // Allow CRLF.
 	for scanner.Scan() {
-		line, ok := strings.CutPrefix(scanner.Text(), "data: ")
+		if len(scanner.Bytes()) > maxSSELineBytes {
+			return fmt.Errorf("desktop SSE line exceeds %d bytes", maxSSELineBytes)
+		}
+		line, ok := strings.CutPrefix(scanner.Text(), "data:")
 		if !ok {
 			continue
 		}
+		line = strings.TrimPrefix(line, " ")
 		var frame struct {
 			Event   string
 			Payload struct {
@@ -215,16 +249,18 @@ func (b *DesktopBridge) subscribe(ctx context.Context, url string) error {
 		}
 		switch frame.Event {
 		case "connected":
-			mygo.RunOnMain(func() {
+			b.onMain(func() {
 				c := b.controller
 				c.runs = map[string]bool{}
 				for _, id := range frame.Payload.RunIDs {
-					c.runs[id] = true
+					if id != "" {
+						c.runs[id] = true
+					}
 				}
 				c.power()
 			})
 		case "run:start", "run:end":
-			mygo.RunOnMain(func() { b.controller.Run(frame.Payload.RunID, frame.Event == "run:start") })
+			b.onMain(func() { b.controller.Run(frame.Payload.RunID, frame.Event == "run:start") })
 			continue
 		case "settings:updated":
 			changed := false
@@ -239,7 +275,7 @@ func (b *DesktopBridge) subscribe(ctx context.Context, url string) error {
 		default:
 			continue
 		}
-		settings, err := fetchDesktopSettings(ctx, url)
+		settings, err := b.fetchDesktopSettings(ctx, url)
 		if err != nil {
 			return err
 		}

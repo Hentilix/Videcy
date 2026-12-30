@@ -2,7 +2,7 @@
 
 > **Personal Agentic Development Environment (ADE)** — DeepSeek Harness Microkernel × Alma Workbench Experience.
 >
-> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，方向 C 将 5 个面板按需加载。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
+> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，Phase 6 扩展至 22 个内置插件、28 页设置。Windows x64 便携版可从源码一键打包。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
 
 ---
 
@@ -107,12 +107,12 @@ flowchart TB
 
 ## 设置中心
 
-按 `Mod+,` 打开设置中心。24 页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
+按 `Mod+,` 打开设置中心。28 页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
 
 | 导航 | 页面（按界面顺序） |
 | --- | --- |
 | 主导航（13） | 通用、聊天、外观、配色方案、语音、提供商、智能体团队、项目、技能、MCP、定时任务、快捷键、关于 Videcy |
-| 更多（11） | 网络、数据、Token 节省、插件、网络搜索、Git、提示词模板、密钥、记忆、钩子、使用量 |
+| 更多（15） | 渠道桥、个人代理、联系人、图像生成、网络、数据、Token 节省、插件、网络搜索、Git、提示词模板、密钥、记忆、钩子、使用量 |
 
 按[设置中心路线图](docs/settings-roadmap.md)口径，Phase 1–5 合计 **206 项设置与能力**，包含运行时和桌面端能力。
 
@@ -144,21 +144,26 @@ flowchart TB
 
 ## 前端分包（方向 C）
 
-Vite 入口仅静态加载 `index` 和 `vendor-react`（React、React DOM、scheduler 及打包辅助代码）。命令面板与检查器随入口加载。其余 5 个模块首次打开时通过 `React.lazy` 加载，成功后复用。设置中心的 24 页及控件在同一异步包内，切换页面无需额外加载 JS。
+Vite 生成 12 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，命令面板与检查器随入口加载。其余 10 个包按需加载，包括五个工作台面板、信息图和 Phase 6 的四个独立设置页。设置中心其余 24 页共用 `SettingsShell`。
 
 `LazyPanelBoundary` 用 Suspense 显示加载状态，跟随系统减少动态效果的偏好。加载异常时可重试或关闭。代码块复制结果显示 2 秒。未选会话时禁用「在编辑器中打开」。
 
-| JS 模块 | 体积 kB | gzip kB |
+| JS 模块 | 原始字节 | gzip kB |
 | --- | ---: | ---: |
-| index | 144.11 | 51.42 |
-| vendor-react | 223.08 | 69.17 |
-| SettingsShell | 102.71 | 32.39 |
-| ArtifactPanel | 21.92 | 6.94 |
-| PluginStudio | 13.86 | 4.71 |
-| BoardModal | 6.41 | 2.61 |
-| SideChatPanel | 3.70 | 1.89 |
+| index | 151,654 | 53.82 |
+| vendor-react | 223,078 | 69.17 |
+| SettingsShell | 109,174 | 34.54 |
+| ArtifactPanel | 21,921 | 6.95 |
+| PluginStudio | 13,859 | 4.71 |
+| BoardModal | 6,413 | 2.61 |
+| ChannelsSection | 5,813 | 2.72 |
+| PersonalAgentSection | 4,581 | 2.13 |
+| ImageGenSection | 3,832 | 1.59 |
+| SideChatPanel | 3,701 | 1.89 |
+| InfographicBlock | 2,378 | 1.35 |
+| PeopleSection | 2,069 | 1.11 |
 
-按原始字节计算，首屏 JS 从 510.99 kB 降至 **367.18 kB**，减少 143.80 kB（28.1%）。入口本身缩小 71.8%。表中使用十进制 kB，各项独立四舍五入。
+首屏 JS 共 **374,732 字节**。打包脚本检查首屏合计及每个 JS 文件均小于 500,000 字节。gzip 体积取自 Vite 构建输出，使用十进制 kB。
 
 ## HTTP API
 
@@ -235,33 +240,67 @@ bun run dev:web
 | `PORT` / `VIDECY_PORT` | 守护进程监听端口（绑定 `127.0.0.1`） | `3840` |
 | `VIDECY_CWD` | 默认工作区根目录 | 当前启动目录 |
 | `VIDECY_PLUGINS_DIR` | 本地插件目录 | `<cwd>/plugins` |
-| `VIDECY_DB_PATH` | SQLite 数据库路径 | `<cwd>/.videcy/videcy.db` |
+| `VIDECY_DB_PATH` | SQLite 数据库路径。设为 `:memory:` 时使用内存数据库，日志仍在 `<cwd>/.videcy/logs` | `<cwd>/.videcy/videcy.db` |
 | `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | `api:deepseek` 凭证与接口地址 | `https://api.deepseek.com/v1` |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | `api:openai` 凭证与接口地址 | `https://api.openai.com/v1` |
 
-### 2. Windows 一键启动脚本
+### 2. Windows 浏览器启动脚本
 
-在 PowerShell 中直接运行（自动检查 `bun`、按需构建 `dist/web`、等待 `/api/health` 就绪并打开浏览器，按 `Ctrl+C` 清理进程树）：
+在 PowerShell 中执行 `.\scripts\start-windows.ps1`。脚本检查 Bun、前端资源和端口，在 20 秒内确认 `/api/health` 返回当前实例标识后打开浏览器。默认端口为 3840，可设置 `VIDECY_PORT`（1–65535）。按 Ctrl+C 退出时先等待 1.5 秒，仍在运行才强制结束进程树。
+
+### 3. Windows x64 桌面版与便携包
+
+安装 [Bun](https://bun.sh) 并加入 PATH，安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。校验 ZIP，完整解压后双击 `videcy-win-x64\Videcy.exe`。保留同级的服务端源码、插件与前端资源。运行便携版无需 Go 或 `node_modules`。
+
+在 PowerShell 中进入下载目录，先核对 ZIP，再按清单检查解压后的文件。
 
 ```powershell
-.\scripts\start-windows.ps1
+$zip = "videcy-win-x64.zip"
+$expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(" ")[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw "ZIP checksum mismatch" }
+Expand-Archive -LiteralPath $zip -DestinationPath .
+Get-Content -LiteralPath .\videcy-win-x64\SHA256SUMS.txt | ForEach-Object {
+    $hash, $path = $_ -split "  ", 2
+    if ((Get-FileHash -LiteralPath (Join-Path "videcy-win-x64" $path) -Algorithm SHA256).Hash -ne $hash) {
+        throw "Checksum mismatch for $path"
+    }
+}
 ```
 
-### 3. Windows 纯 Go 原生桌面壳（`desktop/` · `egoist/mygo`）
-
-`desktop/` 提供了一个无 CGO（`CGO_ENABLED=0`）的轻量 Go 桌面壳，启动本地 Bun 守护进程并托管 Edge WebView2 窗口与系统托盘（`显示 Videcy` / `退出 Videcy`）。
-
-在仓库根目录安装依赖后执行以下命令。构建机需要 Bun 和 Go 1.27.3+。
+从源码构建需要 Bun 和 Go 1.27.3+。在仓库根目录执行以下命令。
 
 ```bash
-bun run build:exe
+bun install --frozen-lockfile
+bun run package:windows
+cd dist/release
+sha256sum -c videcy-win-x64.zip.sha256
+unzip -tq videcy-win-x64.zip
+(cd videcy-win-x64 && sha256sum -c SHA256SUMS.txt)
 ```
 
-脚本先将前端写入 `dist/web/`，再交叉编译 Windows x64 GUI 启动器 `dist/Videcy.exe`。在 Windows 上保留仓库、依赖与 `dist/` 目录结构，确保 PATH 中有 Bun 并已安装 Edge WebView2 Runtime，然后双击启动器。单独复制 exe 缺少后端和工作台资源。
+`bun run build:exe` 构建 `dist/web/` 和纯 Go 的 `dist/Videcy.exe`。`bun run package:windows` 调用该构建，再用 Bun 内置的 `node:zlib` 生成固定时间戳、按路径排序的 ZIP。相同工具链与输入下可比较两次构建的 EXE 和 ZIP 哈希。
 
-桌面壳查找含 `src/server/index.ts` 的工作目录，也可通过 `-cwd` 或 `VIDECY_CWD` 指定。缺少 `dist/web/index.html` 时会自动执行 `bun run build`。默认优先使用 `127.0.0.1:3840`，端口占用时选择空闲端口。可用 `-port` 或 `VIDECY_PORT` 显式指定。关闭窗口隐藏到托盘，选择「退出 Videcy」停止守护进程。
+重复打包会先校验原发布目录的 `SHA256SUMS.txt`。若已运行便携版并生成了 `.videcy/`，或目录中有额外文件、文件改动、清单缺失，打包会中止。请先退出程序并将原目录整体移至安全位置。
 
-更多细节参见 [desktop/README.md](desktop/README.md)。
+```text
+dist/release/
+├── videcy-win-x64.zip
+├── videcy-win-x64.zip.sha256
+└── videcy-win-x64/
+    ├── Videcy.exe
+    ├── dist/web/
+    ├── src/{server,core,backends}/
+    ├── plugins/
+    ├── scripts/start-windows.ps1
+    ├── package.json
+    ├── LICENSE
+    ├── README.md
+    └── SHA256SUMS.txt
+```
+
+桌面壳默认使用 `127.0.0.1:3840`，被占用时选择空闲端口。可用 `-port` 或 `VIDECY_PORT` 固定端口，用 `-cwd` 或 `VIDECY_CWD` 指定含 `src/server/index.ts` 的目录。默认关闭窗口会隐藏到托盘，选择「退出 Videcy」停止守护进程。
+
+默认数据目录为工作目录下的 `.videcy`，包含 `videcy.db`、`master.key.dpapi` 和 `logs`。指定数据库文件时使用其父目录。WebView2 数据保存在 `%LOCALAPPDATA%\Videcy\WebView2`。登录启动使用 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `Videcy` 值。详见[桌面壳文档](desktop/README.md)。
 
 ---
 
@@ -348,7 +387,7 @@ export default {
 
 ## 验证与质量基线（Verification）
 
-2026-12-30 在 Linux、Bun 1.5.0、Vite 6.4.6 下实测。DOM 测试复用环境已有的 `@mixmark-io/domino`。以下路径对应本机安装，其他环境可通过 `DOMINO_PATH` 指向该包目录。部分离线集成测试需允许监听本机临时端口。
+2026-12-30 基于 `main @ 816b471` 与方向 B 改动，在 Linux x86-64、Bun 1.5.0、Vite 6.4.6、Go 1.27.5 下采集。DOM 测试使用 `@mixmark-io/domino@2.3.0`，可将 `DOMINO_PATH` 指向已安装的包目录。CI 在临时目录安装该测试工具。完整集成测试需要允许监听本机临时端口和启动子进程。
 
 ```bash
 export DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino
@@ -356,17 +395,25 @@ bun run typecheck
 bun test
 bun run build
 bun run scripts/workbench-verify.ts
+(cd desktop && go test -race -v ./... && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...)
+bun run package:windows
 git diff --check
 ```
 
-| 命令 | 实测结果 |
+| 命令 | 覆盖范围与构建基线 |
 | --- | --- |
-| `bun run typecheck` | 通过，0 个 TypeScript 错误 |
-| `bun test tests/lazy-panel.test.ts` | 2 项通过，覆盖懒加载拒绝与重试、复制反馈复位和文本切换 |
-| `bun test` | 宿主机实测 54 个文件，620 项全部通过（620 pass / 0 fail），19,619 次断言 |
-| `bun run build` | 84 个模块，7 个 JS 包，无 500 kB 告警，首屏 JS 367,184 字节 |
-| `scripts/workbench-verify.ts` | 152/152 组通过，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
+| `bun run typecheck` | 0 个 TypeScript 错误 |
+| `bun test` | 60 个文件、694 项测试，包含本地 HTTP、SSE 与子进程集成测试 |
+| `bun test tests/package-windows.test.ts` | 6 项通过、83 次断言，覆盖 ZIP、路径过滤、PE 头、重复打包数据保护和替换失败回滚 |
+| `bun run build` | 89 个模块、12 个 JS 包，首屏 374,732 字节，最大单包 223,078 字节 |
+| `bun run scripts/workbench-verify.ts` | 156 组通过，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
+| `go test -race -v ./...` | 29 个顶层测试，覆盖桌面桥、主密钥、回环健康检查、守护进程与 EOF 退出 |
+| `go vet ./...` | Linux 与 Windows amd64 静态检查通过 |
+| `bun run package:windows` | PE32+ x86-64 GUI，连续两次构建的 EXE 和 ZIP 分别具有相同 SHA-256 |
+| `unzip -tq`、`sha256sum -c` | ZIP 与解压后 69 个文件校验通过，清单自身除外 |
 | `git diff --check` | 通过 |
+
+新解压的便携包包含 22 个受保护插件。通过 `/api/plugins` 可区分文件插件与 6 个 `core:*` 服务，`/api/health` 的 `pluginsCount` 统计两者，合计 28。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
 
 ---
 

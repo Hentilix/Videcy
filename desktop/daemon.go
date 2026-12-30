@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultHealthTimeout = 15 * time.Second
+	defaultHealthTimeout = 20 * time.Second
 	serverEntryRelPath   = "src/server/index.ts"
 	webIndexRelPath      = "dist/web/index.html"
 )
@@ -38,6 +38,7 @@ type DaemonConfig struct {
 
 type Daemon struct {
 	cmd      *exec.Cmd
+	stderr   *tailBuffer
 	stdin    io.WriteCloser
 	port     int
 	token    string
@@ -149,9 +150,15 @@ type healthResponse struct {
 	InstanceToken string `json:"instanceToken"`
 }
 
+var loopbackTransport = &http.Transport{Proxy: nil}
+
+func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Transport: loopbackTransport, Timeout: timeout}
+}
+
 func waitForHealth(baseURL, expectedToken string, timeout time.Duration, done <-chan struct{}, exitErr func() error) error {
 	healthURL := strings.TrimRight(baseURL, "/") + "/api/health"
-	client := &http.Client{Timeout: time.Second}
+	client := newLoopbackHTTPClient(time.Second)
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -298,7 +305,10 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 
 	portStr := strconv.Itoa(port)
 	for _, item := range os.Environ() {
-		name, _, _ := strings.Cut(item, "=")
+		name, value, _ := strings.Cut(item, "=")
+		if strings.EqualFold(name, "VIDECY_DB_PATH") {
+			item = "VIDECY_DB_PATH=" + strings.TrimSpace(value)
+		}
 		if !strings.EqualFold(name, "VIDECY_MASTER_KEY") && !strings.EqualFold(name, "VIDECY_KEY_BOOTSTRAP") {
 			cmd.Env = append(cmd.Env, item)
 		}
@@ -335,11 +345,12 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 		}
 	}
 	d := &Daemon{
-		cmd:   cmd,
-		stdin: stdin,
-		port:  port,
-		token: token,
-		done:  make(chan struct{}),
+		cmd:    cmd,
+		stderr: stderr,
+		stdin:  stdin,
+		port:   port,
+		token:  token,
+		done:   make(chan struct{}),
 	}
 	go func() {
 		d.exitErr = cmd.Wait()
@@ -354,6 +365,10 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+func (d *Daemon) StderrTail() string {
+	return d.stderr.String()
 }
 
 func (d *Daemon) URL() string {

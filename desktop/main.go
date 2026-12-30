@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -50,57 +51,106 @@ func desktopWindowOptions(url string) mygo.WindowOptions {
 	}
 }
 
-func fatalStartup(msg string) {
-	log.Printf("videcy-desktop: %s", msg)
-	showErrorDialog("Videcy 启动失败", msg)
-	os.Exit(1)
+var webViewAvailable = mygo.WebViewAvailable
+
+func preflightWebView(goos string, avail func() bool) error {
+	if goos == "windows" && !avail() {
+		return errors.New("未检测到 Microsoft Edge WebView2 Runtime。请安装 Evergreen Runtime 后重试。\nhttps://developer.microsoft.com/microsoft-edge/webview2/")
+	}
+	return nil
 }
 
-func parseEnvPort() int {
+func parseEnvPort() (int, error) {
 	raw := strings.TrimSpace(os.Getenv("VIDECY_PORT"))
 	if raw == "" {
-		return 0
+		return 0, nil
 	}
-	p, err := strconv.Atoi(raw)
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 0 || port > 65535 {
+		return 0, fmt.Errorf("invalid VIDECY_PORT %q (expected 0..65535)", raw)
+	}
+	return port, nil
+}
+
+func resolveExplicitWorkDir(cwd string) (string, error) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return "", errors.New("-cwd must not be blank")
+	}
+	abs, err := filepath.Abs(cwd)
 	if err != nil {
-		return 0
+		return "", fmt.Errorf("resolve -cwd: %w", err)
 	}
-	return p
+	if !hasServerEntry(abs) {
+		return "", fmt.Errorf("-cwd %q does not contain %s", abs, serverEntryRelPath)
+	}
+	return abs, nil
+}
+
+func resolveDataDir(workDir, dbEnv string) string {
+	db := strings.TrimSpace(dbEnv)
+	if db == "" || db == ":memory:" {
+		return filepath.Join(workDir, ".videcy")
+	}
+	if !filepath.IsAbs(db) {
+		db = filepath.Join(workDir, db)
+	}
+	return filepath.Dir(db)
 }
 
 func main() {
-	cwdFlag := flag.String("cwd", "", "Videcy workspace directory containing src/server/index.ts")
-	portFlag := flag.Int("port", parseEnvPort(), "Local HTTP port for the Videcy Bun daemon (0 = auto)")
-	bunFlag := flag.String("bun", os.Getenv("VIDECY_BUN"), "Path to the bun executable")
-	minimized := flag.Bool("minimized", false, "Start hidden in the system tray")
-	flag.Parse()
-
-	workDir := strings.TrimSpace(*cwdFlag)
-	if workDir == "" {
-		exePath, _ := os.Executable()
-		resolved, err := ResolveWorkDir(exePath)
-		if err != nil {
-			fatalStartup(err.Error())
-		}
-		workDir = resolved
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		log.Printf("videcy-desktop: %v", err)
+		showErrorDialog("Videcy 启动失败", err.Error())
+		os.Exit(1)
 	}
+}
 
-	dataDir := filepath.Join(workDir, ".videcy")
-	if db := os.Getenv("VIDECY_DB_PATH"); db != "" {
-		if !filepath.IsAbs(db) {
-			db = filepath.Join(workDir, db)
-		}
-		dataDir = filepath.Dir(db)
-	}
-	dataDir, err := filepath.Abs(dataDir)
+func run(args []string) error {
+	port, err := parseEnvPort()
 	if err != nil {
-		fatalStartup(err.Error())
+		return err
 	}
+	flags := flag.NewFlagSet("Videcy", flag.ContinueOnError)
+	cwdFlag := flags.String("cwd", "", "Videcy workspace directory containing src/server/index.ts")
+	portFlag := flags.Int("port", port, "Local HTTP port for the Videcy Bun daemon (0 = auto)")
+	bunFlag := flags.String("bun", os.Getenv("VIDECY_BUN"), "Path to the bun executable")
+	minimized := flags.Bool("minimized", false, "Start hidden in the system tray")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *portFlag < 0 || *portFlag > 65535 {
+		return fmt.Errorf("invalid port: %d", *portFlag)
+	}
+	var explicitCwd bool
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			explicitCwd = true
+		}
+	})
+	var workDir string
+	if explicitCwd {
+		workDir, err = resolveExplicitWorkDir(*cwdFlag)
+	} else {
+		exePath, exeErr := os.Executable()
+		if exeErr != nil {
+			return exeErr
+		}
+		workDir, err = ResolveWorkDir(exePath)
+	}
+	if err != nil {
+		return err
+	}
+	if err := preflightWebView(runtime.GOOS, webViewAvailable); err != nil {
+		return err
+	}
+
+	dataDir := resolveDataDir(workDir, os.Getenv("VIDECY_DB_PATH"))
 	var master *MasterKeyBootstrap
 	if runtime.GOOS == "windows" {
 		master, err = EnsureMasterKey(dataDir, systemProtector{})
 		if err != nil {
-			fatalStartup(err.Error())
+			return err
 		}
 	}
 	daemon, err := StartDaemon(DaemonConfig{
@@ -113,19 +163,19 @@ func main() {
 		clear(master.Key)
 	}
 	if err != nil {
-		fatalStartup(fmt.Sprintf("failed to start daemon: %v", err))
+		return fmt.Errorf("failed to start daemon: %w", err)
 	}
 	defer daemon.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	initial, err := fetchDesktopSettings(ctx, daemon.URL())
+	bridge := &DesktopBridge{logDir: filepath.Join(dataDir, "logs")}
+	initial, err := bridge.fetchDesktopSettings(ctx, daemon.URL())
 	if err != nil {
-		daemon.Stop()
-		fatalStartup(err.Error())
+		return err
 	}
 	controller := &DesktopController{settings: initial, login: mygo.App.SetOpenAtLogin, keepAwake: func() func() { return mygo.Power.KeepAwake("Videcy 正在运行任务", false) }}
-	bridge := &DesktopBridge{controller: controller, logDir: filepath.Join(dataDir, "logs")}
+	bridge.controller = controller
 	if runtime.GOOS == "windows" {
 		mygo.Bind(bridge)
 	}
@@ -134,6 +184,8 @@ func main() {
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		cancel()
 		controller.Stop()
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		daemon.Stop()
 	})
 
@@ -208,13 +260,14 @@ func main() {
 				return
 			}
 			msg := fmt.Sprintf("Videcy 后端进程意外退出：%v", daemon.Err())
+			if tail := daemon.StderrTail(); tail != "" {
+				msg += "\nstderr:\n" + tail
+			}
 			log.Printf("videcy-desktop: %s", msg)
 			showErrorDialog("Videcy 后端异常退出", msg)
 			mygo.App.Quit()
 		}()
 	})
 
-	if err := mygo.App.Run(); err != nil {
-		fatalStartup(err.Error())
-	}
+	return mygo.App.Run()
 }

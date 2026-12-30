@@ -17,7 +17,8 @@ func (testProtector) Unprotect(b []byte) ([]byte, error) {
 	if !bytes.HasPrefix(b, []byte("protected")) {
 		return nil, errors.New("locked")
 	}
-	return b[9:], nil
+	// DPAPI returns a new buffer that can be cleared independently.
+	return bytes.Clone(b[9:]), nil
 }
 func TestMasterKey(t *testing.T) {
 	for _, legacy := range []bool{true, false} {
@@ -82,5 +83,58 @@ func TestSystemProtector(t *testing.T) {
 	blob[len(blob)-1] ^= 1
 	if _, err := dpapiUnprotect(blob); err == nil {
 		t.Fatal("accepted altered blob")
+	}
+}
+
+// Hold both callers after their initial read so both attempt to publish.
+type racingProtector struct {
+	testProtector
+	ready  chan struct{}
+	resume chan struct{}
+}
+
+func (p racingProtector) Protect(b []byte) ([]byte, error) {
+	p.ready <- struct{}{}
+	<-p.resume
+	return p.testProtector.Protect(b)
+}
+
+func TestMasterKeyConcurrentCreation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		dir := t.TempDir()
+		if legacy {
+			if err := os.WriteFile(filepath.Join(dir, "master.key"), bytes.Repeat([]byte{42}, 32), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := racingProtector{ready: make(chan struct{}, 2), resume: make(chan struct{})}
+		type result struct {
+			key *MasterKeyBootstrap
+			err error
+		}
+		results := make(chan result, 2)
+		for range 2 {
+			go func() { k, err := EnsureMasterKey(dir, p); results <- result{k, err} }()
+		}
+		for range 2 {
+			select {
+			case <-p.ready:
+			case early := <-results:
+				close(p.resume)
+				t.Fatalf("unexpected early return: %v", early.err)
+			}
+		}
+		close(p.resume)
+		a, b := <-results, <-results
+		saved, err := EnsureMasterKey(dir, testProtector{})
+		if a.err != nil || b.err != nil || err != nil {
+			t.Fatalf("creation: %v, %v; reopen: %v", a.err, b.err, err)
+		}
+		if bytes.Equal(saved.Key, make([]byte, 32)) {
+			t.Fatal("published a cleared key")
+		}
+		if !bytes.Equal(a.key.Key, saved.Key) || !bytes.Equal(b.key.Key, saved.Key) {
+			t.Fatal("creators did not agree with published key")
+		}
 	}
 }

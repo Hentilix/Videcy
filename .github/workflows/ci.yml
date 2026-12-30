@@ -1,0 +1,45 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+      - run: bun install --frozen-lockfile
+      - name: Prepare isolated DOM test environment
+        run: |
+          mkdir "$RUNNER_TEMP/dom"
+          cd "$RUNNER_TEMP/dom"
+          echo '{"private":true}' > package.json
+          bun add --ignore-scripts @mixmark-io/domino@2.3.0
+          echo "DOMINO_PATH=$PWD/node_modules/@mixmark-io/domino" >> "$GITHUB_ENV"
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build
+      - run: bun run scripts/workbench-verify.ts
+      - name: Check desktop shell
+        working-directory: desktop
+        run: |
+          go test -race -v ./...
+          go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+      - run: bun run package:windows
+      - name: Verify portable archive and extracted files
+        working-directory: dist/release
+        run: |
+          sha256sum -c videcy-win-x64.zip.sha256
+          unzip -q videcy-win-x64.zip -d "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/videcy-win-x64"
+          sha256sum -c SHA256SUMS.txt
+          test ! -e node_modules

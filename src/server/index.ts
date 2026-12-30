@@ -6,7 +6,8 @@ const port = Number(process.env.PORT || process.env.VIDECY_PORT || 3840);
 const pluginsDir = process.env.VIDECY_PLUGINS_DIR
   ? resolve(process.env.VIDECY_PLUGINS_DIR)
   : resolve(cwd, "plugins");
-const dbPath = process.env.VIDECY_DB_PATH ? resolve(process.env.VIDECY_DB_PATH) : resolve(cwd, ".videcy/videcy.db");
+const rawDb = process.env.VIDECY_DB_PATH?.trim();
+const dbPath = rawDb === ":memory:" ? ":memory:" : rawDb ? resolve(rawDb) : resolve(cwd, ".videcy/videcy.db");
 const staticDir = resolve(cwd, "dist/web");
 
 let secretKeyMaterial: Buffer | undefined;
