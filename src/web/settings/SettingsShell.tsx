@@ -1,3 +1,5 @@
+import {DataSection} from "./sections/DataSection";
+import {NetworkSection} from "./sections/NetworkSection";
 import {VoiceSection} from "./sections/VoiceSection";
 import {t} from "../i18n";
 import {ThemesSection} from "./sections/ThemesSection";
@@ -29,6 +31,7 @@ import { GitSection } from "./sections/GitSection";
 import { ProjectsSection } from "./sections/ProjectsSection";
 import { AgentsSection } from "./sections/AgentsSection";
 const MORE_TABS = new Set<SettingsTab>([
+  "network","data",
   "prompts",
   "memory",
   "plugins",
@@ -40,6 +43,7 @@ const MORE_TABS = new Set<SettingsTab>([
   "usage",
 ]);
 const tabs: Record<SettingsTab, string> = {
+  network:"网络",data:"数据",
   general: "通用",
   chat: "聊天",
   appearance: "外观",
@@ -92,6 +96,7 @@ export function SettingsShell(props: SettingsModalProps) {
     setError("");
   }
   const provider = [...(settings?.providers ?? []), ...(settings?.acpProviders ?? [])].find((p) => p.id === path[0]);
+  const readOnly = settings?.secretStorage?.ready === false;
   const lang=settings?.general.language??"zh-CN";
   const [detail, setDetail] = useState(!!props.initialTab);
   const [query, setQuery] = useState("");
@@ -318,7 +323,7 @@ export function SettingsShell(props: SettingsModalProps) {
                 tabs[tab]
               )}
             </h2>
-            {settings && !searching && targets.length > 0 && (
+            {settings && !readOnly && !searching && targets.length > 0 && (
               <button
                 className="btn"
                 disabled={busy || !!confirm || !!danger}
@@ -330,6 +335,10 @@ export function SettingsShell(props: SettingsModalProps) {
             )}
             {close}
           </header>
+          {readOnly && <div role="alert" data-settings-locked="">
+            只读模式 · {settings.secretStorage.error}。部分设置显示默认值。
+            <button className="btn" onClick={onRetry}>重新读取</button>
+          </div>}
           {danger && (
             <InlineConfirm
               label="确认"
@@ -353,7 +362,7 @@ export function SettingsShell(props: SettingsModalProps) {
             className="settings-body"
             data-section={tab}
             aria-busy={busy}
-            disabled={busy || !!danger || !!confirm}
+            disabled={readOnly || busy || !!danger || !!confirm}
           >
             {error && <div role="alert">{error}</div>}
             {!settings &&
@@ -390,6 +399,8 @@ export function SettingsShell(props: SettingsModalProps) {
                         .map((m) => <option key={p.id + m.id} value={p.id + "::" + m.id} />),
                     )}
                   </datalist>
+                  {tab==="network"&&<NetworkSection/>}
+                  {tab==="data"&&<DataSection/>}
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
                   {tab === "skills" && <SkillsSection {...section} />}
                   {tab === "plugins" && (

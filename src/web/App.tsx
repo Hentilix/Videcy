@@ -1060,6 +1060,7 @@ export function App() {
       });
       const data = await response.json();
       setSettings(prev=>prev && {...prev,[ns]:data[ns]});
+      if(ns==="desktop") await window.__VIDECY_DESKTOP__?.syncSettings?.(data.desktop);
     });
   }
 
@@ -1083,8 +1084,9 @@ export function App() {
       });
       const data = await res.json();
       if(section==="custom-themes")setSettings(prev=>prev&&{...prev,customThemes:data.customThemes,themes:data.themes});
+      else if(section==="secrets")refreshSettings();
       else setSettings(prev => prev && { ...prev, [section]: data[section],...(section==="providers"&&{acpProviders:data.acpProviders}) });
-      if (section === "providers") void refreshMetadata();
+      if (section === "providers") {refreshSettings();void refreshMetadata();}
     }).finally(() => {
       if (providerId) setSavingProviders(prev => prev.filter(id => id !== providerId));
     });
@@ -1210,7 +1212,7 @@ export function App() {
     const reqId = ++sessionsReqIdRef.current;
     const current = () => mountedRef.current && reqId === sessionsReqIdRef.current;
     try {
-      const { sessions, groups, archivedCount }: { sessions: SessionRecord[]; groups: string[]; archivedCount:number } =
+      const { sessions, groups, archivedCount, readOnly }: { sessions: SessionRecord[]; groups: string[]; archivedCount:number; readOnly?:boolean } =
         await (await api(sessionPath.current)).json();
       if (!current()) return;
       setSessions(sessions);
@@ -1219,7 +1221,7 @@ export function App() {
       if (!sessions.some(s => s.id === activeSessionIdRef.current)) {
         selectSession(sessions[0]?.id ?? null);
       }
-      return sessions;
+      return readOnly ? undefined : sessions;
     } catch (error) {
       if (current()) reportError(error);
     }
@@ -1316,7 +1318,7 @@ export function App() {
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
       if (event === "settings:updated") {
-        if(payload.namespaces.includes("sessions")){void refreshSessions();return}
+        if(payload.namespaces.includes("sessions")){void refreshSessions();if(payload.namespaces.length===1)return}
         refreshSettings();
         if (payload.namespaces.includes("providers") || payload.namespaces.includes("agents")) void refreshMetadata();
         return;

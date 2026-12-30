@@ -5,7 +5,11 @@ import { SENSITIVE_PROVIDER_HEADER,buildCloudflareGatewayUrl,normalizeProviderBa
 import { createDeltaRedactor, omitImageData, redactText, redactToolOutput, snapshotToolInput } from "../core/redaction";
 import type { ChatSettings, AgentBackend, KernelView, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, SecretsService, UnifiedEvent } from "../core/types";
 
+import {createGuardedFetch,type GuardedFetch} from "../core/network";
 export interface OpenAiCompatConfig extends ProviderDescriptor {
+  guardedFetch?:GuardedFetch;
+  resolveNetworkSettings?:()=>import("../core/types").NetworkSettings;
+  checkCredentials?:()=>void;
   resolveChatSettings?: () => ChatSettings;
   resolveOverride?: () => ProviderRuntimeOverride | undefined;
   kernel?: KernelView;
@@ -119,9 +123,11 @@ export async function fetchProviderModels(
   provider: ProviderDescriptor,
   config: ProviderRuntimeOverride,
   signal: AbortSignal,
+  guardedFetch=createGuardedFetch(),
+  redactions = new Set<string>(),
 ) {
   const { headers, modelsUrl, tagsUrl } = apiTransport(provider, config);
-  const request = (url: string) => fetch(url, { headers, signal, redirect: "error" });
+  const request = (url: string) => guardedFetch(url, { headers, signal, redirect: "error" }, { redactions, providerHeaders: config.customHeaders });
   let res = await request(modelsUrl);
   if (res.status === 404 && config.requireApiKey === false) {
     await res.body?.cancel();
@@ -142,7 +148,7 @@ export async function fetchProviderModels(
     chunks.push(value);
   }
   const text = Buffer.concat(chunks).toString();
-  if (!res.ok) throw Object.assign(new Error("HTTP " + res.status + ": " + text), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error("HTTP " + res.status + ": " + redactText(text, redactions)), { status: res.status });
   const data = JSON.parse(text);
   const list: unknown[] = data.data ?? data.models;
   if (!Array.isArray(list)) throw new Error("无效的模型列表");
@@ -150,12 +156,14 @@ export async function fetchProviderModels(
     ...new Set(
       list
         .map((item: any) => item?.id ?? item?.name ?? item?.model)
-        .filter((v): v is string => typeof v === "string" && !!v.trim() && v.length <= 160 && !/[\x00-\x1f]/.test(v)),
+        .filter((v): v is string => typeof v === "string" && !!v.trim() && v.length <= 160 && !/[\x00-\x1f]/.test(v))
+        .map((id) => redactText(id, redactions)),
     ),
   ];
 }
 
 export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBackend {
+  const send=config.guardedFetch??createGuardedFetch({settings:config.resolveNetworkSettings});
   const defaultMaxToolRounds =
     typeof config.maxToolRounds === "number" && Number.isFinite(config.maxToolRounds) && config.maxToolRounds >= 0
       ? Math.floor(config.maxToolRounds)
@@ -175,6 +183,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
       return o?.enabled!==false&&(o?.requireApiKey===false||!!(o?.apiKey||process.env[config.apiKeyEnv]?.trim()||Object.keys(o?.modelApiKeys??{}).length));
     },
     async run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void> {
+      config.checkCredentials?.();
       const override = config.resolveOverride?.();
       const model = req.model?.trim() || override?.defaultModel?.trim() || config.defaultModel;
       const options = override?.models?.find((m) => m.id === model);
@@ -325,13 +334,13 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         let response: Response;
         try {
           for(let attempt=0;;attempt++){
-          response = await fetch(chatUrl, {
+          response = await send(chatUrl, {
             method: "POST",
             headers,
             redirect: "error",
             body: JSON.stringify(anthropic ? anthropicBody(requestBody, messages) : requestBody),
             signal: req.signal,
-          });
+          },{llm:true, redactions:secrets, providerHeaders:override?.customHeaders});
           if(response.status!==429||!req.autoResumeRateLimit||attempt>=3)break;
           const header=response.headers.get("Retry-After");
           const wait=header?(/^\d+$/.test(header)?Number(header)*1000:Date.parse(header)-Date.now()):NaN;
@@ -458,8 +467,13 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
             processChunk({choices:[{delta:choice.message, finish_reason:choice.finish_reason}], usage:result.usage});
             }
           }
+          const idle=config.resolveNetworkSettings?.().streamIdleTimeoutMs;
           while (reader && !sawDone) {
-            const { done, value } = await reader.read();
+            let timer:ReturnType<typeof setTimeout>|undefined;
+            const read=reader.read();
+            const {done,value}=await (idle ? Promise.race([read,new Promise<never>((_,reject)=>{
+              timer=setTimeout(()=>reject(new Error("SSE 流空闲超时")),idle);
+            })]).finally(()=>clearTimeout(timer)) : read);
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
 

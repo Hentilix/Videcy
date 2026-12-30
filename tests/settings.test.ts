@@ -64,6 +64,11 @@ test("malformed settings degrade independently without touching plugin config", 
   db.close();
   await app.close();
   app = await createVidecyApp(options());
+  const locked = await call("/settings");
+  expect(locked.secretStorage.decryptErrors).toEqual(["secrets", "providers"]);
+  expect(locked.prompts).toEqual([]);
+  expect(app.store.deleteSetting("settings:secrets")).toBe(true);
+  expect(app.store.deleteSetting("settings:providers")).toBe(true);
   const snapshot = await call("/settings");
   expect(snapshot.general).toEqual({
     language: "zh-CN", translateTargetLanguage: "auto", autoResumeRateLimit: false,
@@ -76,7 +81,6 @@ test("malformed settings degrade independently without touching plugin config", 
   expect(snapshot.prompts).toEqual([]);
   expect(snapshot.secrets).toEqual([]);
   expect(snapshot.providers).toHaveLength(2);
-  expect(app.store.deleteSetting("settings:providers")).toBe(true);
   expect(app.store.deleteSetting("settings:providers")).toBe(false);
 });
 
@@ -93,8 +97,9 @@ test("public responses mask both key sizes, omit secrets and immediately resolve
     const { provider: view } = await call(provider, "PUT", { apiKey });
     expect(view).toMatchObject({ apiKeyMask, apiKeySource: "settings", apiKeyConfigured: true });
     expect(await available()).toBe(true);
-    expect((await call("/settings")).secrets).toEqual([meta]);
-    expect(await call("/settings/secrets")).toEqual({ secrets: [meta] });
+    const listed = { ...meta, encrypted: true, decryptError: false };
+    expect((await call("/settings")).secrets).toEqual([listed]);
+    expect(await call("/settings/secrets")).toEqual({ secrets: [listed] });
     await call("/sessions/" + session.id + "/export?format=json");
   }
   const view = (await call(provider, "PUT", { baseUrl: "https://example.com/v1///" })).provider;

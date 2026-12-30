@@ -1,4 +1,5 @@
-import { controlCharacters, pinnedFetch, validateWebUrl, type ResolveHostFn } from "../src/core/web-guard";
+import {createGuardedFetch} from "../src/core/network";
+import { controlCharacters, validateWebUrl, type ResolveHostFn } from "../src/core/web-guard";
 export { isBlockedHostname, isBlockedIpAddress, pinnedFetch, validateWebUrl, type ResolveHostFn } from "../src/core/web-guard";
 import { createStreamRedactor, redactText, redactToolOutput } from "../src/core/redaction";
 import type { RuntimeService, WebSearchSettings, SecretsService, VidecyPlugin } from "../src/core/types";
@@ -211,9 +212,13 @@ export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
               const limit = clamp(args.limit, 5, 1, 10);
               const maxChars = clamp(args.maxChars, 12000, 200, 50000);
               let target = value;
+              const runtime=ctx.getService<RuntimeService>("runtime");
+              const policy=search?(deps.getSearchSettings?.() ?? runtime?.settings?.getWebSearch()):undefined;
+              const network=runtime?.settings?.getNetwork();
+              const guardOptions={...deps,preferIpv4:network?.preferIpv4};
+              const send=createGuardedFetch({settings:network?()=>network:undefined,dataDir:runtime?.dataDir,
+                fetchFn:deps.fetchFn,secrets:ctx.getService<SecretsService>("secrets")});
               if (search) {
-                const policy =
-                  deps.getSearchSettings?.() ?? ctx.getService<RuntimeService>("runtime")?.settings?.getWebSearch();
                 if (policy && policy.engine !== "duckduckgo") {
                   const { engine, mcpServer, mcpTool, apiKeySecret } = policy;
                   if (engine === "mcp") {
@@ -256,11 +261,9 @@ export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
                   }
                   guard(remote.href);
                   guard(userAgent);
-                  const checked = await validateWebUrl(remote.href, deps);
+                  const checked = await validateWebUrl(remote.href, guardOptions);
                   if (!checked.ok) throw Error(checked.error);
-                  const response = deps.fetchFn
-                    ? await deps.fetchFn(remote.href, init)
-                    : await pinnedFetch(remote, checked.resolvedIps[0], init);
+                  const response = await send(remote,init,{ip:checked.resolvedIps[0],proxyUrl:policy.proxyUrl,redactions:secrets});
                   const page = await readPage(response, maxBytes, signal, secrets);
                   if (!response.ok) throw Error("Search HTTP " + response.status);
                   const data = JSON.parse(page.text);
@@ -285,16 +288,14 @@ export function createWebToolsPlugin(deps: WebToolsDeps = {}): VidecyPlugin {
                 const canonical = new URL(target);
                 guard(canonical.href);
                 guard(canonical.hostname);
-                const checked = await validateWebUrl(target, deps);
+                const checked = await validateWebUrl(target, guardOptions);
                 if (!checked.ok) throw new Error(checked.error);
                 signal.throwIfAborted();
                 const { url, resolvedIps } = checked;
                 guard(url.href);
                 guard(userAgent);
                 const init: RequestInit = { redirect: "manual", signal, headers: { "User-Agent": userAgent } };
-                const response = deps.fetchFn
-                  ? await deps.fetchFn(url.href, init)
-                  : await pinnedFetch(url, resolvedIps[0], init);
+                const response = await send(url,init,{ip:resolvedIps[0],proxyUrl:policy?.proxyUrl,redactions:secrets});
                 if (signal.aborted) {
                   await response.body?.cancel().catch(() => {});
                   signal.throwIfAborted();

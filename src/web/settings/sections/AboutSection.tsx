@@ -1,7 +1,22 @@
-import { useEffect, useState } from "react";
+import { PreferenceContext, SettingSelect, SettingGroup, resource } from "../controls";
+import { useContext, useEffect, useState } from "react";
 import type { SystemAboutInfo } from "../../../core/types";
 
 export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
+  const { settings, change } = useContext(PreferenceContext)!;
+  const [release, setRelease] = useState<SystemAboutInfo["latestRelease"]>();
+  const [busy, setBusy] = useState(false);
+  async function check() {
+    setBusy(true);
+    setError("");
+    try {
+      setRelease(await resource("system/check-update", { method: "POST", body: "{}" }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   const [info, setInfo] = useState<SystemAboutInfo>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -10,7 +25,9 @@ export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
     fetch("/api/system/about", { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error("无法读取版本信息 · " + response.status);
-        setInfo(await response.json());
+        const result = await response.json();
+        setInfo(result);
+        setRelease(result.latestRelease);
       })
       .catch((err) => {
         if (!controller.signal.aborted) setError(String(err));
@@ -21,6 +38,42 @@ export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
   return (
     <section className="setting-group">
       <h3>Videcy</h3>
+      <SettingGroup title="版本更新">
+        <SettingSelect id="updates.checkFrequency" options={{ manual: "仅手动", daily: "每天", weekly: "每周" }} />
+        <button className="btn" disabled={busy} data-action="check-update" onClick={check}>
+          {busy ? "检查中…" : "立即检查"}
+        </button>
+        {release && (
+          <div className="settings-card">
+            <strong>
+              {settings.updates.skippedVersion === release.latestVersion
+                ? "已跳过"
+                : release.hasUpdate || release.skipped
+                  ? "发现新版本"
+                  : "已是最新版本"}{" "}
+              · {release.latestVersion}
+            </strong>
+            <p>{release.notes}</p>
+            <a href={release.releaseUrl} target="_blank" rel="noreferrer">
+              前往发布页
+            </a>
+            {(release.hasUpdate || release.skipped) && (
+              <button
+                className="btn"
+                data-action="skip-version"
+                onClick={() =>
+                  change("updates", {
+                    skippedVersion:
+                      settings.updates.skippedVersion === release.latestVersion ? "" : release.latestVersion,
+                  })
+                }
+              >
+                {settings.updates.skippedVersion === release.latestVersion ? "取消跳过" : "跳过此版本"}
+              </button>
+            )}
+          </div>
+        )}
+      </SettingGroup>
       <div className="setting-row">
         版本 {info.version}
         <button

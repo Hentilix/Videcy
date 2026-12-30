@@ -1,11 +1,16 @@
 import { presets, validTheme } from "./theme-registry";
 import type { CustomThemeDefinition, UiSettings, VoiceSettings } from "./types";
 import {validateToolsPatch,validateKeybindingsPatch,validateVoicePatch,validateThemesPatch} from "./settings-schema";
-import { statSync } from "node:fs";
-import { publicBackendId, snapshotToolInput, redactText } from "./redaction";
+import { dirname, resolve } from "node:path";
+import { SecretCrypto, SecretCryptoError } from "./secret-crypto";
+import type { SecretStorageStatus, NetworkSettings } from "./types";
+import { validateNetworkPatch,validateSystemPatch,validateDesktopPatch,validateDataPatch,validateUpdatesPatch } from "./settings-schema";
+import { readFileSync, statSync } from "node:fs";
+import { publicBackendId, sensitiveBackendId, snapshotToolInput, redactText, secretAtModelSeparator } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
   AcpProviderConfigPatch,AcpProviderDescriptor,AcpProviderStatusView,CloudflareGatewayConfig,
+  AgentsSettings,
   ChatSettings,
   GeneralSettings,
   PromptTemplate,
@@ -20,7 +25,7 @@ import type {
 
 import type { SessionRecord, SettingsNamespace } from "./types";
 import {
-  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS,
+  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS, isFixedSetting,
   validateAgentsPatch,validateProjectsPatch,validateGitPatch,validateWebSearchPatch,validateModelsPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
   validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
 } from "./settings-schema";
@@ -44,6 +49,7 @@ export const RESERVED_SECRET_KEYS = new Set([
   "DYLD_LIBRARY_PATH",
   "PYTHONPATH",
   "RUBYOPT",
+  "VIDECY_KEY_BOOTSTRAP","VIDECY_MASTER_KEY",
   "VIDECY_CWD",
   "VIDECY_PORT",
   "VIDECY_PLUGINS_DIR",
@@ -57,7 +63,7 @@ export function maskApiKey(raw: string): string {
 }
 
 type ProviderRecord = ProviderRuntimeOverride & { custom?:boolean;updatedAt?:number };
-type SecretRecord = { value: string; note?: string; updatedAt: number };
+type SecretRecord = Omit<SecretMetadata, "key"> & { value: string };
 type PromptInput = Omit<PromptTemplate, "id" | "updatedAt">;
 type PromptPatch = Partial<Omit<PromptInput, "description"> & { description: string | null }>;
 
@@ -69,10 +75,10 @@ function checkFields(input: object, fields: string[]) {
   if (Object.keys(input).some((key) => !fields.includes(key))) throw new SettingsError("未知设置字段");
 }
 
-function secretNote(note: unknown, value: string): {note?: string} {
+function secretNote(note: unknown, value: string | null): {note?: string} {
   if (note == null) return {};
   if (typeof note !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(note) || note.trim().length > 160 ||
-      note.includes(value) || (value.trim() && note.includes(value.trim())))
+      (value && (note.includes(value) || (value.trim() && note.includes(value.trim())))))
     throw new SettingsError("备注限 160 字符，不能包含控制字符或密钥");
   return note.trim() ? { note: note.trim() } : {};
 }
@@ -297,7 +303,9 @@ export function publicModelSpec(spec: string, values: readonly string[], hasBack
   const { backendId, model } = parseNewChatModelSpec(spec);
   if (!backendId) return spec;
   const id = publicBackendId(backendId, values, hasBackend);
-  return model ? id + "::" + redactText(model, values) : id;
+  if (!model) return id;
+  const visible = id + "::" + redactText(model, values);
+  return secretAtModelSeparator(spec, values) || secretAtModelSeparator(visible, values) ? "" : visible;
 }
 
 function promptFields({ name, title, description, content }: PromptInput): PromptInput {
@@ -337,8 +345,179 @@ export class SettingsManager {
   constructor(
     private store: SessionStore,
     private providers: readonly ProviderDescriptor[],
+    material?:Uint8Array,
   ) {
     this.ensureSchemaVersion();
+    this.crypto=new SecretCrypto(store.dbPath===":memory:" ? undefined : dirname(resolve(store.dbPath)),material);
+    this.store.transaction(()=>this.inspectCredentials(true));
+  }
+
+  private crypto: SecretCrypto;
+
+  // Only detached SQLite JSON or a fresh clone is transformed here.
+  private mapCredentials(ns: string, rows: unknown, map: (value: string, scope: string) => string | null) {
+    if (!isRecord(rows)) return;
+    for (const [id, row] of Object.entries(rows)) {
+      if (!isRecord(row)) continue;
+      if (ns === "secrets") {
+        if (typeof row.value === "string") row.value = map(row.value, "secret:" + id);
+        continue;
+      }
+      const acp = ns === "acp_providers";
+      const base = (acp ? "acp:" : "provider:") + id + ":";
+      if (!acp && typeof row.apiKey === "string") row.apiKey = map(row.apiKey, base + "apiKey");
+      for (const [field, label] of acp
+        ? [["env", "env"]]
+        : [
+            ["modelApiKeys", "model"],
+            ["customHeaders", "header"],
+          ]) {
+        const values = row[field];
+        if (isRecord(values))
+          for (const [k, v] of Object.entries(values))
+            if (typeof v === "string" && (label === "model" || SENSITIVE_PROVIDER_HEADER.test(k)))
+              values[k] = map(v, base + label + ":" + k);
+      }
+    }
+  }
+
+  private inspectCredentials(migrate: boolean) {
+    const status: SecretStorageStatus = {
+      ...this.crypto.info,
+      ready: this.crypto.info.backend !== "dpapi-locked",
+      encryptedCount: 0,
+      plaintextCount: 0,
+      decryptErrors: [],
+    };
+    const changes: Record<string, unknown> = {};
+    for (const ns of ["secrets", "providers", "acp_providers"]) {
+      const key = "settings:" + ns;
+      let rows;
+      try {
+        rows = this.store.getSetting(key);
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+        status.decryptErrors.push(ns);
+        continue;
+      }
+      this.mapCredentials(ns, rows, (value, scope) => {
+        if (value.startsWith("enc:v1:")) {
+          status.encryptedCount++;
+          try {
+            this.crypto.decrypt(value, scope);
+          } catch (e) {
+            if (!(e instanceof SecretCryptoError)) throw e;
+            status.decryptErrors.push(scope);
+          }
+        } else {
+          status.plaintextCount++;
+          if (migrate && status.ready) {
+            changes[key] = rows;
+            return this.crypto.encrypt(value, scope);
+          }
+        }
+        return value;
+      });
+    }
+    if (status.decryptErrors.length || !status.ready) {
+      status.error = status.ready ? "密钥解密失败，请先修复密钥或恢复数据库" : "请使用 Windows 桌面端解锁主密钥";
+      status.ready = false;
+    } else if (migrate && status.plaintextCount) this.store.setSettings(changes);
+    return status;
+  }
+
+  getSecretStorageStatus() {
+    return this.inspectCredentials(false);
+  }
+  requireUnlocked(status = this.getSecretStorageStatus()) {
+    if (!status.ready) throw new SecretCryptoError(status.error);
+  }
+  migratePlaintextSecrets() {
+    const status = this.store.transaction(() => this.inspectCredentials(true));
+    this.requireUnlocked(status);
+    return status.plaintextCount;
+  }
+
+  private decodeCredential(value: string, scope: string, metadataOnly: boolean) {
+    try {
+      return this.crypto.decrypt(value, scope);
+    } catch (e) {
+      if (!(e instanceof SecretCryptoError) || !metadataOnly) throw e;
+      // Provider patches remove null fields, including individual model keys.
+      return null;
+    }
+  }
+
+  private saveCredentials(ns: string, rows: unknown) {
+    this.requireUnlocked();
+    const copy = structuredClone(rows);
+    this.mapCredentials(ns, copy, (value, scope) => this.crypto.encrypt(value, scope));
+    this.store.setSetting("settings:" + ns, copy);
+  }
+
+  exportProviderSettings() {
+    const records = { ...this.readProviders(), ...this.readAcp() };
+    for (const row of Object.values(records)) {
+      if ("apiKey" in row) delete row.apiKey;
+      if ("modelApiKeys" in row) delete row.modelApiKeys;
+      const fields = "env" in row ? row.env : "customHeaders" in row ? row.customHeaders : undefined;
+      if (fields)
+        for (const name of Object.keys(fields)) if (SENSITIVE_PROVIDER_HEADER.test(name)) delete fields[name];
+    }
+    return records;
+  }
+
+  exportRawCredentials() {
+    this.requireUnlocked();
+    return { secrets: this.readSecrets(true), providers: this.readProviders(), acpProviders: this.readAcp() };
+  }
+
+  getNetwork() {
+    return this.read("network", structuredClone(SETTINGS_DEFAULTS.network), (v) =>
+      this.mergeNetwork(SETTINGS_DEFAULTS.network, v),
+    );
+  }
+  getData() {
+    return this.read("data", structuredClone(SETTINGS_DEFAULTS.data), (v) => ({
+      ...SETTINGS_DEFAULTS.data,
+      ...validateDataPatch(v),
+    }));
+  }
+  getSystem() {
+    return this.read("system", structuredClone(SETTINGS_DEFAULTS.system), (v) => ({
+      ...SETTINGS_DEFAULTS.system,
+      ...validateSystemPatch(v),
+    }));
+  }
+  getDesktop() {
+    return this.read("desktop", structuredClone(SETTINGS_DEFAULTS.desktop), (v) => ({
+      ...SETTINGS_DEFAULTS.desktop,
+      ...validateDesktopPatch(v),
+    }));
+  }
+  getUpdates() {
+    return this.read("updates", structuredClone(SETTINGS_DEFAULTS.updates), (v) => ({
+      ...SETTINGS_DEFAULTS.updates,
+      ...validateUpdatesPatch(v),
+    }));
+  }
+
+  private publicNetwork(network: NetworkSettings) {
+    return {
+      ...this.publicFields(network),
+      proxy: this.publicFields(network.proxy, ["host", "username", "noProxy", "passwordSecret"]),
+    };
+  }
+  testNetwork(input: Record<string, unknown>) {
+    this.checkSecrets(input, "network");
+    return this.mergeNetwork(this.getNetwork(), "proxy" in input ? { proxy: input.proxy } : {});
+  }
+  mergeNetwork(current: NetworkSettings, patch: unknown) {
+    const changes = validateNetworkPatch(patch);
+    const proxy = { ...current.proxy, ...changes.proxy };
+    if (proxy.enabled && ["http", "https"].includes(proxy.type) && (!proxy.host || !proxy.port))
+      throw new SettingsError("代理主机与端口不能为空");
+    return { ...current, ...changes, proxy };
   }
 
   private ensureSchemaVersion() {
@@ -365,10 +544,12 @@ export class SettingsManager {
     const show = (v: string) => publicModelSpec(v, values, hasBackend);
     return {
       ...chat,
-      selectionActions: publicProviderFields(chat.selectionActions, values),
+      selectionActions: chat.selectionActions
+        .filter(a => isFixedSetting("selectionActions", "id", a.id) || redactText(a.id, values) === a.id)
+        .map(a => ({ ...a, label: redactText(a.label, values), prompt: redactText(a.prompt, values) })),
       skillModel: show(chat.skillModel),
       newChatModel: show(chat.newChatModel),
-      fallbackModels: chat.fallbackModels.map(show),
+      fallbackModels: chat.fallbackModels.map(show).filter(Boolean),
       autoCompactSummaryModel: show(chat.autoCompactSummaryModel),
     };
   }
@@ -377,6 +558,14 @@ export class SettingsManager {
       ...SETTINGS_DEFAULTS.agents,
       ...validateAgentsPatch(v),
     }));
+  }
+  private publicAgents(agents: AgentsSettings, hasBackend: (id: string) => boolean) {
+    const values = this.collectRedactionValues();
+    return {
+      ...agents,
+      codingAgentBackendId: publicBackendId(agents.codingAgentBackendId, values, hasBackend),
+      externalEditor: agents.externalEditor === "auto" ? "auto" : redactText(agents.externalEditor, values),
+    };
   }
   getProjects() {
     return this.read("projects", { ...SETTINGS_DEFAULTS.projects }, (v) => ({
@@ -428,9 +617,9 @@ export class SettingsManager {
     const values = this.collectRedactionValues();
     for (const spec of specs)
       if (spec && spec !== "auto") {
-        const { backendId, model } = parseNewChatModelSpec(spec);
+        const { backendId } = parseNewChatModelSpec(spec);
         if (backendId && !hasBackend(backendId)) throw new SettingsError("后端未注册");
-        if (backendId && values.some((v) => backendId === v || model?.includes(v)))
+        if (backendId && publicModelSpec(spec, values, hasBackend) !== spec)
           throw new SettingsError("模型规格含有密钥");
       }
   }
@@ -481,14 +670,26 @@ export class SettingsManager {
       .filter((theme) => redactText(theme.id, values) === theme.id)
       .map((theme) => ({ ...theme, name: redactText(theme.name, values) }));
   }
-  private checkSecrets(input: unknown) {
+  private publicThemePreferences(themes = this.getThemes()) {
     const values = this.collectRedactionValues();
-    function visit(v: unknown) {
-      if (typeof v === "string" && (redactText(v, values) !== v || /\bsk-[\w-]{10,}/.test(v)))
-        throw new SettingsError("设置包含密钥");
-      if (v && typeof v === "object") Object.values(v).forEach(visit);
+    for (const key of ["lightPreset", "darkPreset"] as const) {
+      const id = themes[key];
+      if (!presets.some(p => p.id === id) && redactText(id, values) !== id)
+        themes[key] = SETTINGS_DEFAULTS.themes[key];
     }
-    visit(input);
+    return themes;
+  }
+  private checkSecrets(input: unknown, namespace: string) {
+    const values = this.collectRedactionValues();
+    function visit(v: unknown, parent: string, key: string) {
+      if (typeof v === "string" && !isFixedSetting(parent, key, v) &&
+          (redactText(v, values) !== v || /\bsk-[\w-]{10,}/.test(v)))
+        throw new SettingsError("设置包含密钥");
+      if (Array.isArray(v)) v.forEach(item => visit(item, parent, key));
+      else if (v && typeof v === "object")
+        for (const [field, child] of Object.entries(v)) visit(child, key, field);
+    }
+    visit(input, "", namespace);
   }
   customTheme(method: string, id: string | undefined, body: Record<string, unknown>) {
     const customThemes = this.getCustomThemes(),
@@ -499,7 +700,7 @@ export class SettingsManager {
       body,
       method === "DELETE" ? [] : create ? ["id", "name", "base", "colors"] : ["name", "base", "colors"],
     );
-    this.checkSecrets(body);
+    this.checkSecrets(body, "customThemes");
     const index = customThemes.findIndex((t) => t.id === id);
     if (!create && index < 0) throw new SettingsError("主题不存在", 404);
     let theme: CustomThemeDefinition | undefined;
@@ -518,15 +719,31 @@ export class SettingsManager {
     if (themes.darkPreset === id && theme?.base !== "dark") themes.darkPreset = SETTINGS_DEFAULTS.themes.darkPreset;
     this.store.setSettings({ "settings:customThemes": customThemes, "settings:themes": themes });
     const visible = this.publicThemes();
-    return { ok: true, theme: visible.find((item) => item.id === theme?.id), customThemes: visible, themes };
+    return { ok: true, theme: visible.find((item) => item.id === theme?.id), customThemes: visible, themes: this.publicThemePreferences(themes) };
   }
-  getPublicSnapshot(hasBackend: (id: string) => boolean): PublicSettingsSnapshot {
+  getPublicSnapshot(hasBackend: (id: string) => boolean, secretStorage = this.getSecretStorageStatus()): PublicSettingsSnapshot {
+    if (!secretStorage.ready) {
+      // Never copy free text from the database without a complete redaction set.
+      const defaults = structuredClone(SETTINGS_DEFAULTS);
+      const chat = this.getChat(), ui = this.getUi();
+      return {
+        ...defaults, desktop: this.getDesktop(), security: this.getSecurity(), tools: this.getTools(),
+        general: { ...this.getGeneral(), defaultBackendId: defaults.general.defaultBackendId },
+        chat: { ...chat, selectionActions: defaults.chat.selectionActions, fallbackModels: [],
+          skillModel: "", newChatModel: "", autoCompactSummaryModel: "" },
+        ui: { ...ui, fontFamily: "", codeFontFamily: "", terminalFontFamily: "", strongColor: "" },
+        providers: [], acpProviders: [], customThemes: [], prompts: [],
+        secretStorage, secrets: this.listSecrets(secretStorage),
+      };
+    }
     return {
-      tools:this.getTools(), themes:this.getThemes(), keybindings:this.getKeybindings(), voice:this.publicVoice(this.getVoice()), customThemes:this.publicThemes(),
-      agents: this.publicFields(this.getAgents()),
+      network:this.publicNetwork(this.getNetwork()), data:this.publicFields(this.getData()), system:this.publicFields(this.getSystem(),["terminalShell"]),
+      desktop:this.getDesktop(), updates:this.publicFields(this.getUpdates(),["skippedVersion"]),
+      tools:this.getTools(), themes:this.publicThemePreferences(), keybindings:this.getKeybindings(), voice:this.publicVoice(this.getVoice()), customThemes:this.publicThemes(),
+      agents: this.publicAgents(this.getAgents(), hasBackend),
       projects: this.publicFields(this.getProjects()),
-      git: this.publicFields(this.getGit()),
-      webSearch: this.publicFields(this.getWebSearch()),
+      git: this.publicFields(this.getGit(), ["commitInstructions", "defaultRemote", "defaultBaseBranch", "branchPrefix"]),
+      webSearch: this.publicFields(this.getWebSearch(), ["proxyUrl", "apiKeySecret", "mcpServer", "mcpTool"]),
       general: this.publicGeneral(this.getGeneral(), hasBackend),
       chat: this.publicChat(this.getChat(), hasBackend),
       ui: this.publicUi(this.getUi()),
@@ -536,7 +753,8 @@ export class SettingsManager {
       acpProviders: this.listAcpProviders(),
       providers: this.listProviders(),
       prompts: this.listPrompts(),
-      secrets: this.listSecrets(),
+      secretStorage,
+      secrets: this.listSecrets(secretStorage),
     };
   }
 
@@ -553,7 +771,8 @@ export class SettingsManager {
     const next = { ...this.getGeneral(), ...validateGeneralPatch(patch) };
     if (patch.defaultBackendId !== undefined) {
       if (!hasBackend(next.defaultBackendId)) throw new SettingsError("后端未注册");
-      if (this.collectRedactionValues().includes(next.defaultBackendId)) throw new SettingsError("后端标识符含有密钥");
+      if (publicBackendId(next.defaultBackendId, this.collectRedactionValues(), hasBackend) !== next.defaultBackendId)
+        throw new SettingsError("后端标识符含有密钥");
     }
     this.store.setSetting("settings:general", next);
     return next;
@@ -589,12 +808,58 @@ export class SettingsManager {
   updateNamespace(ns: string, patch: Record<string, unknown>, hasBackend: (id: string) => boolean) {
     if (["agents", "git", "projects", "webSearch", "memory"].includes(ns)) {
       const values = this.collectRedactionValues();
-      if (Object.values(patch).some((v) => typeof v === "string" && redactText(v, values) !== v))
+      if (Object.entries(patch).some(([key, v]) => {
+        if (typeof v !== "string" || isFixedSetting(ns, key, v)) return false;
+        if (ns === "agents" && key === "codingAgentBackendId") return sensitiveBackendId(v, values);
+        return redactText(v, values) !== v;
+      }))
         throw new SettingsError("设置包含密钥");
     }
-    if(ns==="chat")this.checkSecrets(patch.selectionActions);
-    if(["ui","voice","keybindings","themes","tools"].includes(ns))this.checkSecrets(patch);
+    if(ns==="chat")this.checkSecrets(patch.selectionActions, "selectionActions");
+    if(["network","system","updates","data","desktop","ui","voice","keybindings","themes","tools"].includes(ns))this.checkSecrets(patch, ns);
     switch (ns) {
+      case "network": {
+        const next = this.mergeNetwork(this.getNetwork(), patch);
+        const path = next.caCertPath;
+        if (
+          path &&
+          (!statSync(path, { throwIfNoEntry: false })?.isFile() ||
+            !readFileSync(path, "utf8").includes("-----BEGIN CERTIFICATE-----"))
+        )
+          throw new SettingsError("需要有效的 PEM 文件");
+        this.store.setSetting("settings:network", next);
+        return this.publicNetwork(next);
+      }
+      case "data": {
+        const next = { ...this.getData(), ...validateDataPatch(patch) };
+        if (next.syncDir && !statSync(next.syncDir, { throwIfNoEntry: false })?.isDirectory())
+          throw new SettingsError("同步目录不存在");
+        this.store.setSetting("settings:data", next);
+        return this.publicFields(next);
+      }
+      case "system": {
+        const next = { ...this.getSystem(), ...validateSystemPatch(patch) };
+        if (
+          next.terminalShell &&
+          !statSync(Bun.which(next.terminalShell) ?? "", { throwIfNoEntry: false })?.isFile()
+        )
+          throw new SettingsError("Shell 必须是可执行文件");
+        this.store.setSetting("settings:system", next);
+        return this.publicFields(next, ["terminalShell"]);
+      }
+      case "desktop": {
+        const next = { ...this.getDesktop(), ...validateDesktopPatch(patch) };
+        if (next.hideTrayIcon)
+          Object.assign(next, { startMinimized: false, minimizeToTray: false, closeToTray: false });
+        this.store.setSetting("settings:desktop", next);
+        return next;
+      }
+      case "updates": {
+        const next = { ...this.getUpdates(), ...validateUpdatesPatch(patch) };
+        this.store.setSetting("settings:updates", next);
+        return this.publicFields(next, ["skippedVersion"]);
+      }
+
       case "tools": {
         const next = { ...this.getTools(), ...validateToolsPatch(patch) };
         this.store.setSetting("settings:tools", next);
@@ -609,7 +874,7 @@ export class SettingsManager {
         )
           throw new SettingsError("主题不存在或明暗模式不匹配");
         this.store.setSetting("settings:themes", next);
-        return next;
+        return this.publicThemePreferences(next);
       }
       case "keybindings": {
         const next = { ...this.getKeybindings(), ...validateKeybindingsPatch(patch) };
@@ -626,7 +891,7 @@ export class SettingsManager {
         const next = { ...this.getAgents(), ...validateAgentsPatch(patch) };
         if (next.codingAgentBackendId && !hasBackend(next.codingAgentBackendId)) throw new SettingsError("后端未注册");
         this.store.setSetting("settings:agents", next);
-        return this.publicFields(next);
+        return this.publicAgents(next, hasBackend);
       }
       case "projects": {
         const next = { ...this.getProjects(), ...validateProjectsPatch(patch) };
@@ -683,6 +948,7 @@ export class SettingsManager {
       targets = req.targets;
     }
     const current = {
+      network:this.getNetwork(), data:this.getData(), system:this.getSystem(), desktop:this.getDesktop(), updates:this.getUpdates(),
       tools:this.getTools(), themes:this.getThemes(), keybindings:this.getKeybindings(), voice:this.getVoice(),
       agents: this.getAgents(),
       projects: this.getProjects(),
@@ -710,6 +976,7 @@ export class SettingsManager {
       }
       reset.add(ns);
     }
+    if (current.desktop.hideTrayIcon) Object.assign(current.desktop,{closeToTray:false,minimizeToTray:false,startMinimized:false});
     this.store.setSettings(Object.fromEntries([...reset].map(ns => ["settings:" + ns,current[ns]])));
     return [...reset];
   }
@@ -728,6 +995,7 @@ export class SettingsManager {
 
   private readProviders() {
     return this.read<Record<string, ProviderRecord>>("providers", {}, (value) => {
+      this.mapCredentials("providers", value, (v, scope) => this.decodeCredential(v, scope, true));
       const result: Record<string, ProviderRecord> = {};
       if (isRecord(value))
         for (const [id, row] of Object.entries(value)) {
@@ -742,6 +1010,7 @@ export class SettingsManager {
   }
   private readAcp() {
     return this.read<Record<string, AcpRecord>>("acp_providers", {}, (value) => {
+      this.mapCredentials("acp_providers", value, (v, scope) => this.decodeCredential(v, scope, true));
       const result: Record<string, AcpRecord> = {};
       if (isRecord(value))
         for (const [id, row] of Object.entries(value)) {
@@ -809,7 +1078,9 @@ export class SettingsManager {
       };
     });
   }
-  resolveProviderOverride(id: string): ProviderRuntimeOverride | undefined {
+  resolveProviderOverride(id: string, metadataOnly=false): ProviderRuntimeOverride | undefined {
+    if(!id.startsWith("api:"))return;
+    if(!metadataOnly)this.requireUnlocked();
     const row = this.readProviders()[id];
     if (!row) return;
     const { updatedAt, custom, ...rest } = row;
@@ -850,9 +1121,11 @@ export class SettingsManager {
     return this.acpConfigs().map((p) => ({
       ...publicProviderFields(p, values),
       id: publicBackendId(p.id, values, () => true),
+      linkedProviderId: p.linkedProviderId && !sensitiveBackendId(p.linkedProviderId, values) ? p.linkedProviderId : undefined,
     }));
   }
   acpEnv(p: AcpProviderStatusView) {
+    this.requireUnlocked();
     const privateKeys = this.collectPrivateEnvKeys();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env))
@@ -902,6 +1175,8 @@ export class SettingsManager {
       const current = { ...records[id], custom: !builtin, updatedAt: Date.now() };
       if (acp) {
         const next = acpPatch(current as AcpRecord, patch);
+        if ("linkedProviderId" in patch && next.linkedProviderId && sensitiveBackendId(next.linkedProviderId, this.collectRedactionValues()))
+          throw new SettingsError("关联后端标识符含有密钥");
         requireValid(builtin || next.command);
         records[id] = next;
       } else {
@@ -910,7 +1185,7 @@ export class SettingsManager {
         records[id] = next;
       }
     }
-    this.store.setSetting(acp ? "settings:acp_providers" : "settings:providers", records);
+    this.saveCredentials(acp ? "acp_providers" : "providers", records);
   }
 
   private publicPrompt(prompt: PromptTemplate, secrets: string[]): PromptTemplate {
@@ -987,14 +1262,23 @@ export class SettingsManager {
       return {};
     }
     for (const [key, row] of Object.entries(value)) {
-      if (!validKey(key) || !isRecord(row) || typeof row.updatedAt !== "number" || !validSecret(row.value)) {
+      if (!validKey(key) || !isRecord(row) || typeof row.updatedAt !== "number" || typeof row.value !== "string") {
+        if (forWrite) throw new SettingsError("密钥数据损坏，无法保存", 409);
+        continue;
+      }
+      const decoded = this.decodeCredential(row.value, "secret:" + key, !forWrite);
+      if (decoded !== null && !validSecret(decoded)) {
         if (forWrite) throw new SettingsError("密钥数据损坏，无法保存", 409);
         continue;
       }
       // A damaged optional note must never invalidate the credential or its siblings.
-      const record: SecretRecord = { value: row.value, updatedAt: row.updatedAt };
+      const record: SecretRecord = { value: decoded ?? "", updatedAt: row.updatedAt };
+      if (!forWrite) {
+        record.encrypted = row.value.startsWith("enc:v1:");
+        record.decryptError = decoded === null;
+      }
       try {
-        Object.assign(record, secretNote(row.note, row.value));
+        Object.assign(record, secretNote(row.note, decoded));
       } catch (error) {
         if (!(error instanceof SettingsError)) throw error;
       }
@@ -1022,7 +1306,7 @@ export class SettingsManager {
       const trimmed = value.trim();
       if (trimmed) values.add(trimmed);
     }
-    for (const { value } of Object.values(this.readSecrets())) add(value);
+    for (const { value, decryptError } of Object.values(this.readSecrets())) if (!decryptError) add(value);
     for (const { apiKey, modelApiKeys, customHeaders } of Object.values(this.readProviders())) {
       add(apiKey);
       for (const value of Object.values(modelApiKeys ?? {})) add(value);
@@ -1040,12 +1324,15 @@ export class SettingsManager {
     return [...values].sort((a, b) => b.length - a.length);
   }
 
-  listSecrets(): SecretMetadata[] {
+  listSecrets(status = this.getSecretStorageStatus()): SecretMetadata[] {
     // A later key rotation can make a previously harmless note sensitive.
     const rows = Object.entries(this.readSecrets());
+    if (!status.ready) return rows.map(([key, { updatedAt, encrypted, decryptError }]) => ({
+      key, updatedAt, encrypted, decryptError,
+    }));
     const values = rows.some(([,row])=>row.note) ? this.collectRedactionValues() : [];
-    return rows.map(([key,{updatedAt,note}]) => ({
-      key, updatedAt, ...(note && {note:redactText(note,values)}),
+    return rows.map(([key,{updatedAt,note,encrypted,decryptError}]) => ({
+      key, updatedAt, encrypted, decryptError, ...(note && {note:redactText(note,values)}),
     }));
   }
 
@@ -1059,7 +1346,7 @@ export class SettingsManager {
     if (metadata.note && redactText(metadata.note,this.collectRedactionValues()) !== metadata.note)
       throw new SettingsError("备注不能包含密钥");
     secrets[key] = { value, ...metadata };
-    this.store.setSetting("settings:secrets", secrets);
+    this.saveCredentials("secrets", secrets);
     return {key,...metadata};
   }
 
@@ -1068,16 +1355,18 @@ export class SettingsManager {
     const secrets = this.readSecrets(true);
     if (!secrets[key]) return false;
     delete secrets[key];
-    this.store.setSetting("settings:secrets", secrets);
+    this.saveCredentials("secrets", secrets);
     return true;
   }
 
   createSecretsService(): SecretsService {
     return {
+      isReady: () => this.getSecretStorageStatus().ready,
       listKeys: () => this.listSecrets(),
       getRedactionValues: () => this.collectRedactionValues(),
       has: (key) => validKey(key) && Object.hasOwn(this.readSecrets(), key),
       resolveEnv: (keys) => {
+        this.requireUnlocked();
         const secrets = this.readSecrets();
         const env: Record<string, string> = {};
         for (const key of keys) {

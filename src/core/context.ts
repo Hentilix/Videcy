@@ -753,6 +753,8 @@ export interface ValidatedSessionImport {
   session: {
     title: string;
     backendId: string;
+    keepWorking?: boolean;
+    reasoningEffort?: SessionRecord["reasoningEffort"];
     model?: string;
     cwd?: string;
     groupName?: string;
@@ -872,6 +874,11 @@ export function validateSessionImportPayload(
   }
   const model = parseOptionalTrimmedString(s.model, "session.model", 120);
   if (!model.ok) return model;
+  if (s.keepWorking !== undefined && typeof s.keepWorking !== "boolean")
+    return { ok: false, error: "Invalid session.keepWorking" };
+  if (s.reasoningEffort !== undefined && s.reasoningEffort !== "low" &&
+      s.reasoningEffort !== "medium" && s.reasoningEffort !== "high")
+    return { ok: false, error: "Invalid session.reasoningEffort" };
   if (s.cwd !== undefined && (typeof s.cwd !== "string" || s.cwd.length > MAX_CWD_LENGTH)) {
     return { ok: false, error: `Invalid session.cwd (must be string <= ${MAX_CWD_LENGTH} chars)` };
   }
@@ -992,6 +999,8 @@ export function validateSessionImportPayload(
       session: {
         title: s.title.trim(),
         backendId: s.backendId.trim(),
+        keepWorking: s.keepWorking,
+        reasoningEffort: s.reasoningEffort,
         model: model.value,
         cwd: s.cwd,
         groupName: groupName.value,

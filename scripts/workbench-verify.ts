@@ -2727,6 +2727,36 @@ try {
   await rm(r17Dir, { recursive: true, force: true });
 }
 
+{
+  const locked = await createVidecyApp({
+    cwd: process.cwd(), pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false,
+  });
+  const sentinel = crypto.randomUUID();
+  locked.store.setSetting("settings:secrets", { BROKEN: { value: "enc:v1:bad", updatedAt: 1 } });
+  locked.store.setSetting("settings:models", { titleInstructions: sentinel });
+  let created = false;
+  intercept = async (url, init) => {
+    if (url === "/api/sessions" && init?.method === "POST") created = true;
+    return locked.fetch(new Request("http://localhost" + url, init));
+  };
+  const root = mount();
+  try {
+    await wait(() => document.querySelector(".settings-toggle"), "locked startup");
+    get(".settings-toggle").click();
+    await wait(() => document.querySelector("[data-settings-locked]"), "read-only settings");
+    get('[data-settings-tab="secrets"]').click();
+    await wait(() => document.querySelector("[data-secret-backend]")?.textContent?.includes("secret:BROKEN"), "key error");
+    assert.ok(document.querySelector("fieldset.settings-body[disabled]"));
+    assert.ok(!document.body.innerHTML.includes(sentinel));
+    assert.equal(created, false);
+    console.log("PASS · locked startup · read-only settings and key status without automatic writes");
+  } finally {
+    root.unmount();
+    await locked.close();
+    intercept = undefined;
+  }
+}
+
 // R19 · isolate settings and drafts from prior workbench fixtures.
 {
   const oldKey = process.env.DEEPSEEK_API_KEY;
@@ -2813,8 +2843,53 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 22);
-    assert.equal(all(".settings-nav-more [data-settings-tab]").length,9);
+    assert.equal(all("[data-settings-tab]").length, 24);
+    assert.equal(all(".settings-nav-more [data-settings-tab]").length,11);
+    function togglePhase5(name: string) {
+      const box = get<HTMLInputElement>('input[name="' + name + '"]');
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "checked")!.set!.call(box, !box.checked);
+      box.dispatchEvent(new window.Event("click", { bubbles: true }));
+    }
+    assert.match(get(".settings-body").textContent!, /Windows 桌面端专属/);
+    assert.ok(document.querySelector('fieldset[disabled] input[name="launchAtLogin"]'));
+    await tab("network");
+    togglePhase5("preferIpv4");
+    await wait(
+      () => settingsApp.store.getSetting<any>("settings:network")?.preferIpv4 && saved(),
+      "Phase 5 IPv4 persisted",
+    );
+    togglePhase5("preferIpv4");
+    await wait(
+      () => !settingsApp.store.getSetting<any>("settings:network")?.preferIpv4 && saved(),
+      "IPv4 restored",
+    );
+    await tab("data");
+    await wait(() => document.querySelector("[data-storage]"), "Phase 5 DB stats");
+    action("prune-preview");
+    await wait(() => get(".settings-body").textContent!.includes("符合条件"), "dry-run");
+    singleDialog();
+    await tab("secrets");
+    assert.ok(document.querySelector("[data-secret-backend]"));
+    const previousBridge = window.__VIDECY_DESKTOP__;
+    const synced: boolean[] = [];
+    window.__VIDECY_DESKTOP__ = {
+      isDesktop: true,
+      platform: "windows",
+      syncSettings: async (s: any) => {
+        synced.push(s.launchAtLogin);
+      },
+    };
+    await tab("general");
+    togglePhase5("launchAtLogin");
+    await wait(
+      () => saved() && synced[0] && settingsApp.store.getSetting<any>("settings:desktop")?.launchAtLogin,
+      "native bridge sync",
+    );
+    togglePhase5("launchAtLogin");
+    await wait(() => saved() && synced[1] === false, "desktop toggle restored");
+    window.__VIDECY_DESKTOP__ = previousBridge;
+    console.log("PASS · Phase 5 · 24/11 tabs, network, storage, pruning, encryption, Windows bridge");
+
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
     for (const label of ["Git","网络搜索","插件"]) {
@@ -2896,7 +2971,7 @@ try {
       key(modal, "Escape");
       await wait(() => !document.querySelector(".inline-confirm"), "dismiss deletion");
       singleDialog();
-      console.log("PASS · Phase 4 · 22 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
+      console.log("PASS · Phase 4 · 24 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
     } finally {
       await settingsApp.pluginHost.setPluginConfig("user:local-skills", {});
       await rm(skillsRoot, { recursive: true, force: true });
@@ -3025,7 +3100,13 @@ try {
       () => document.querySelector('[data-secret="R19_DEPLOY"]') && !get<HTMLInputElement>(secretInput).value,
       "write secret",
     );
-    assert.deepEqual(Object.keys((await snapshot()).secrets[0]).sort(), ["key", "updatedAt"]);
+    const secretMetadata = (await snapshot()).secrets[0];
+    assert.deepEqual(secretMetadata, {
+      key: "R19_DEPLOY", updatedAt: secretMetadata.updatedAt, encrypted: true, decryptError: false,
+    });
+    assert.ok(Number.isSafeInteger(secretMetadata.updatedAt));
+    assert.ok(!JSON.stringify(secretMetadata).includes("enc:v1:"));
+    assert.ok(!JSON.stringify(secretMetadata).includes(credentials[1]!));
     await fill('.settings-body input[name="key"]', "R19_DEPLOY");
     await fill(secretInput, credentials[1]!);
     await fill('.settings-body input[name="note"]',"CI 备注");

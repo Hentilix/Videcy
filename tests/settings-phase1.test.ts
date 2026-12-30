@@ -220,7 +220,11 @@ test("a corrupt note does not discard any secret when adding another key", async
   expect(secrets.find((row: {key: string}) => row.key === "B")).not.toHaveProperty("note");
   const saved = app.store.getSetting<Record<string, {value: string; note?: string}>>("settings:secrets")!;
   expect(saved.A.note).toBe("saved");
-  for (const key of ["A", "B", "C"] as const) expect(saved[key].value === values[key]).toBe(true);
+  for (const key of ["A", "B", "C"] as const) {
+    expect(saved[key].value).toStartWith("enc:v1:aes-256-gcm:");
+    expect(saved[key].value).not.toContain(values[key]);
+  }
+  expect(app.kernel.getService<import("../src/core/types").SecretsService>("secrets")!.resolveEnv(["A","B","C"])).toEqual(values);
 });
 
 test("rotating a secret or provider key masks earlier settings on read, reset and update", async () => {

@@ -1,7 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createStreamRedactor } from "../src/core/redaction";
-import { isPathInside, isWindows, terminateProcessTree } from "../src/core/process";
+import { resolveShellCommand, isPathInside, isWindows, terminateProcessTree } from "../src/core/process";
 import type {
   PluginRouteContext,
   SecretsService,
@@ -489,9 +489,9 @@ const workspaceRunnerPlugin: VidecyPlugin = {
       runs.set(runId, run);
       pruneHistory();
 
-      const cmd = opts.argv ?? (isWindows ? ["cmd", "/c", opts.command] : ["sh", "-c", opts.command]);
       let proc: ReturnType<typeof Bun.spawn>;
       try {
+        const cmd = opts.argv ?? resolveShellCommand(opts.command,ctx.getService<import("../src/core/types").RuntimeService>("runtime")?.settings?.getSystem());
         proc = Bun.spawn(cmd, {
           cwd: opts.cwd,
           env: { ...env, ...opts.injectedEnv },

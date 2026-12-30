@@ -1,7 +1,10 @@
+import {createGuardedFetch,testProxyConnectivity} from "../core/network";
+import {parseMcpServersImportJson} from "../../plugins/mcp-client";
+import {backupLimit,exportBackup,importBackup,syncBackup,diagnostics,checkUpdate} from "../core/data-transfer";
 import {proxyVoiceTts,proxyVoiceTranscribe} from "../core/voice-proxy";
 import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
-import {parseNewChatModelSpec,validateModelsPatch} from "../core/settings-schema";
+import {parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
 import {estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
@@ -42,6 +45,8 @@ export interface VidecyAppOptions {
   dbPath: string;
   staticDir?: string;
   watchPlugins?: boolean;
+  secretKeyMaterial?:Uint8Array;
+  updateCheckUrl?:string;
 }
 
 export interface VidecyApp {
@@ -161,7 +166,7 @@ async function waitForSideChat(task: Promise<void>, ms: number) {
 export async function createVidecyApp(options: VidecyAppOptions): Promise<VidecyApp> {
   const conflict = () => json({ error: "会话正在运行" }, 409);
   const store = new SessionStore(options.dbPath);
-  const sideChatTasks = new Map<Promise<void>, { abort: AbortController; shutdownMs: number }>();
+  const sideChatTasks = new Map<Promise<void>, { sessionId:string; abort: AbortController; shutdownMs: number }>();
   let closing = false;
   const shutdown = new AbortController();
   const bgTasks = new Set<Promise<unknown>>();
@@ -174,14 +179,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     }
   }
   const unavailable = () => json({ error: "Server closing" }, 503);
+  const desktopStreams=new Set<()=>void>();
   const eventStreams = new Set<() => void>();
 
-  const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS);
+  const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS,options.secretKeyMaterial);
+  const dataDir=options.dbPath===":memory:" ? resolve(options.cwd,".videcy") : dirname(resolve(options.dbPath));
   const getRedactionValues = () => settings.collectRedactionValues();
   // Concurrent side chats share a session ID but may have different context permissions.
   const isolatedSideChat = new AsyncLocalStorage<boolean>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
-  const hookRunner = new HookRunner({store,defaultCwd:options.cwd,getRedactionValues,
+  const hookRunner = new HookRunner({store,getSystemSettings:()=>settings.getSystem(),defaultCwd:options.cwd,getRedactionValues,
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
   const kernel = new VidecyKernel({hookRunner,
     getRedactionValues,
@@ -223,7 +230,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (!backend) throw new Error("后端未注册");
     const values = new Set(getRedactionValues());
     const safe = (s: string) => redactText(s, values);
-    const signal = AbortSignal.any([parent, shutdown.signal, AbortSignal.timeout(15000)]);
+    const signal = AbortSignal.any([parent, shutdown.signal, AbortSignal.timeout(settings.getNetwork().toolModelTimeoutMs)]);
     signal.throwIfAborted();
     let output = "",
       failure = "";
@@ -402,8 +409,15 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const m=settings.getMemory();
     return {memories:m.source==="builtin"&&m.enabled&&m.autoRetrieve?store.listMemories():[],memoryMaxItems:m.maxRetrievedMemories,memoryBudgetChars:m.maxChars};
   }
+  function sessionBusy(id:string){
+    return runManager.isRunning(id)||Array.from(sideChatTasks.values()).some(t=>t.sessionId===id);
+  }
   function archiveInactive() {
-    if (store.archiveInactiveSessions(settings.getChat().autoArchiveInactiveDays, (id) => runManager.isRunning(id)))
+    if (closing || !settings.getSecretStorageStatus().ready) return;
+    const chat=settings.getChat();
+    const archived=store.archiveInactiveSessions(chat.autoArchiveInactiveDays,id=>runManager.isRunning(id));
+    const pruned=store.pruneExpiredArchivedSessions(chat.historyRetentionDays,sessionBusy);
+    if (archived||pruned.deletedCount)
       kernel.emitEvent("settings:updated", { namespaces: ["sessions"], updatedAt: Date.now() });
   }
   archiveInactive();
@@ -443,7 +457,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       ctx.provideService<SecretsService>("secrets", secrets);
     },
   });
-  const builtin=createBuiltinBackendsPlugin({settings,
+  const guardedFetch=createGuardedFetch({settings:()=>settings.getNetwork(),secrets,dataDir});
+  const builtin=createBuiltinBackendsPlugin({settings,guardedFetch,
     selectTools:(req,prompt,signal)=>{
       const model=settings.getModels().toolModel;
       if(!model)return Promise.resolve(undefined);
@@ -451,7 +466,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     },
     getRedactionValues,
     resolveChatSettings: () => settings.getChat(),
-    resolveProviderOverride: id => settings.resolveProviderOverride(id),
+    resolveProviderOverride: id => settings.resolveProviderOverride(id,true),
   });
   await kernel.mountPlugin(builtin);
   await kernel.mountPlugin({
@@ -494,7 +509,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             return result;
           },clear:()=>store.clearSavings()
         },
-        settings:{getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
+        settings:{getSystem:()=>settings.getSystem(),getNetwork:()=>settings.getNetwork(),getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
         allowsMcp:name=>runManager.allowsMcp(name),
         runUtilityTurn,createSession:input=>store.createSession(input),
         get cwd() {
@@ -631,15 +646,77 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const keys = getRedactionValues();
     return JSON.parse(JSON.stringify(data, (_, v) => (typeof v === "string" ? redactText(v, keys) : v)));
   }
+  let latestRelease: Awaited<ReturnType<typeof checkUpdate>> | undefined;
+  let nextUpdateAttempt = 0;
+  async function checkRelease() {
+    settings.requireUnlocked();
+    const result = await checkUpdate(
+      guardedFetch,
+      options.updateCheckUrl ??
+        process.env.VIDECY_UPDATE_URL ??
+        "https://api.github.com/repos/Hentilix/Videcy/releases/latest",
+      pkg.version,
+      settings.getUpdates().skippedVersion,
+      getRedactionValues(),
+      shutdown.signal,
+    );
+    if (!closing) {
+      settings.requireUnlocked();
+      latestRelease = publicData(result);
+      settings.updateNamespace("updates", { lastCheckedAt: result.checkedAt }, hasBackend);
+      kernel.emitEvent("settings:updated", { namespaces: ["updates"], updatedAt: Date.now() });
+    }
+    return publicData(result);
+  }
+  function scheduledCheck() {
+    if (closing || !settings.getSecretStorageStatus().ready) return;
+    const { checkFrequency, lastCheckedAt } = settings.getUpdates();
+    if (
+      checkFrequency === "manual" ||
+      Date.now() < nextUpdateAttempt ||
+      Date.now() - (lastCheckedAt ?? 0) < 86400000 * (checkFrequency === "daily" ? 1 : 7)
+    )
+      return;
+    nextUpdateAttempt = Date.now() + 3600000;
+    void trackTask(checkRelease()).catch(() => {
+      if (!closing) console.warn("自动检查更新失败");
+    });
+  }
+  const updateTimer = setInterval(scheduledCheck, 60000);
+  scheduledCheck();
+
   async function handleApi(req: Request, url: URL): Promise<Response> {
     if (closing) return unavailable();
     const { pathname } = url;
     const method = req.method;
+    // The shell and settings UI must be able to start even if credentials cannot be decrypted.
+    let readOnly = false;
+    if (pathname !== "/api/health") {
+      const secretStorage = settings.getSecretStorageStatus();
+      readOnly = !secretStorage.ready;
+      if (method === "GET" && pathname === "/api/settings") return json(settings.getPublicSnapshot(hasBackend, secretStorage));
+      if (method === "GET" && (pathname === "/api/data/storage" || pathname === "/api/data/stats"))
+        return json(store.getStorageStats());
+      if (readOnly) {
+        if (method === "GET") {
+          switch (pathname) {
+            case "/api/settings/secrets": return json({ secrets: settings.listSecrets(secretStorage), secretStorage });
+            case "/api/backends": return json({ backends: [] });
+            case "/api/sessions": return json({ sessions: [], groups: [], archivedCount: store.countArchivedSessions(), readOnly });
+            case "/api/runs": return json({ runs: [] });
+            case "/api/widgets": return json({ widgets: [] });
+            case "/api/plugins": return json({ plugins: [], presets: [], files: [], configs: {}, commands: [], routes: [], tools: [], widgets: [] });
+          }
+        }
+        if (method !== "GET" || pathname !== "/api/events") settings.requireUnlocked(secretStorage);
+      }
+    }
 
     if (method === "POST" && ["/api/voice/tts", "/api/voice/tts/test", "/api/voice/transcribe"].includes(pathname)) {
       const test = pathname.endsWith("/test"),
         start = Date.now();
       const ctx = {
+        guardedFetch,preferIpv4:settings.getNetwork().preferIpv4,
         settings: settings.getVoice(),
         secrets,
         values: new Set(getRedactionValues()),
@@ -750,7 +827,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (event.type === "error") fail(event.message);
         if (event.type === "done" && ["error","aborted"].includes(event.finishReason ?? "")) fail("优化未完成");
       })).finally(()=>sideChatTasks.delete(task));
-      sideChatTasks.set(task,{abort,shutdownMs:1000});
+      sideChatTasks.set(task,{sessionId:session.id,abort,shutdownMs:1000});
       try {
         await Promise.race([task,new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}))]);
       } catch (error) {
@@ -772,16 +849,100 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         defaultModel:b.defaultModel&&redactText(b.defaultModel,values),models:b.models?.map(m=>redactText(m,values))})) });
     }
 
+    if (method === "POST" && pathname.startsWith("/api/data/")) {
+      const action = pathname.slice("/api/data/".length);
+      const input = await readTextWithByteLimit(req, backupLimit);
+      if (!input.ok) return json({ error: "导入上限 20 MiB" }, 413);
+      if (closing) return unavailable();
+      if (["import", "sync", "reclaim"].includes(action) && (runManager.hasActiveRuns() || sideChatTasks.size))
+        return conflict();
+      const ctx = { store, settings, cwd: options.cwd, hasBackend };
+      try {
+        const body = JSON.parse(input.text || "{}");
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new SettingsError("无效请求");
+        if (action === "reclaim") return json(store.reclaimSpace());
+        if (action === "prune-history") {
+          const days = body.days ?? settings.getChat().historyRetentionDays;
+          validateChatPatch({ historyRetentionDays: days });
+          if ("dryRun" in body && typeof body.dryRun !== "boolean")
+            throw new SettingsError("无效的清理参数");
+          const result = store.pruneExpiredArchivedSessions(days, sessionBusy, body.dryRun);
+          if (result.deletedCount)
+            kernel.emitEvent("settings:updated", { namespaces: ["sessions"], updatedAt: Date.now() });
+          return json(result);
+        }
+        if (action === "export" || action === "diagnostics") {
+          const response = json(
+            action === "export"
+              ? exportBackup(ctx, body)
+              : diagnostics(ctx, kernel.listPlugins(), dataDir, pkg.version),
+          );
+          response.headers.set("Content-Disposition", 'attachment; filename="videcy-' + action + '.json"');
+          return response;
+        }
+        if (action === "import" || action === "sync") {
+          if (action === "import" && body.payload?.sections?.mcp !== undefined) {
+            try {
+              parseMcpServersImportJson(JSON.stringify({ mcpServers: body.payload.sections.mcp }));
+            } catch {
+              throw new SettingsError("MCP 配置无效");
+            }
+          }
+          const result =
+            action === "import" ? importBackup(ctx, body) : syncBackup(ctx, body.direction ?? "both");
+          if (result.imported?.mcp) pluginHost.refreshConfigs();
+          if (
+            action === "import" &&
+            (result.imported?.providers || result.imported?.secrets || result.imported?.settings)
+          )
+            builtin.syncProviders();
+          kernel.emitEvent("settings:updated", {
+            namespaces: ["sessions", "data", "providers", "prompts", "themes", "desktop"],
+            updatedAt: Date.now(),
+          });
+          return json(result);
+        }
+      } catch (e) {
+        if (e instanceof SyntaxError || e instanceof MemoryValidationError || e instanceof HookError)
+          return json({ error: "备份数据格式错误" }, 400);
+        throw e;
+      }
+    }
+    if (method === "POST" && pathname === "/api/settings/test-proxy") {
+      const body = await readObjectBody(req);
+      if (!body || Object.keys(body).some((k) => !["targetUrl", "proxy"].includes(k)))
+        throw new SettingsError("无效代理测试");
+      const network = settings.testNetwork(body);
+      return json(
+        await testProxyConnectivity(
+          body.targetUrl ?? "https://api.github.com/",
+          network,
+          secrets,
+          url.port ? Number(url.port) : undefined,
+          dataDir,
+        ),
+      );
+    }
+    if (method === "POST" && pathname === "/api/system/check-update") {
+      try {
+        return json(await trackTask(checkRelease()));
+      } catch (e) {
+        return json(
+          { currentVersion: pkg.version, error: e instanceof SettingsError ? e.message : "更新检查失败" },
+          502,
+        );
+      }
+    }
+
     if (method === "GET" && pathname === "/api/system/about") {
       const repoUrl = "https://github.com/Hentilix/Videcy";
       return json({
         name: pkg.name, version: pkg.version, license: pkg.license, bunVersion: Bun.version,
         platform: process.platform, arch: process.arch, hostname: hostname(), mode: "local",
-        repoUrl, issuesUrl: repoUrl + "/issues",
+        latestRelease:latestRelease && publicData(latestRelease),repoUrl, issuesUrl: repoUrl + "/issues",
       } satisfies SystemAboutInfo);
     }
 
-    if (method === "GET" && pathname === "/api/settings") return json(settings.getPublicSnapshot(hasBackend));
     if (method === "GET" && pathname === "/api/settings/secrets") return json({ secrets: settings.listSecrets() });
 
     const resource = pathname.match(/^\/api\/(memories|hooks)(?:\/([^/]+))?(\/test)?$/);
@@ -887,7 +1048,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (!api && !acp) return json({ error: "未知 Provider" }, 404);
       if (acp && !test) return json({ error: "ACP 不支持拉取模型" }, 400);
       const start = Date.now(),
-        values = getRedactionValues();
+        values = new Set(getRedactionValues());
       const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(15000)]);
       try {
         if (acp) {
@@ -914,10 +1075,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           return json({ ok: true, latencyMs: Date.now() - start, protocolVersion });
         }
         const list = await trackTask(
-          fetchProviderModels(api!, settings.resolveProviderOverride(api!.id) ?? {}, signal),
+          fetchProviderModels(api!, settings.resolveProviderOverride(api!.id) ?? {}, signal,guardedFetch,values),
         );
         if (closing) return unavailable();
-        values.push(...getRedactionValues());
+        for (const value of getRedactionValues()) values.add(value);
         return json(
           test
             ? { ok: true, status: 200, latencyMs: Date.now() - start, modelCount: list.length }
@@ -1127,7 +1288,25 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       kernel.emitEvent("settings:updated", { namespaces: ["projects"], updatedAt: Date.now() });
       return json({ ok: true, project }, old ? 200 : 201);
     }
-    const setting = pathname.match(/^\/api\/settings\/(custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    if (method === "POST" && pathname === "/api/system/open-log-folder") {
+      const body = await readObjectBody(req);
+      if (!body || ("dryRun" in body && typeof body.dryRun !== "boolean"))
+        return json({ error: "无效操作" }, 400);
+      const path = join(dataDir, "logs");
+      mkdirSync(path, { recursive: true });
+      const spawned = !body.dryRun && process.env.VIDECY_NO_OPEN !== "1";
+      if (spawned)
+        Bun.spawn(
+          [
+            process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open",
+            path,
+          ],
+          { stdin: "ignore" },
+        ).unref();
+      return json({ ok: true, path, spawned });
+    }
+
+    const setting = pathname.match(/^\/api\/settings\/(network|system|data|updates|desktop|custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -1139,8 +1318,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           kernel.emitEvent("settings:updated", { namespaces, updatedAt: Date.now() });
           return json(data, status);
         }
+        if(section==="secrets" && id==="migrate" && method==="POST")
+          return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
-        if (method === "PUT" && !id && ["voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
+        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
           const result=settings.updateNamespace(section,body,hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
@@ -1761,7 +1942,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             finishStream();
           });
           // ACP first requests session/cancel (1500ms) before terminating the process group.
-          sideChatTasks.set(task, { abort, shutdownMs: backend.kind === "acp" ? 3000 : 1000 });
+          sideChatTasks.set(task, { sessionId:session.id,abort, shutdownMs: backend.kind === "acp" ? 3000 : 1000 });
         },
         cancel() {
           cancelled = true;
@@ -2008,13 +2189,20 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     }
 
     if (method === "GET" && pathname === "/api/events") {
+      const desktop=url.searchParams.get("desktop")==="1";
+      const streams=desktop?desktopStreams:eventStreams;
       const encoder = new TextEncoder();
       let cleanup: () => void;
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const push = (event: string, payload: unknown) =>
+          const push = (event: string, payload: unknown) => {
+            if(desktop){
+              if(event==="run:start"||event==="run:end")payload={runId:(payload as {runId:string}).runId};
+              else if(event!=="settings:updated"&&event!=="connected")return;
+            }
             controller.enqueue(encoder.encode(sseLine({ event, payload, ts: Date.now() })));
-          const offs = [
+          };
+          const offs = readOnly ? [] : [
             kernel.on("tool:approval_requested", p => push("tool:approval_requested", p)),
             kernel.on("tool:approval_resolved", p => push("tool:approval_resolved", p)),
             kernel.on("settings:updated", p => push("settings:updated", p)),
@@ -2033,16 +2221,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             controller.close();
           };
           cleanup = () => {
-            eventStreams.delete(close);
+            streams.delete(close);
             if (!eventStreams.size) for (const finish of pendingApprovals.values()) finish(false);
             req.signal.removeEventListener("abort", close);
             clearInterval(heartbeat);
             for (const off of offs) off();
           };
           if (req.signal.aborted) return close();
-          eventStreams.add(close);
+          streams.add(close);
           req.signal.addEventListener("abort", close, { once: true });
-          push("connected", { ok: true });
+          push("connected", desktop?{runIds:runManager.listRuns().flatMap(r=>r.activeRun?[r.activeRun.runId]:[])}:{ok:true});
         },
         cancel() { cleanup(); },
       });
@@ -2129,12 +2317,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     async fetch(req: Request): Promise<Response> {
       const url = new URL(req.url);
       if (url.pathname.startsWith("/api/")) {
-        return handleApi(req, url);
+        try { return await handleApi(req, url); }
+        catch(e) {
+          if (e instanceof SettingsError) return json({error:e.message},e.status);
+          throw e;
+        }
       }
       return serveStatic(url.pathname);
     },
     async close(): Promise<void> {
       clearInterval(archiveTimer);
+      clearInterval(updateTimer);
       closing = true;
       const idleClosed = builtin.closePool();
       shutdown.abort();
@@ -2148,6 +2341,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       await Promise.all([idleClosed, mcpClosed, pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
       await Promise.allSettled([...bgTasks]);
       for (const close of eventStreams) close();
+      for (const close of desktopStreams) close();
       await kernel.disposeAll();
       store.close();
     },

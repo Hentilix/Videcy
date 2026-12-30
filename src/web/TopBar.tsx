@@ -9,6 +9,12 @@ import { projectName } from "./Sidebar";
 declare global {
   interface Window {
     __VIDECY_DESKTOP__?: {
+      isDesktop?:boolean;
+      platform?:string;
+      getCapabilities?():Promise<{tray:boolean}>;
+      syncSettings?(settings:import("../core/types").DesktopSettings):Promise<void>;
+      openPath?(path:string):Promise<void>;
+      pickDirectory?():Promise<string>;
       minimize(): void | Promise<void>;
       toggleMaximize(): void | Promise<void>;
       close(): void | Promise<void>;

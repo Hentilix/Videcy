@@ -106,13 +106,16 @@ export function redactText(text: string, secrets: Iterable<string>): string {
   return text;
 }
 
+export function redactNumber(value: number, secrets: readonly string[]) {
+  return secrets.includes(String(value)) ? "[REDACTED]" : value;
+}
+
 export function snapshotToolInput(value: unknown, secrets: readonly string[], ancestors = new Set<object>()): unknown {
   if (typeof value === "bigint") value = value.toString();
   if (value instanceof Date) value = value.toJSON();
   if (typeof value === "string") return redactText(value,secrets);
-  if (typeof value === "number" && secrets.includes(String(value))) return "[REDACTED]";
+  if (typeof value === "number") return Number.isFinite(value) ? redactNumber(value, secrets) : null;
   if (typeof value === "function" || typeof value === "symbol") return undefined;
-  if (typeof value === "number" && !Number.isFinite(value)) return null;
   if (value === null || typeof value !== "object") return value;
   if (ancestors.has(value)) return "[Circular]";
 
@@ -156,7 +159,34 @@ export function redactToolFields<T extends { id: string; name: string; input?: u
   };
 }
 
-// Only registered routing IDs may share a substring with a secret.
+// Registering a user-named provider must not exempt its ID from filtering.
+const builtinBackends = new Set([
+  "local:harness", "cli:agy", "cli:codex", "api:deepseek", "api:openai", "acp:agy", "acp:dsh", "acp:codex",
+]);
+export function sensitiveBackendId(id: string, values: readonly string[]) {
+  if (builtinBackends.has(id)) return values.includes(id);
+  // A match wholly inside the protocol prefix is fixed. Matches crossing
+  // the colon or repeated in the user-defined suffix are sensitive.
+  const prefixLength = /^(api|acp):/.test(id) ? 4 : 0;
+  return values.some(value => {
+    const index = id.lastIndexOf(value);
+    return value.length > 0 && index >= 0 && index + value.length > prefixLength;
+  });
+}
+
+// Matches confined to a backend ID or model name follow their own rules.
+// Check every occurrence that overlaps either colon, including partial matches.
+export function secretAtModelSeparator(spec: string, values: readonly string[]) {
+  const separator = spec.indexOf("::");
+  if (separator < 0) return false;
+  return values.some(value => {
+    if (!value.includes(":")) return false;
+    const start = spec.indexOf(value, Math.max(0, separator - value.length + 1));
+    return start !== -1 && start < separator + 2;
+  });
+}
+
 export function publicBackendId(id: string, values: readonly string[], hasBackend: (id: string) => boolean) {
+  if (/^(api|acp):/.test(id) && sensitiveBackendId(id, values)) return redactText(id, values);
   return hasBackend(id) && !values.includes(id) ? id : redactText(id, values);
 }

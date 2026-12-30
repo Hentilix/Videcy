@@ -65,7 +65,7 @@ export const controlCharacters = /[\x00-\x1f\x7f-\x9f]/;
 
 export async function validateWebUrl(
   rawUrl: string,
-  options: { resolveHost?: ResolveHostFn } = {},
+  options: { preferIpv4?:boolean; resolveHost?: ResolveHostFn } = {},
 ): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; error: string }> {
   if (typeof rawUrl !== "string" || controlCharacters.test(rawUrl) || !URL.canParse(rawUrl))
     return { ok: false, error: "Invalid URL" };
@@ -82,14 +82,17 @@ export async function validateWebUrl(
   }
   if (!resolvedIps.length || resolvedIps.some((ip) => !isIP(ip) || isBlockedIpAddress(ip)))
     return { ok: false, error: "DNS returned no addresses or a blocked address" };
+  if(options.preferIpv4) resolvedIps=[...resolvedIps].sort((a,b)=>isIP(a)-isIP(b));
   return { ok: true, url, resolvedIps };
 }
 
 // Keep the original HTTP authority and TLS identity, but never re-resolve after validation.
-export function pinnedFetch(url: URL, ip: string, init: RequestInit) {
+export function pinnedFetch(url: URL, ip: string, init: BunFetchRequestInit,
+  transport?: (url: string, init: BunFetchRequestInit) => Promise<Response>) {
   const target = new URL(url);
   target.hostname = isIP(ip) === 6 ? "[" + ip + "]" : ip;
   const headers = new Headers(init.headers);
   headers.set("Host", url.host);
-  return fetch(target, { ...init, headers, keepalive: false, tls: { serverName: unbracket(url.hostname) } });
+  const options = { ...init, headers, keepalive: false, tls: { ...init.tls, serverName: unbracket(url.hostname) } };
+  return transport ? transport(target.href, options) : fetch(target, options);
 }

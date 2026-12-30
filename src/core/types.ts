@@ -583,7 +583,7 @@ export interface RuntimeService {
   allowsMcp?(name: string): boolean;
   readonly settings?: Pick<
     import("./settings").SettingsManager,
-    "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
+    "getNetwork" | "getSystem" | "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
   >;
   runUtilityTurn?(
     spec: string,
@@ -839,7 +839,74 @@ export interface VoiceSettings {
 
 
 export type SettingsNamespace =
-  "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch" | "tools" | "keybindings" | "themes" | "voice";
+  "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch" | "tools" | "keybindings" | "themes" | "voice" | "network" | "data" | "system" | "desktop" | "updates";
+
+export type ProxyType = "direct" | "system" | "http" | "https";
+export interface NetworkProxySettings {
+  enabled: boolean;          // default false
+  type: ProxyType;           // default "system"
+  host: string;              // default "", <=255 chars, no whitespace/control/userinfo
+  port: number | null;       // default null, int 1..65535
+  username: string;          // default "", <=128 chars
+  passwordSecret: string;    // default "", Secret 键名（绝不存明文密码）
+  noProxy: string;           // default "localhost,127.0.0.1,::1", <=2000 chars
+}
+export interface NetworkSettings {
+  proxy: NetworkProxySettings;     // NET-01
+  timeoutMs: number;               // NET-03, int 5000..120000, default 30000
+  retryAttempts: number;           // NET-03, int 0..5, default 2
+  llmTimeoutMs: number;            // NET-04, int 10000..1800000, default 300000
+  streamIdleTimeoutMs: number;     // NET-04, int 0..600000, default 0 (0=自动/关闭)
+  toolModelTimeoutMs: number;      // NET-04, int 5000..120000, default 15000
+  requestLog: boolean;             // NET-05, default false
+  customUserAgent: string;         // NET-05, default "", <=256 chars, no CR/LF/control
+  preferIpv4: boolean;             // NET-05, default false
+  caCertPath: string;              // NET-05, default "", <=1024 chars (existing PEM file)
+}
+
+export interface DataSettings {
+  syncEnabled: boolean;            // DAT-01, default false
+  syncDir: string;                 // DAT-01, default "", existing dir when non-empty
+  lastSyncedAt: number | null;     // DAT-01, default null
+}
+
+export type WindowsShellMode = "auto" | "gitbash" | "powershell" | "cmd";
+export interface SystemSettings {
+  windowsShell: WindowsShellMode;  // GEN-41, default "auto"
+  terminalShell: string;           // UI-30, default "", <=512 chars (validated executable)
+}
+
+export type DesktopAppIcon = "default" | "slate";
+export type DesktopTrayIconStyle = "original" | "monochrome";
+export interface DesktopSettings {
+  keepAwakeWhileRunning: boolean;  // GEN-13, default false
+  launchAtLogin: boolean;          // GEN-28, default false
+  startMinimized: boolean;         // GEN-29, default false
+  minimizeToTray: boolean;         // GEN-31, default false
+  closeToTray: boolean;            // GEN-32, default true
+  hideTrayIcon: boolean;           // GEN-35, default false
+  appIcon: DesktopAppIcon;         // GEN-36, default "default"
+  trayIconStyle: DesktopTrayIconStyle; // GEN-37, default "original"
+}
+
+export type UpdateCheckFrequency = "manual" | "daily" | "weekly";
+export interface UpdatesSettings {
+  checkFrequency: UpdateCheckFrequency; // ABT-02, default "manual"
+  skippedVersion: string;               // ABT-04, default "", <=64 chars
+  lastCheckedAt: number | null;         // ABT-04, default null
+}
+
+export type SecretCryptoBackend = "dpapi" | "keyfile" | "memory" | "dpapi-locked";
+export interface SecretStorageStatus {
+  backend: SecretCryptoBackend;
+  ready: boolean;
+  keyFilePath?: string;        // 仅 keyfile/dpapi-locked 展示路径
+  keyFileModeWarning?: string; // POSIX 非 0600 时告警
+  encryptedCount: number;
+  plaintextCount: number;
+  decryptErrors: string[];     // 解密失败的键标识（绝不含密文/明文）
+  error?: string;
+}
 
 export type SkillSelectionMode = "explicit" | "auto" | "all" | "none";
 export type WorkerReasoningPolicy = "inherit" | ReasoningEffort;
@@ -875,6 +942,7 @@ export interface GitSettings {
   ignoreMode: GitIgnoreMode; // GIT-09, default "exclude"
 }
 export interface WebSearchSettings {
+  proxyUrl: string;
   engine: WebSearchEngine; // WEB-01, default "duckduckgo"
   apiKeySecret: string; // WEB-01, default "" (Secret 键名，绝不存明文)
   mcpServer: string; // WEB-01, default ""
@@ -974,6 +1042,7 @@ export interface GeneralSettings {
 }
 
 export interface ChatSettings {
+  historyRetentionDays: number;
   maxTurnMinutes: number;                  maxTurnCostUsd: number;                  singleDollarMath: boolean;               quickReplySuggestions: boolean;          selectionActions: SelectionActionItem[]; // CHAT-21, 0..12 items, default 3 Builtins (explain/translate/summarize)
   imageOffloadAt: number;                  autoArchiveInactiveDays: number;         soundEffectsEnabled: boolean;            soundPreset: SoundPreset;                soundVolume: number;                     // CHAT-45, finite 0..1, default 0.3
   defaultSkillSelection: SkillSelectionMode; // CHAT-26, default "explicit"
@@ -1172,12 +1241,16 @@ export interface PromptTemplate {
 }
 
 export interface SecretMetadata {
+  encrypted?: boolean;
+  decryptError?: boolean;
   note?: string;
   key: string;
   updatedAt: number;
 }
 
 export interface SecretsService {
+  /** False when credential filtering cannot cover every stored secret. */
+  isReady?(): boolean;
   listKeys(): SecretMetadata[];
   /** Server-side output filtering only. Never include in public settings or child environments. */
   getRedactionValues(): readonly string[];
@@ -1186,6 +1259,13 @@ export interface SecretsService {
 }
 
 export interface PublicSettingsSnapshot {
+  secretStorage: SecretStorageStatus;
+  network: NetworkSettings;
+  data: DataSettings;
+  system: SystemSettings;
+  desktop: DesktopSettings;
+  updates: UpdatesSettings;
+
  tools:ToolsSettings; keybindings:KeybindingsSettings; themes:ThemesSettings; voice:VoiceSettings; customThemes:CustomThemeDefinition[];
   agents: AgentsSettings;
   projects: ProjectsSettings;
@@ -1210,6 +1290,7 @@ export type SettingsResetRequest =
   | { targets: Array<{ namespace: SettingsNamespace; field?: string }> };
 
 export interface SystemAboutInfo {
+  latestRelease?: Awaited<ReturnType<typeof import("./data-transfer").checkUpdate>>;
   name: string;
   version: string;
   license: string;

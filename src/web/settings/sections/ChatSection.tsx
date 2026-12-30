@@ -120,6 +120,8 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
         <SettingNumber id="chat.maxTurnMinutes" min={0} max={1440} step={1} />
         <SettingNumber id="chat.maxTurnCostUsd" min={0} max={1000} step="any" />
         <SettingNumber id="chat.imageOffloadAt" min={0} max={50} step={1} />
+        <SettingNumber id="chat.historyRetentionDays" min={0} max={3650} step={1}/>
+        <small>0 表示永久保留。启用后自动清理超期归档，保留置顶、收藏和运行中的会话。</small>
         <SettingNumber id="chat.autoArchiveInactiveDays" min={0} max={3650} step={1} />
         <SettingToggle id="tools.hashlineEdit" hint="实验性 · 编辑前校验行号和哈希" />
       </SettingGroup>

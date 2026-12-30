@@ -28,6 +28,7 @@ const (
 )
 
 type DaemonConfig struct {
+	MasterKey     *MasterKeyBootstrap
 	WorkDir       string
 	BunBin        string
 	Port          int
@@ -296,7 +297,16 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 	}
 
 	portStr := strconv.Itoa(port)
-	cmd.Env = append(os.Environ(),
+	for _, item := range os.Environ() {
+		name, _, _ := strings.Cut(item, "=")
+		if !strings.EqualFold(name, "VIDECY_MASTER_KEY") && !strings.EqualFold(name, "VIDECY_KEY_BOOTSTRAP") {
+			cmd.Env = append(cmd.Env, item)
+		}
+	}
+	if cfg.MasterKey != nil {
+		cmd.Env = append(cmd.Env, "VIDECY_KEY_BOOTSTRAP=stdin")
+	}
+	cmd.Env = append(cmd.Env,
 		"PORT="+portStr,
 		"VIDECY_PORT="+portStr,
 		"VIDECY_CWD="+cfg.WorkDir,
@@ -316,6 +326,14 @@ func StartDaemon(cfg DaemonConfig) (*Daemon, error) {
 		return nil, fmt.Errorf("start bun daemon: %w", err)
 	}
 
+	if cfg.MasterKey != nil {
+		if err := writeBootstrap(stdin, cfg.MasterKey); err != nil {
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("send master key bootstrap: %w", err)
+		}
+	}
 	d := &Daemon{
 		cmd:   cmd,
 		stdin: stdin,

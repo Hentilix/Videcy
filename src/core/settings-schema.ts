@@ -1,6 +1,7 @@
-import { isSafeCssColor, isSafeFontFamily } from "./theme-registry";
+import { isSafeCssColor, isSafeFontFamily, presets } from "./theme-registry";
 import { validOverrides } from "./keybinding-registry";
-import type {ToolsSettings,KeybindingsSettings,ThemesSettings,VoiceSettings,
+import type {NetworkSettings, NetworkProxySettings, SystemSettings, DesktopSettings, UpdatesSettings, DataSettings,
+  ToolsSettings,KeybindingsSettings,ThemesSettings,VoiceSettings,
   AgentsSettings,
   ProjectsSettings,
   GitSettings,
@@ -42,6 +43,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   confirmSessionDelete: true,
 };
 export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
+  historyRetentionDays: 0,
   maxTurnMinutes: 0,
   maxTurnCostUsd: 0,
   singleDollarMath: false,
@@ -151,12 +153,24 @@ export const DEFAULT_GIT_SETTINGS: GitSettings = {
   ignoreMode: "exclude",
 };
 export const DEFAULT_WEBSEARCH_SETTINGS: WebSearchSettings = {
+  proxyUrl: "",
   engine: "duckduckgo",
   apiKeySecret: "",
   mcpServer: "",
   mcpTool: "",
 };
+export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
+  proxy: {enabled:false,type:"system",host:"",port:null,username:"",passwordSecret:"",noProxy:"localhost,127.0.0.1,::1"},
+  timeoutMs:30000, retryAttempts:2, llmTimeoutMs:300000, streamIdleTimeoutMs:0, toolModelTimeoutMs:15000,
+  requestLog:false, customUserAgent:"", preferIpv4:false, caCertPath:"",
+};
 export const SETTINGS_DEFAULTS = {
+  network: DEFAULT_NETWORK_SETTINGS,
+  system: {windowsShell:"auto", terminalShell:""} as SystemSettings,
+  desktop: {keepAwakeWhileRunning:false, launchAtLogin:false, startMinimized:false, minimizeToTray:false,
+    closeToTray:true, hideTrayIcon:false, appIcon:"default", trayIconStyle:"original"} as DesktopSettings,
+  updates: {checkFrequency:"manual", skippedVersion:"", lastCheckedAt:null} as UpdatesSettings,
+  data: {syncEnabled:false, syncDir:"", lastSyncedAt:null} as DataSettings,
   voice: {
     inputEnabled: true,
     asrProvider: "browser",
@@ -191,6 +205,26 @@ export const SETTINGS_DEFAULTS = {
   ui: DEFAULT_UI_SETTINGS,
   security: DEFAULT_SECURITY_SETTINGS,
 };
+
+// These fields are closed enums validated by their namespace. Never exempt a
+// user-defined ID or text just because it shares a value with a built-in.
+const enumFields = new Set([
+  "proxy.type", "system.windowsShell", "desktop.appIcon", "desktop.trayIconStyle", "updates.checkFrequency",
+  "general.language", "general.translateTargetLanguage", "general.theme", "general.fontSize", "general.density",
+  "chat.soundPreset", "chat.defaultReasoningEffort", "chat.followUpBehavior", "chat.sendShortcut",
+  "chat.defaultToolSelection", "chat.defaultSkillSelection", "ui.replyStyle", "ui.sidebarMode", "ui.projectThreadSort",
+  "ui.chatWidth", "ui.toolCardDefaultExpand", "voice.asrProvider", "voice.ttsProvider", "security.defaultToolMode",
+  "models.toolModelReasoning", "agents.workerReasoningEffort", "git.commitMessageLanguage", "git.ignoreMode",
+  "webSearch.engine", "customThemes.base",
+]);
+export function isFixedSetting(parent: string, key: string, value: string) {
+  if (parent === "selectionActions" && key === "id") return DEFAULT_CHAT_SETTINGS.selectionActions.some(a => a.id === value);
+  if (parent === "themes" && (key === "lightPreset" || key === "darkPreset")) return presets.some(p => p.id === value);
+  if (parent === "agents" && key === "externalEditor" || parent === "voice" && key === "language") return value === "auto";
+  if (parent === "memory" && key === "source") return value === "builtin";
+  if (parent === "ui" && key === "strongColor") return value === "accent";
+  return enumFields.has(parent + "." + key);
+}
 
 export function parseNewChatModelSpec(spec: string) {
   if (spec === "" || spec === "lastUsed") return {};
@@ -279,6 +313,7 @@ export const validateGitPatch = validator<GitSettings>({
   ignoreMode: oneOf("exclude", "gitignore", "off"),
 });
 export const validateWebSearchPatch = validator<WebSearchSettings>({
+  proxyUrl: v => plain(v) && (!v || (/^https?:\/\/[^/@?#\s\\]+\/?$/i.test(v) && URL.canParse(v))),
   engine: oneOf("duckduckgo", "tavily", "brave", "serper", "mcp"),
   apiKeySecret: (v) => plain(v) && (!v || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)),
   mcpServer: plain,
@@ -325,6 +360,7 @@ const visibleFeatures: Check = (v) =>
   Object.keys(v).length === 6 &&
   Object.keys(DEFAULT_UI_SETTINGS.visibleFeatures).every((k) => bool(Reflect.get(v, k)));
 export const validateChatPatch = validator<ChatSettings>({
+  historyRetentionDays: integer(0,3650),
   maxTurnMinutes: integer(0, 1440),
   maxTurnCostUsd: range(0, 1000),
   singleDollarMath: bool,
@@ -429,7 +465,7 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
   return text.replace(variable, (raw, name) => (Object.hasOwn(values, name) ? values[name] : raw));
 }
 
-export type SettingsTab = "themes" | "voice" | "tokenSavings"
+export type SettingsTab = "network" | "data" | "themes" | "voice" | "tokenSavings"
   | "agents"
   | "projects"
   | "skills"
@@ -455,6 +491,44 @@ export interface SettingItemMeta {
   label: string;
 }
 export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
+  { id: "network.proxy", tab: "network", label: "代理设置" },
+  { id: "network.timeoutMs", tab: "network", label: "请求超时" },
+  { id: "network.retryAttempts", tab: "network", label: "退避重试" },
+  { id: "network.llmTimeoutMs", tab: "network", label: "模型首响应超时" },
+  { id: "network.streamIdleTimeoutMs", tab: "network", label: "流空闲超时" },
+  { id: "network.toolModelTimeoutMs", tab: "network", label: "工具模型超时" },
+  { id: "network.requestLog", tab: "network", label: "请求日志" },
+  { id: "network.customUserAgent", tab: "network", label: "自定义User-Agent" },
+  { id: "network.preferIpv4", tab: "network", label: "优先IPv4" },
+  { id: "network.caCertPath", tab: "network", label: "CA证书" },
+  { id: "network.proxy.enabled", tab: "network", label: "启用代理" },
+  { id: "network.proxy.type", tab: "network", label: "代理类型" },
+  { id: "network.proxy.host", tab: "network", label: "代理主机" },
+  { id: "network.proxy.port", tab: "network", label: "代理端口" },
+  { id: "network.proxy.username", tab: "network", label: "代理用户名" },
+  { id: "network.proxy.passwordSecret", tab: "network", label: "代理密码密钥" },
+  { id: "network.proxy.noProxy", tab: "network", label: "绕过代理" },
+  { id: "desktop.keepAwakeWhileRunning", tab: "general", label: "运行时防休眠" },
+  { id: "desktop.launchAtLogin", tab: "general", label: "开机自启" },
+  { id: "desktop.startMinimized", tab: "general", label: "启动最小化" },
+  { id: "desktop.minimizeToTray", tab: "general", label: "最小化到托盘" },
+  { id: "desktop.closeToTray", tab: "general", label: "关闭到托盘" },
+  { id: "desktop.hideTrayIcon", tab: "general", label: "隐藏托盘图标" },
+  { id: "desktop.appIcon", tab: "general", label: "应用图标" },
+  { id: "desktop.trayIconStyle", tab: "general", label: "托盘样式" },
+  { id: "data.syncDir", tab: "data", label: "同步目录" },
+  { id: "data.syncEnabled", tab: "data", label: "网盘同步" },
+  { id: "data-storage", tab: "data", label: "存储空间回收" },
+  { id: "data-backup", tab: "data", label: "备份导出导入" },
+  { id: "data-diagnostics", tab: "data", label: "排障诊断包" },
+  { id: "chat.historyRetentionDays", tab: "chat", label: "归档历史保留天数" },
+  { id: "webSearch.proxyUrl", tab: "webSearch", label: "搜索代理" },
+  { id: "system.terminalShell", tab: "appearance", label: "终端解释器" },
+  { id: "system.windowsShell", tab: "general", label: "Windows命令解释器" },
+  { id: "system-logs", tab: "general", label: "日志目录" },
+  { id: "updates.checkFrequency", tab: "about", label: "检查更新频率" },
+  { id: "updates.skippedVersion", tab: "about", label: "跳过版本" },
+  { id: "secrets-storage", tab: "secrets", label: "密钥加密迁移" },
   { id: "voice.inputEnabled", tab: "voice", label: "启用语音输入" },
   { id: "voice.asrProvider", tab: "voice", label: "听写提供商" },
   { id: "voice.language", tab: "voice", label: "识别语言" },
@@ -605,3 +679,58 @@ export function searchSettingItems(query: string) {
   const term = query.trim().toLowerCase();
   return SETTINGS_ITEM_REGISTRY.filter((item) => (item.label + " " + item.id).toLowerCase().includes(term));
 }
+
+
+const bounded =
+  (max: number): Check =>
+  (v) =>
+    typeof v === "string" && v.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(v);
+const timestamp: Check = (v) => v === null || integer(0, Number.MAX_SAFE_INTEGER)(v);
+export const validateProxyPatch = validator<NetworkProxySettings>({
+  enabled: bool,
+  type: oneOf("direct", "system", "http", "https"),
+  host: (v) =>
+    typeof v === "string" &&
+    bounded(255)(v) &&
+    (!v || (/^[\w.-]+$|^\[[a-f0-9:]+\]$/i.test(v) && URL.canParse("http://" + v))),
+  port: (v) => v === null || integer(1, 65535)(v),
+  username: bounded(128),
+  passwordSecret: (v) => typeof v === "string" && (!v || /^[A-Z_][A-Z0-9_]{0,63}$/.test(v)),
+  noProxy: (v) => typeof v === "string" && bounded(2000)(v) && !/[@?#\\]|:\/\//.test(v),
+});
+export const validateNetworkPatch = validator<NetworkSettings>({
+  proxy: (v) => !!validateProxyPatch(v),
+  timeoutMs: integer(5000, 120000),
+  retryAttempts: integer(0, 5),
+  llmTimeoutMs: integer(10000, 1800000),
+  streamIdleTimeoutMs: integer(0, 600000),
+  toolModelTimeoutMs: integer(5000, 120000),
+  requestLog: bool,
+  customUserAgent: bounded(256),
+  preferIpv4: bool,
+  caCertPath: bounded(1024),
+});
+export const validateDataPatch = validator<DataSettings>({
+  syncEnabled: bool,
+  syncDir: bounded(1024),
+  lastSyncedAt: timestamp,
+});
+export const validateSystemPatch = validator<SystemSettings>({
+  windowsShell: oneOf("auto", "gitbash", "powershell", "cmd"),
+  terminalShell: (v) => typeof v === "string" && bounded(512)(v) && !/[|&;<>\x60$"'*?]/.test(v),
+});
+export const validateDesktopPatch = validator<DesktopSettings>({
+  keepAwakeWhileRunning: bool,
+  launchAtLogin: bool,
+  startMinimized: bool,
+  minimizeToTray: bool,
+  closeToTray: bool,
+  hideTrayIcon: bool,
+  appIcon: oneOf("default", "slate"),
+  trayIconStyle: oneOf("original", "monochrome"),
+});
+export const validateUpdatesPatch = validator<UpdatesSettings>({
+  checkFrequency: oneOf("manual", "daily", "weekly"),
+  skippedVersion: bounded(64),
+  lastCheckedAt: timestamp,
+});

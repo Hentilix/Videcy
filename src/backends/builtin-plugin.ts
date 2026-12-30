@@ -30,6 +30,7 @@ export const BUILTIN_API_PROVIDERS: readonly ProviderDescriptor[] = [
 export function createBuiltinBackendsPlugin(
   options: {
     settings?: SettingsManager;
+    guardedFetch?:import("../core/network").GuardedFetch;
     selectTools?: import("./api-openai").OpenAiCompatConfig["selectTools"];
     resolveChatSettings?: () => ChatSettings;
     getRedactionValues?: () => readonly string[];
@@ -71,6 +72,9 @@ export function createBuiltinBackendsPlugin(
           const dispose = ctx.registerBackend(
             createOpenAiCompatBackend({
               ...p,
+              guardedFetch:options.guardedFetch,
+              resolveNetworkSettings:settings && (()=>settings.getNetwork()),
+              checkCredentials:()=>settings?.requireUnlocked(),
               name: override?.name ?? p.name,
               description: override?.description ?? p.description,
               kernel: ctx.kernel,

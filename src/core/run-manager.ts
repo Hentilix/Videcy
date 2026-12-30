@@ -227,6 +227,8 @@ export class RunManager {
     }
   }
 
+  hasActiveRuns(){return this.activeRuns.size>0;}
+
   isRunning(sessionId: string) {
     return this.queues.has(sessionId);
   }

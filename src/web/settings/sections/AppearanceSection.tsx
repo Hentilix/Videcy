@@ -114,6 +114,7 @@ export function AppearanceSection({
         ))}
       </SettingGroup>
       <SettingGroup title="代码与终端">
+        <SettingText id="system.terminalShell" hint="可执行文件路径，留空使用系统默认 Shell"/>
         <SettingToggle id="ui.showLineNumbers" />
         <SettingToggle id="ui.wordWrap" />
         <SettingText id="ui.terminalFontFamily" />

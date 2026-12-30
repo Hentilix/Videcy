@@ -1,4 +1,4 @@
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { posix, win32 } from "node:path";
 
 export const isWindows = process.platform === "win32";
@@ -112,4 +112,34 @@ export function isPathInside(
   const target = posix.resolve(targetPath);
   const rel = posix.relative(parent, target);
   return rel === "" || (rel !== ".." && !rel.startsWith("../") && !posix.isAbsolute(rel));
+}
+
+export function resolveShellCommand(
+  command: string,
+  opts: {
+    terminalShell?: string;
+    windowsShell?: import("./types").WindowsShellMode;
+    platform?: NodeJS.Platform;
+    which?: (name: string) => string | null;
+    fileExists?: (path: string) => boolean;
+  } = {},
+): string[] {
+  const shell = opts.terminalShell;
+  if (shell) {
+    if (/(^|[\\/])(powershell|pwsh)(\.exe)?$/i.test(shell))
+      return [shell, "-NoProfile", "-NonInteractive", "-Command", command];
+    return [shell, /(^|[\\/])cmd(\.exe)?$/i.test(shell) ? "/c" : "-c", command];
+  }
+  if ((opts.platform ?? process.platform) !== "win32") return ["sh", "-c", command];
+  if (opts.windowsShell === "powershell")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", command];
+  if (opts.windowsShell === "gitbash") {
+    const bash =
+      ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"].find(
+        opts.fileExists ?? existsSync,
+      ) ?? (opts.which ?? Bun.which)("bash.exe");
+    if (!bash || /\\System32\\bash\.exe$/i.test(bash)) throw new Error("未找到 Git Bash");
+    return [bash, "-lc", command];
+  }
+  return ["cmd", "/c", command];
 }

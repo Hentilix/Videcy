@@ -6,12 +6,35 @@ const port = Number(process.env.PORT || process.env.VIDECY_PORT || 3840);
 const pluginsDir = process.env.VIDECY_PLUGINS_DIR
   ? resolve(process.env.VIDECY_PLUGINS_DIR)
   : resolve(cwd, "plugins");
-const dbPath = process.env.VIDECY_DB_PATH
-  ? resolve(process.env.VIDECY_DB_PATH)
-  : resolve(cwd, ".videcy/videcy.db");
+const dbPath = process.env.VIDECY_DB_PATH ? resolve(process.env.VIDECY_DB_PATH) : resolve(cwd, ".videcy/videcy.db");
 const staticDir = resolve(cwd, "dist/web");
 
+let secretKeyMaterial: Buffer | undefined;
+if (process.env.VIDECY_KEY_BOOTSTRAP === "stdin") {
+  let line = "";
+  while (!line.includes("\n")) {
+    const chunk = process.stdin.read();
+    if (chunk) line += chunk.toString();
+    else {
+      if (process.stdin.readableEnded) throw new Error("缺少桌面主密钥");
+      await new Promise<void>((resolve) => {
+        const ready = () => {
+          process.stdin.off("end", ready);
+          process.stdin.off("readable", ready);
+          resolve();
+        };
+        process.stdin.once("readable", ready).once("end", ready);
+      });
+    }
+    if (line.length > 256) throw new Error("无效的主密钥引导数据");
+  }
+  const match = /^\{"key":"([A-Za-z0-9+/]{43}=)"\}\r?\n$/.exec(line);
+  if (!match) throw new Error("无效的主密钥引导数据");
+  secretKeyMaterial = Buffer.from(match[1], "base64");
+  delete process.env.VIDECY_KEY_BOOTSTRAP;
+}
 const app = await createVidecyApp({
+  secretKeyMaterial,
   cwd,
   pluginsDir,
   dbPath,
@@ -19,6 +42,7 @@ const app = await createVidecyApp({
   watchPlugins: true,
 });
 
+secretKeyMaterial?.fill(0);
 const server = Bun.serve({
   port,
   hostname: "127.0.0.1",
@@ -48,6 +72,7 @@ process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
 if (process.env.VIDECY_EXIT_ON_STDIN_EOF === "1") {
+  if (process.stdin.readableEnded) void shutdown();
   process.stdin.resume();
   process.stdin.once("end", shutdown);
   process.stdin.once("close", shutdown);

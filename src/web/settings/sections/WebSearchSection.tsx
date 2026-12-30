@@ -5,6 +5,7 @@ export function WebSearchSection() {
   const engine = settings.webSearch.engine;
   return (
     <SettingGroup title="网络搜索">
+      <SettingText id="webSearch.proxyUrl" hint="留空继承全局代理，地址仅支持 HTTP(S)，不能含凭据" />
       <SettingSelect
         id="webSearch.engine"
         options={{ duckduckgo: "DuckDuckGo", tavily: "Tavily", brave: "Brave", serper: "Serper", mcp: "MCP" }}

@@ -210,7 +210,14 @@ export class PluginHost {
     if (Array.isArray(disabled)) {
       for (const name of disabled) if (localName(name)) this.disabled.add(name);
     }
-    const configs = readSetting(store, "plugins:configs");
+    this.refreshConfigs();
+  }
+
+  // Reload only committed configuration. Importing a disabled MCP server must not start it.
+  refreshConfigs() {
+    if (!this.store) return;
+    const configs = readSetting(this.store, "plugins:configs");
+    this.configs.clear();
     if (isObject(configs)) {
       for (const [name, config] of Object.entries(configs)) {
         if (localName(name) && isObject(config) && isJson(config)) this.configs.set(name, localConfig(name, config));

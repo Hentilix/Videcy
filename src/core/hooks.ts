@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
-import { isPathInside, isWindows, terminateProcessTree } from "./process";
+import { resolveShellCommand, isPathInside, isWindows, terminateProcessTree } from "./process";
 import { createStreamRedactor, redactText } from "./redaction";
 import type { SessionStore } from "./store";
 import type { HookEvent, HookLogRecord, LifecycleHookRecord } from "./types";
@@ -122,8 +122,9 @@ async function runCommand(
   secrets: Set<string>,
   refresh: () => void,
   signal: AbortSignal,
+  windowsShell?: import("./types").WindowsShellMode,
 ): Promise<Result> {
-  const proc = Bun.spawn(isWindows ? ["cmd", "/c", hook.command!] : ["sh", "-c", hook.command!], {
+  const proc = Bun.spawn(resolveShellCommand(hook.command!,{windowsShell}), {
     cwd,
     env,
     stdin: "ignore",
@@ -230,6 +231,7 @@ export class HookRunner {
     private opts: {
       store: SessionStore;
       defaultCwd: string;
+      getSystemSettings?: () => import("./types").SystemSettings;
       getPrivateEnvKeys: () => ReadonlySet<string>;
       getRedactionValues: () => readonly string[];
     },
@@ -299,7 +301,7 @@ export class HookRunner {
           ? ctx.workspacePath
           : this.opts.defaultCwd;
         const signal = ctx.signal ? AbortSignal.any([ctx.signal, this.shutdown.signal]) : this.shutdown.signal;
-        result = await runCommand(h, cwd, env, secrets, refresh, signal);
+        result = await runCommand(h, cwd, env, secrets, refresh, signal, this.opts.getSystemSettings?.().windowsShell);
       }
     } catch (error) {
       result = { status: "error", exitCode: null, output: error instanceof Error ? error.message : String(error) };

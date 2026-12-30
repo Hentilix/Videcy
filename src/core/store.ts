@@ -175,7 +175,7 @@ export function usageCost(u: import("./types").UsageInfo, price?: ModelPricing) 
 export class SessionStore {
   private readonly db: Database;
 
-  constructor(dbPath: string) {
+  constructor(readonly dbPath: string) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -434,8 +434,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM memories").get()!.n;
   }
 
-  createMemory(m: MemoryData): MemoryRecord {
-    const id = crypto.randomUUID(), now = Date.now();
+  createMemory(m: MemoryData, id:string = crypto.randomUUID()): MemoryRecord {
+    const now = Date.now();
     this.db.run(`INSERT INTO memories(id,title,content,tags_json,scope,workspace_path,pinned,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?)`, [id,m.title,m.content,JSON.stringify(m.tags),m.scope,m.workspacePath ?? null,+m.pinned,now,now]);
     return this.getMemory(id)!;
@@ -469,8 +469,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   importHooks(hooks:HookData[]){
     return this.db.transaction(()=>hooks.map(h=>this.createHook(h)))();
   }
-  createHook(h: HookData): LifecycleHookRecord {
-    const id = crypto.randomUUID(), now = Date.now();
+  createHook(h: HookData, id:string = crypto.randomUUID()): LifecycleHookRecord {
+    const now = Date.now();
     this.db.run(`INSERT INTO hooks(id,name,event,matcher,action_type,enabled,workspace_filter,prompt_text,command,timeout_ms,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [id,h.name,h.event,h.matcher??null,h.actionType,+h.enabled,h.workspaceFilter ?? null,
       h.promptText ?? null,h.command ?? null,h.timeoutMs,now,now]);
@@ -735,6 +735,81 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     return {totals:{...totals,savedChars:totals.rawChars-totals.compactChars},recent};
   }
   clearSavings(){return this.db.run("DELETE FROM command_savings").changes}
+  getStorageStats() {
+    const size = (suffix: string) =>
+      this.dbPath === ":memory:" ? 0 : (statSync(this.dbPath + suffix, { throwIfNoEntry: false })?.size ?? 0);
+    const tables: Record<string, number> = {};
+    for (const table of [
+      "sessions",
+      "messages",
+      "branches",
+      "projects",
+      "managed_worktrees",
+      "agent_presets",
+      "memories",
+      "board_cards",
+      "hooks",
+      "hook_logs",
+      "command_savings",
+      "kv_settings",
+    ])
+      tables[table] = this.db.query<{ n: number }, []>("SELECT count(*) n FROM " + table).get()!.n;
+    const dbBytes = size(""),
+      walBytes = size("-wal"),
+      shmBytes = size("-shm");
+    const freelistBytes = this.db
+      .query<{ n: number }, []>(
+        "SELECT freelist_count * page_size n FROM pragma_freelist_count, pragma_page_size",
+      )
+      .get()!.n;
+    return { dbBytes, walBytes, shmBytes, totalBytes: dbBytes + walBytes + shmBytes, freelistBytes, tables };
+  }
+
+  reclaimSpace() {
+    const beforeBytes = this.getStorageStats().totalBytes;
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    const storage = this.getStorageStats(),
+      afterBytes = storage.totalBytes;
+    return {
+      ok: true,
+      beforeBytes,
+      afterBytes,
+      reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
+      storage,
+    };
+  }
+
+  listAllSessionsWithMessages() {
+    return this.listSessions({ archived: "all" }).map((session) => ({
+      session,
+      messages: this.listMessages(session.id),
+    }));
+  }
+
+  transaction<T>(work: () => T): T {
+    return this.db.transaction(work)();
+  }
+
+  pruneExpiredArchivedSessions(days: number, isRunning: (id: string) => boolean, dryRun = false) {
+    return this.transaction(() => {
+      let matchedCount = 0,
+        deletedCount = 0;
+      if (days > 0) {
+        const rows = this.db
+          .query<{ id: string }, [number]>(
+            "SELECT id FROM sessions WHERE archived_at IS NOT NULL AND archived_at<? AND pinned_at IS NULL AND favorite=0",
+          )
+          .all(Date.now() - days * 86400000);
+        for (const { id } of rows)
+          if (!isRunning(id)) {
+            matchedCount++;
+            if (!dryRun && this.deleteSession(id)) deletedCount++;
+          }
+      }
+      return { ok: true, dryRun, days, matchedCount, deletedCount };
+    });
+  }
+
   archiveInactiveSessions(days:number,isRunning:(id:string)=>boolean){
     if(!days)return 0;
     return this.db.transaction(()=>{
@@ -809,12 +884,21 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     })();
   }
 
+  detachMissingBranchOrigins(parentId: string) {
+    return this.db.query(`DELETE FROM branches WHERE parent_id = ? AND NOT EXISTS (
+      SELECT 1 FROM messages WHERE messages.session_id = branches.parent_id AND messages.id = branches.message_id
+    )`).run(parentId).changes;
+  }
+
   importSession(input: {
     session: Omit<ValidatedSessionImport["session"], "cwd"> & { cwd: string };
     messages: ValidatedSessionImport["messages"];
+    restoreId?:string;
+    restoreMessageIds?: Map<string, string>;
+    overwrite?: boolean;
   }): { session: SessionRecord; importedMessages: number } {
     return this.db.transaction(() => {
-      const sessionId = crypto.randomUUID();
+      const sessionId = input.restoreId??crypto.randomUUID();
       const s = input.session;
       const record: SessionRecord = {
         id: sessionId,
@@ -825,25 +909,27 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         groupName: s.groupName,
         archivedAt: s.archivedAt,
         branch: s.branch ? { ...s.branch } : undefined,
+        keepWorking: s.keepWorking,
+        reasoningEffort: s.reasoningEffort,
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
       };
-      this.db
-        .query(
-          `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, archived_at, group_name)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          record.id,
-          record.title,
-          record.backendId,
-          record.model ?? null,
-          record.cwd,
-          record.createdAt,
-          record.updatedAt,
-          record.archivedAt ?? null,
-          record.groupName ?? null,
-        );
+      const fields = [
+        record.title, record.backendId, record.model ?? null, record.cwd, record.createdAt, record.updatedAt,
+        record.archivedAt ?? null, record.groupName ?? null, record.keepWorking ? 1 : 0, record.reasoningEffort ?? null,
+      ];
+      if (input.overwrite) {
+        // Keep the parent row alive: board_cards.session_id uses ON DELETE SET NULL.
+        this.db.query(`UPDATE sessions SET title=?, backend_id=?, model=?, cwd=?, created_at=?, updated_at=?,
+          archived_at=?, group_name=?, keep_working=?, reasoning_effort=?, pinned_at=NULL, favorite=0 WHERE id=?`)
+          .run(...fields, record.id);
+        this.db.query("DELETE FROM branches WHERE session_id=?").run(record.id);
+        this.db.query("DELETE FROM messages WHERE session_id=?").run(record.id);
+      } else {
+        this.db.query(`INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, archived_at,
+          group_name, keep_working, reasoning_effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(record.id, ...fields);
+      }
       if (record.branch) {
         this.db
           .query(
@@ -856,9 +942,9 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         `INSERT INTO messages (id, session_id, role, content, backend_id, model, meta_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      const ids = new Map<string, string>();
+      const ids = input.restoreMessageIds ?? new Map<string, string>();
       for (const msg of input.messages) {
-        const id = crypto.randomUUID();
+        const id = (msg.sourceId && input.restoreMessageIds?.get(msg.sourceId)) || crypto.randomUUID();
         if (msg.sourceId) ids.set(msg.sourceId, id);
         insertMsg.run(
           id,

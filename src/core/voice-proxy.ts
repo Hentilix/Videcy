@@ -1,10 +1,11 @@
-import { validateWebUrl, pinnedFetch } from "./web-guard";
+import type { GuardedFetch } from "./network";
+import { validateWebUrl } from "./web-guard";
 import { redactText } from "./redaction";
 import type { VoiceSettings, SecretsService } from "./types";
 import { SettingsError, validateVoicePatch } from "./settings-schema";
 
 const mib = 1024 * 1024;
-export async function validateVoiceEndpointUrl(raw: string, local = false, port = 3840) {
+export async function validateVoiceEndpointUrl(raw: string, local = false, port = 3840, preferIpv4=false) {
   const url = URL.parse(raw);
   if (
     !url ||
@@ -22,7 +23,7 @@ export async function validateVoiceEndpointUrl(raw: string, local = false, port 
       throw new SettingsError("禁止请求 Videcy 服务自身");
     return { url, ip: url.hostname === "[::1]" ? "::1" : "127.0.0.1" };
   }
-  const checked = await validateWebUrl(raw);
+  const checked = await validateWebUrl(raw,{preferIpv4});
   if (!checked.ok) throw new SettingsError("语音服务地址被阻止");
   return { url, ip: checked.resolvedIps[0] };
 }
@@ -44,6 +45,8 @@ async function bytes(source: Request | Response, max: number) {
   return Buffer.concat(chunks, size);
 }
 type Context = {
+  guardedFetch:GuardedFetch;
+  preferIpv4:boolean;
   settings: VoiceSettings;
   secrets: SecretsService;
   port: number;
@@ -67,11 +70,11 @@ async function post(ctx: Context, kind: "asr" | "tts", body: FormData | string) 
   const { url, ip } = await validateVoiceEndpointUrl(
     s[kind === "tts" ? "ttsBaseUrl" : "asrBaseUrl"],
     s.allowLocalEndpoint,
-    port,
+    port,ctx.preferIpv4,
   );
   url.pathname = url.pathname.replace(/\/+$/, "") + (kind === "tts" ? "/audio/speech" : "/audio/transcriptions");
   if (typeof body === "string") headers.set("Content-Type", "application/json");
-  const res = await pinnedFetch(url, ip, { method: "POST", body, headers, redirect: "error", signal });
+  const res = await ctx.guardedFetch(url, { method: "POST", body, headers, redirect: "error", signal },{ip,redactions:ctx.values});
   if (!res.ok) {
     await res.body?.cancel();
     throw Error("语音服务请求失败");

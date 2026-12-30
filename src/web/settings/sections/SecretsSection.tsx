@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { PreferenceContext } from "../controls";
+import { useContext, useRef, useState } from "react";
 import type { SecretMetadata } from "../../../core/types";
 import type { SettingsModalProps } from "../../SettingsModal";
 import type { Submit } from "../SettingsShell";
@@ -11,12 +12,35 @@ export function SecretsSection({
   secrets: SecretMetadata[];
   submit: Submit;
 }) {
+  const {
+    settings: { secretStorage: storage },
+  } = useContext(PreferenceContext)!;
   const [secretKey, setSecretKey] = useState("");
   const [note, setNote] = useState("");
   const secretValue = useRef<HTMLInputElement>(null);
   return (
     <>
-      <p>密钥只写，保存在本机 SQLite 中，未加密。可显式注入：Hooks · MCP · 终端命令</p>
+      <section className="settings-card" data-secret-backend={storage.backend}>
+        <h3>本机密钥 · {storage.backend}</h3>
+        <p>
+          AES-256-GCM · 已加密 {storage.encryptedCount} · 明文 {storage.plaintextCount}
+        </p>
+        {storage.keyFilePath && <small>{storage.keyFilePath}</small>}
+        {storage.keyFileModeWarning && <p role="alert">{storage.keyFileModeWarning}</p>}
+        {storage.error && (
+          <p role="alert">
+            {storage.error} {storage.decryptErrors.join("、")}
+          </p>
+        )}
+        <button
+          className="btn"
+          data-action="migrate-secrets"
+          disabled={!storage.ready || !storage.plaintextCount}
+          onClick={() => void submit(() => onSectionChange("secrets", "POST", "migrate", {}))}
+        >
+          加密迁移
+        </button>
+      </section>
       <section className="settings-card">
         <label>
           环境变量名
@@ -39,7 +63,7 @@ export function SecretsSection({
         <div className="settings-row">
           <button
             className="btn btn-primary"
-            disabled={!secretKey}
+            disabled={!secretKey || !storage.ready}
             data-action="save-secret"
             onClick={() => {
               const value = secretValue.current!.value;
@@ -63,6 +87,7 @@ export function SecretsSection({
             <small>{new Date(s.updatedAt).toLocaleString()}</small>
             <button
               className="btn btn-danger"
+              disabled={!storage.ready}
               data-action="delete-secret"
               onClick={() => void submit(() => onSectionChange("secrets", "DELETE", s.key))}
             >
