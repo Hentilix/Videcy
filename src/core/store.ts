@@ -335,6 +335,11 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     `);
     if(!this.db.query<{name:string},[]>("PRAGMA table_info(hooks)").all().some(c=>c.name==="matcher"))
       this.db.run("ALTER TABLE hooks ADD COLUMN matcher TEXT");
+    const runColumns = this.db.query<{name:string}, []>("PRAGMA table_info(agent_bg_runs)").all().map(c => c.name);
+    if (!runColumns.includes("cost_picos"))
+      this.db.run("ALTER TABLE agent_bg_runs ADD COLUMN cost_picos TEXT NOT NULL DEFAULT '0'");
+    if (!runColumns.includes("report_id"))
+      this.db.run("ALTER TABLE agent_bg_runs ADD COLUMN report_id TEXT REFERENCES messages(id) ON DELETE SET NULL");
     this.db.transaction(() => {
       if (!this.getSetting("agent_presets:seeded")) {
         this.restoreBuiltins();
@@ -693,6 +698,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   }
 
   createSession(input: {
+    channelSource?:string;
     reasoningEffort?: SessionRecord["reasoningEffort"];
     parentSessionId?: string;
     workerRole?: string;
@@ -706,7 +712,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     const now = Date.now();
     const record: SessionRecord = {
       id: crypto.randomUUID(),
-      unread:false, lastReadAt:now,
+      unread:false, lastReadAt:now, channelSource:input.channelSource,
       parentSessionId: input.parentSessionId,
       workerRole: input.workerRole,
       isolated: input.isolated || undefined,
@@ -721,8 +727,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     };
     this.db
       .query(
-        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort, last_read_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort, last_read_at, channel_source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -736,7 +742,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         record.parentSessionId ?? null,
         record.workerRole ?? null,
         record.isolated ? 1 : 0,
-        record.reasoningEffort ?? null, now,
+        record.reasoningEffort ?? null, now, record.channelSource ?? null,
       );
     return record;
   }
@@ -810,6 +816,119 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     delete: (id: string) => this.db.query("DELETE FROM people_notes WHERE id=?").run(id).changes > 0,
   };
 
+  private agentUsageDay() {
+    return new Date(Date.now()).toISOString().slice(0, 10);
+  }
+
+  private agentUsagePicos(day: string) {
+    const stored = this.getSetting<string>("agent:usage-picos:" + day);
+    // Carry the previous ledger forward once, without counting it again after the first write.
+    return stored === null
+      ? BigInt(this.getSetting<number>("agent:usage-micros:" + day) ?? 0) * 1_000_000n
+      : BigInt(stored);
+  }
+  readonly background = {
+    createApproval: (source: string, sessionId: string, actionKind: string, toolName: string, summary: string) => {
+      const id = crypto.randomUUID();
+      this.db.run(
+        "INSERT INTO agent_approvals (id,source,session_id,action_kind,tool_name,summary,payload_json,created_at) VALUES (?,?,?,?,?,?,?,?)",
+        [id, source, sessionId, actionKind, toolName, summary, "{}", Date.now()],
+      );
+      return id;
+    },
+    listApprovals: () =>
+      this.db
+        .query<
+          {
+            id: string;
+            source: string;
+            sessionId: string;
+            actionKind: string;
+            toolName: string;
+            summary: string;
+            createdAt: number;
+          },
+          []
+        >(
+          "SELECT id,source,session_id AS sessionId,action_kind AS actionKind,tool_name AS toolName,summary,created_at AS createdAt FROM agent_approvals WHERE status='pending' ORDER BY created_at,rowid",
+        )
+        .all(),
+    resolveApproval: (id: string, approved: boolean, note = "") =>
+      this.db.run(
+        "UPDATE agent_approvals SET status=?, decision_note=?,resolved_at=? WHERE id=? AND status='pending'",
+        [approved ? "approved" : "rejected", note, Date.now(), id],
+      ).changes === 1,
+    recordRemoved: (id: string, source: string, sessionId: string, label: string, enqueuedAt: number,
+      status: "aborted" | "blocked_policy") =>
+      this.db.run(
+        `INSERT INTO agent_bg_runs (id,source,session_id,trigger_label,status,started_at,finished_at)
+         VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+        [id, source, sessionId, label, status, enqueuedAt, Date.now()],
+      ),
+    recordRun: (id: string, source: string, sessionId: string, label: string) =>
+      this.db.run(
+        "INSERT INTO agent_bg_runs (id,source,session_id,trigger_label,status,started_at) VALUES (?,?,?,?,'running',?)",
+        [id, source, sessionId, label, Date.now()],
+      ),
+    updateRun: (id: string, status: string, cost: number, summary = "", error?: string) =>
+      this.db.run("UPDATE agent_bg_runs SET status=?,cost_usd=?,summary=?,error=?,finished_at=? WHERE id=?", [
+        status,
+        cost,
+        summary,
+        error ?? null,
+        status === "running" ? null : Date.now(),
+        id,
+      ]),
+    listRuns: () =>
+      this.db
+        .query<
+          {
+            id: string;
+            source: string;
+            sessionId: string;
+            triggerLabel: string;
+            status: string;
+            summary: string;
+            error: string | null;
+            costUsd: number;
+            startedAt: number;
+            finishedAt: number | null;
+          },
+          []
+        >(
+          "SELECT id,source,session_id AS sessionId,trigger_label AS triggerLabel,status,summary,error,cost_usd AS costUsd,started_at AS startedAt,finished_at AS finishedAt FROM agent_bg_runs ORDER BY started_at DESC,rowid DESC LIMIT 200",
+        )
+        .all(),
+    linkReport: (id: string, messageId: string) =>
+      this.db.run("UPDATE agent_bg_runs SET report_id=? WHERE id=?", [messageId, id]),
+    // Usage can cross UTC midnight or arrive after the main reply. Update the linked report
+    // in the same transaction as the ledger. SQLite REAL is only the USD display value.
+    charge: (id: string, picos: bigint, budget: bigint,
+      report: (source: string, status: string, cost: number, detail: string) => string,
+    ) => this.transaction(() => {
+      const day = this.agentUsageDay();
+      const total = this.agentUsagePicos(day) + picos;
+      const row = this.db.query<{
+        source: string; status: string; cost_picos: string; report_id: string | null; detail: string;
+      }, [string]>(
+        "SELECT source,status,cost_picos,report_id,coalesce(error,summary) AS detail FROM agent_bg_runs WHERE id=?",
+      ).get(id);
+      if (!row) throw Error("后台运行记录不存在");
+      const runTotal = BigInt(row.cost_picos) + picos;
+      const cost = Number(runTotal.toString() + "e-12");
+      const status = total >= budget && row.status === "completed" ? "blocked_budget" : row.status;
+      this.db.run("UPDATE agent_bg_runs SET cost_picos=?, cost_usd=?, status=? WHERE id=?",
+        [runTotal.toString(), cost, status, id]);
+      this.setSetting("agent:usage-picos:" + day, total.toString());
+      const updated = row.report_id && this.db.query<{session_id:string}, [string,string]>(
+        "UPDATE messages SET content=? WHERE id=? AND role='assistant' RETURNING session_id",
+      ).get(report(row.source, status, cost, row.detail), row.report_id);
+      return {cost, reportSession: updated ? updated.session_id : undefined};
+    }),
+    todayPicos: () => this.agentUsagePicos(this.agentUsageDay()),
+    sumTodayCostUsd: () => Number(this.background.todayPicos().toString() + "e-12"),
+    hookLogs: () => this.listHookLogs({ limit: 100 }),
+  };
   countArchivedSessions() {
     return this.db.query<{total:number},[]>("SELECT COUNT(*) AS total FROM sessions WHERE archived_at IS NOT NULL").get()!.total;
   }

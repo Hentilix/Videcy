@@ -31,6 +31,8 @@ import { WebSearchSection } from "./sections/WebSearchSection";
 import { GitSection } from "./sections/GitSection";
 import { ProjectsSection } from "./sections/ProjectsSection";
 import { AgentsSection } from "./sections/AgentsSection";
+const Channels = createLazy(()=>import("./sections/ChannelsSection"));
+const PersonalAgent = createLazy(()=>import("./sections/PersonalAgentSection"));
 const ImageGen = createLazy(()=>import("./sections/ImageGenSection"));
 const People = createLazy(()=>import("./sections/PeopleSection"));
 function PluginGateCard({name,enable}:{name:string;enable:()=>void}){
@@ -38,6 +40,8 @@ function PluginGateCard({name,enable}:{name:string;enable:()=>void}){
     <button className="btn" data-enable-plugin={name} onClick={enable}>启用插件</button></div>
 }
 const MORE_TABS = new Set<SettingsTab>([
+  "channels",
+  "personalAgent",
   "imageGen","people","network","data",
   "prompts",
   "memory",
@@ -50,6 +54,8 @@ const MORE_TABS = new Set<SettingsTab>([
   "usage",
 ]);
 const tabs: Record<SettingsTab, string> = {
+  channels:"渠道桥",
+  personalAgent:"个人代理",
   people:"联系人", imageGen:"图像生成",
   network:"网络",data:"数据",
   general: "通用",
@@ -210,7 +216,7 @@ export function SettingsShell(props: SettingsModalProps) {
         }
       />
     );
-  const nav = (name: SettingsTab) => (name==="people"&&!enabled("people-notes"))||(name==="imageGen"&&!enabled("image-gen"))?null:(
+  const nav = (name: SettingsTab) => (name==="personalAgent"&&!enabled("personal-agent"))||(name==="channels"&&!enabled("channel-bridge"))||(name==="people"&&!enabled("people-notes"))||(name==="imageGen"&&!enabled("image-gen"))?null:(
     <button
       key={name}
       disabled={busy}
@@ -428,6 +434,12 @@ export function SettingsShell(props: SettingsModalProps) {
                   {tab==="network"&&<NetworkSection/>}
                   {tab==="data"&&<DataSection/>}
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
+                  {tab==="channels"&&gate("channel-bridge",<LazyPanelBoundary variant="pane" label="加载渠道桥" onRetry={Channels.reset}>
+                    <Channels.Component {...section}/>
+                  </LazyPanelBoundary>)}
+                  {tab==="personalAgent"&&gate("personal-agent",<LazyPanelBoundary variant="pane" label="加载个人代理" onRetry={PersonalAgent.reset}>
+                    <PersonalAgent.Component {...section}/>
+                  </LazyPanelBoundary>)}
                   {tab==="imageGen"&&gate("image-gen",<LazyPanelBoundary variant="pane" label="加载图像生成" onRetry={ImageGen.reset}>
                     <ImageGen.Component {...section}/>
                   </LazyPanelBoundary>)}

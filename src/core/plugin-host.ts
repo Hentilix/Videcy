@@ -17,6 +17,8 @@ export const BUILTIN_PLUGIN_FILES = new Set([
   "image-gen.ts",
   "memory-maintenance.ts",
   "memory.ts",
+  "personal-agent.ts",
+  "channel-bridge.ts",
   "people-notes.ts",
   "multi-opinion.ts",
   "plugin-forge.ts",
@@ -321,7 +323,7 @@ export class PluginHost {
     return this.enqueueOp(async () => {
       const {filePath, status} = this.localPlugin(name);
       if (!isObject(config) || !isJson(config)) throw new PluginHostError(400, "Config must be a JSON object");
-      if (["user:people-notes", "user:image-gen", "user:memory-maintenance"].includes(name) && Object.keys(config).length)
+      if (["user:personal-agent", "user:channel-bridge", "user:people-notes", "user:image-gen", "user:memory-maintenance"].includes(name) && Object.keys(config).length)
         throw new PluginHostError(400, "请通过设置中心配置该插件");
       this.persistConfigs(new Map(this.configs).set(name, localConfig(name, config)));
       return status?.status === "disabled" ? status : this.reload(filePath);

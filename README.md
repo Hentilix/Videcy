@@ -38,7 +38,7 @@ flowchart TB
 
   subgraph Ecosystem["内置后端与本地插件 (src/backends/ & plugins/)"]
     Backends["core:backends<br/>local:harness · cli:codex · cli:agy<br/>OpenAI 兼容 · Anthropic Messages SSE · ACP"]
-    Plugins["plugins/*.ts · 17 个受保护内置插件<br/>工作区 · 工具 · 编排 · 命令 · 挂件"]
+    Plugins["plugins/*.ts · 22 个受保护内置插件<br/>工作区 · 工具 · 编排 · 命令 · 挂件"]
   end
 
   Desktop -->|管理子进程 + WebView2| HTTP
@@ -182,7 +182,7 @@ Vite 入口仅静态加载 `index` 和 `vendor-react`（React、React DOM、sche
 | 编排看板 | `GET/POST /sessions/:id/workers`、`POST /sessions/:id/workers/:workerId/send`、`GET/POST /board/cards`、`PUT/DELETE /board/cards/:id`、`POST /board/cards/:id/dispatch` |
 | 插件 | `GET /{plugins,tools,widgets}`、`POST /plugins/verify`、`PUT /plugins/:name/{enabled,config}`、`GET/PUT/DELETE /plugins/file/:filename`、`POST /commands/:name` |
 
-`PUT /settings/:namespace` 支持 `general`、`chat`、`ui`、`security`、`models`、`memory`、`network`、`system`、`data`、`updates`、`desktop`、`voice`、`themes`、`tools`、`keybindings`、`agents`、`git`、`projects`、`webSearch`。统计可按 `range` 和 `model` 查询。
+`PUT /settings/:namespace` 支持 `general`、`chat`、`ui`、`security`、`models`、`memory`、`network`、`system`、`data`、`updates`、`desktop`、`voice`、`themes`、`tools`、`keybindings`、`agents`、`git`、`projects`、`webSearch`、`skills`、`imageGen`、`channels`、`personalAgent`。统计可按 `range` 和 `model` 查询。
 
 插件路由以 `/api/ext/<插件路径>` 为前缀，随插件挂载和卸载变化。用 `GET /api/plugins` 的 `routes` 获取当前完整路径。
 
@@ -267,13 +267,20 @@ bun run build:exe
 
 ## 插件开发与 Self-Extending Plugin Forge
 
-### 17 个受保护内置插件
+### 22 个受保护内置插件
+
+Phase 6 的五个可选插件默认停用。搜索「联系人」「图像生成」「睡眠整理」「渠道桥」或「个人代理」可按需启用。渠道凭据先保存在「密钥」，配置中只选择键名。渠道会话默认隐藏，空白名单拒绝所有消息，工具默认关闭。邮箱只生成待审草稿。开启个人代理后，定时任务和显式路由共用后台审批及每日预算。
 
 下表列出 `plugins/` 中的文件，文件保护限制覆写和删除。内核注册的 `core:*` 服务另计。
 
 | 文件 | 主要职责 |
 | --- | --- |
 | `agent-presets.ts` | 工作模式与专家预设 |
+| `channel-bridge.ts` | 可选 · Telegram、Discord、飞书、Lark、钉钉与邮箱草稿 |
+| `image-gen.ts` | 可选 · 图像模型、画幅与生图工具 |
+| `memory-maintenance.ts` | 可选 · 向量检索、记忆整理与可逆归档 |
+| `people-notes.ts` | 可选 · 联系人笔记和跨渠道身份 |
+| `personal-agent.ts` | 可选 · 后台权限、审批、预算、汇报和审计 |
 | `command-compactor.ts` | 折叠命令输出、统计节省量 |
 | `lead-mode.ts` | Lead / Worker 派发、查询与追问 |
 | `local-skills.ts` | 本地技能发现、同步、选择与注入 |
@@ -335,7 +342,7 @@ export default {
 内置 `user:plugin-forge` 插件向 Agent 与用户提供安全的自我扩展闭环：
 - **Agent 工具集**：`plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install`。
 - **斜杠命令**：`/forge` 查看当前用户插件与工坊状态。
-- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖出错时自动回滚，并默认保护全部 17 个内置插件文件（含 `lead-mode.ts`、`memory.ts`、`web-tools.ts` 和 `command-compactor.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
+- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖出错时自动回滚，并默认保护全部 22 个内置插件文件（含 `lead-mode.ts`、`memory.ts`、`web-tools.ts` 和 `command-compactor.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
 
 ---
 

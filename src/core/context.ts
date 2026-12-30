@@ -227,6 +227,7 @@ export function redactSession(session: SessionRecord, values: readonly string[],
   if (!values.length) return session;
   return {...session, title:redactSessionTitle(session.title,values,first), backendId:redactText(session.backendId,values),
     cwd:redactText(session.cwd,values), model:session.model && redactText(session.model,values),
+    channelSource:session.channelSource && redactText(session.channelSource,values),
     workerRole:session.workerRole && redactText(session.workerRole,values),
     groupName:session.groupName && redactText(session.groupName,values)};
 }

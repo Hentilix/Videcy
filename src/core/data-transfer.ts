@@ -66,7 +66,7 @@ const providerWarning = "已跳过标识符含密钥的自定义后端及其引�
 const modelWarning = "已跳过含密钥的模型规格";
 const omittedBackendWarning = "defaultBackendId 回退值含密钥，已省略相关后端引用，恢复时沿用本机配置";
 const omittedThemeWarning = "默认主题标识符含密钥，已省略相关主题选择，恢复时沿用本机配置";
-const localOnly = ["imageGen", "data", "desktop", "system", "network", "security", "projects", "agents", "voice"];
+const localOnly = ["personalAgent", "channels", "imageGen", "data", "desktop", "system", "network", "security", "projects", "agents", "voice"];
 type Obj = Record<string, unknown>;
 type Transfer = {
   store: SessionStore;

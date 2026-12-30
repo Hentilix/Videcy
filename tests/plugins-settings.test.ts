@@ -55,7 +55,7 @@ test("PluginHost cannot overwrite a builtin through a file alias", async () => {
 
 test("PluginHost rejects writes and deletes for all builtins including legacy Forge configurations", async () => {
   const names = (await Array.fromAsync(new Bun.Glob("*.ts").scan("plugins"))).sort();
-  expect(names).toHaveLength(20);
+  expect(names).toHaveLength(22);
   expect([...BUILTIN_PLUGIN_FILES].sort()).toEqual(names);
   for (const name of names) {
     await expect(app.pluginHost.saveAndReloadPlugin(name, "export default {}")).rejects.toMatchObject({ status: 403 });

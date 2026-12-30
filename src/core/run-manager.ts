@@ -4,7 +4,7 @@ import {resolve} from "node:path";
 import {publicBackendId} from "./settings";
 import {parseNewChatModelSpec} from "./settings-schema";
 import {buildSessionContext,estimateTokens} from "./context";
-import type {SessionRecord,CompactSessionOptions,UnifiedEvent} from "./types";
+import type {BackgroundRun, BackgroundGuardService, AgentSource, SessionRecord,CompactSessionOptions,UnifiedEvent} from "./types";
 import type {SettingsManager} from "./settings";
 import { createDeltaRedactor, omitImageData, redactText, redactToolFields, snapshotToolInput } from "./redaction";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -16,11 +16,14 @@ import type {
   ActiveRunSummary, Disposable, ImageAttachment, QueuedTurn, RunManagerEventMap, RunStreamEvent, SessionRunSnapshot,
 } from "./types";
 
-type PendingTurn = QueuedTurn & { scheduled?: boolean; allowedMcpServers?: string[]; attachments?: ImageAttachment[] };
+type PendingTurn = QueuedTurn & { background?:boolean; backgroundSource?:AgentSource; allowTools?:boolean; scheduled?: boolean; allowedMcpServers?: string[]; attachments?: ImageAttachment[] };
 
 export const MAX_KEEP_WORKING_ROUNDS = 3;
 
 export interface RunSubmitInput {
+  background?:boolean;
+  backgroundSource?:AgentSource;
+  allowTools?:boolean;
   scheduled?: boolean;
   allowedMcpServers?: string[];
   reasoningEffort?: QueuedTurn["reasoningEffort"];
@@ -173,7 +176,8 @@ function connect(run: ActiveRun, signal?: AbortSignal): StreamResult {
 
 export class RunManager {
   // Keep delegated calls (slash commands, web search, memory) under the same job policy.
-  private readonly toolPolicy = new AsyncLocalStorage<{ isolated?: boolean; servers?: string[] }>();
+  private readonly toolPolicy = new AsyncLocalStorage<{ background?:BackgroundRun; guard?:BackgroundGuardService; allowTools?:boolean; isolated?: boolean; servers?: string[] }>();
+  currentToolPolicy(){return this.toolPolicy.getStore()}
   isMemoryIsolated() {
     return this.toolPolicy.getStore()?.isolated === true;
   }
@@ -192,6 +196,8 @@ export class RunManager {
   private readonly activeRuns = new Map<string, ActiveRun>();
   // The FIFO also reserves the session between turns, without retaining a finished run.
   private readonly queues = new Map<string, PendingTurn[]>();
+  // Keep the accepting guard through plugin teardown without exposing it in queue snapshots.
+  private readonly queuedGuards = new WeakMap<PendingTurn, BackgroundGuardService>();
   // Reserved only while notifying synchronous listeners of a dequeue, before run:start.
   private readonly handoffs = new Map<string, PendingTurn>();
   private readonly listeners: {
@@ -259,6 +265,9 @@ export class RunManager {
     const command = /^\/(?:remember|lead)(?=\s|$)/i.exec(prompt);
     const values = this.options.getRedactionValues?.() ?? [];
     if (
+      (input.allowTools!==undefined&&typeof input.allowTools!=="boolean")||
+      (input.background!==undefined&&typeof input.background!=="boolean")||
+      (input.backgroundSource!==undefined&&!["scheduler","channel-route","personal-agent"].includes(input.backgroundSource))||
       (input.scheduled !== undefined && typeof input.scheduled !== "boolean") ||
       (input.allowedMcpServers !== undefined &&
         (!Array.isArray(input.allowedMcpServers) ||
@@ -319,12 +328,20 @@ export class RunManager {
     if (validated.error !== undefined) return { kind: "error", ...validated };
     const { prompt, backendId, model, preset } = validated;
     const item: PendingTurn = {
+      ...(input.background&&{background:true,backgroundSource:input.backgroundSource}),
+      ...(input.allowTools!==undefined&&{allowTools:input.allowTools}),
       ...(input.scheduled && { scheduled: true }),
       ...(input.allowedMcpServers && { allowedMcpServers: input.allowedMcpServers.slice() }),
-      reasoningEffort: input.reasoningEffort ?? validated.session.reasoningEffort,
+      // A channel binding explicitly supplies undefined when restored to the backend default.
+      reasoningEffort: validated.session.channelSource && Object.hasOwn(input, "reasoningEffort")
+        ? input.reasoningEffort : input.reasoningEffort ?? validated.session.reasoningEffort,
       ...(validated.attachments && {attachments:validated.attachments}),
       id: crypto.randomUUID(), sessionId, prompt, backendId, model, presetId: preset?.id, enqueuedAt: Date.now(),
     };
+    if (queue && (item.background || item.scheduled)) {
+      const guard = this.kernel.getService<BackgroundGuardService>("background-guard");
+      if (guard && (item.background || guard.enabled())) this.queuedGuards.set(item, guard);
+    }
     if (queue && input.steer) {
       const reserved = this.handoffs.get(sessionId);
       if (reserved) {
@@ -361,23 +378,54 @@ export class RunManager {
     return queue;
   }
 
-  removeQueued(sessionId: string, itemId: string) {
+  private discardQueued(sessionId: string, matches: (item: PendingTurn) => boolean,
+    status: "aborted" | "blocked_policy") {
     const queue = this.queues.get(sessionId);
-    const index = queue?.findIndex(item => item.id === itemId) ?? -1;
-    if (!queue || index < 0) return { kind: "not_found" as const, error: "Queue item not found" };
-    queue.splice(index, 1);
-    return { kind: "ok" as const, removedId: itemId, queue: this.queueUpdated(sessionId, queue) };
+    if (!queue) return;
+    const audit = (item: PendingTurn) => {
+      const source = item.scheduled ? "scheduler" : item.backgroundSource ?? "personal-agent";
+      this.queuedGuards.get(item)?.removed(item, source, status);
+    };
+    // A synchronous queue:updated listener may remove the FIFO head before start().
+    const reserved = this.handoffs.get(sessionId);
+    let count = 0;
+    if (reserved && matches(reserved)) {
+      audit(reserved);
+      this.handoffs.delete(sessionId);
+      count++;
+    }
+    const before = queue.length;
+    for (let i = before - 1; i >= 0; i--) {
+      if (!matches(queue[i])) continue;
+      audit(queue[i]);
+      queue.splice(i, 1);
+      count++;
+    }
+    if (!count) return;
+    const snapshot = before !== queue.length ? this.queueUpdated(sessionId, queue)
+      : redactQueue(queue, this.options.getRedactionValues?.() ?? [], this.hasBackend);
+    return { count, queue: snapshot };
+  }
+
+  revokeQueuedBackground(scope: "all" | "channel-route", channel?: import("./types").ChannelName) {
+    for (const sessionId of this.queues.keys()) {
+      if (channel && !this.store.getSession(sessionId)?.channelSource?.startsWith(channel + ":")) continue;
+      this.discardQueued(sessionId, item => this.queuedGuards.has(item) &&
+        (scope === "all" || item.backgroundSource === scope), "blocked_policy");
+    }
+  }
+
+  removeQueued(sessionId: string, itemId: string) {
+    const removed = this.discardQueued(sessionId, item => item.id === itemId, "aborted");
+    if (!removed) return { kind: "not_found" as const, error: "Queue item not found" };
+    return { kind: "ok" as const, removedId: itemId, queue: removed.queue };
   }
 
   cancel(sessionId: string, opts?: { clearQueue?: boolean }) {
-    if (!this.store.getSession(sessionId)) return { kind: "not_found" as const };
+    if (!this.queues.has(sessionId) && !this.store.getSession(sessionId)) return { kind: "not_found" as const };
     const run = this.activeRuns.get(sessionId);
-    const queue = this.queues.get(sessionId);
-    const clearedQueueCount = opts?.clearQueue && queue ? queue.length : 0;
-    if (queue && clearedQueueCount) {
-      queue.length = 0;
-      this.queueUpdated(sessionId, queue);
-    }
+    const clearedQueueCount = opts?.clearQueue
+      ? this.discardQueued(sessionId, () => true, "aborted")?.count ?? 0 : 0;
     if (run) {
       run.summary.cancelling = true;
       run.abortController.abort();
@@ -398,7 +446,8 @@ export class RunManager {
     };
     this.activeRuns.set(sessionId, run);
     this.emit("run:start", start);
-    done.resolve(this.execute(run, item));
+    // Scope preparatory utility calls and detached title generation to this turn as well.
+    done.resolve(this.toolPolicy.run({}, () => this.execute(run, item)));
     return run;
   }
 
@@ -408,29 +457,42 @@ export class RunManager {
     let error: string | undefined;
     let finishReason: string | undefined;
     let autoCompactedThisTurn=false;
-    let limitReason: "time_limit" | "cost_limit" | undefined;
+    let limitReason: "time_limit" | "cost_limit" | "blocked_budget" | "blocked_policy" | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let spent = 0, limitSaved = false;
-    const stop = (reason: "time_limit" | "cost_limit") => {
+    let spent = 0, terminalSaved = false, worker = false;
+    const stop = (reason: NonNullable<typeof limitReason>) => {
       if (signal.aborted) return;
       limitReason = reason;
       run.abortController.abort();
     };
-    let maxCost = 0;
+    let maxCost = 0, summary="";
+    const guard=(item.background||item.scheduled)?this.kernel.getService<BackgroundGuardService>("background-guard"):undefined;
+    let background:BackgroundRun|undefined;
     try {
+      if(item.background || (item.scheduled&&guard?.enabled())){
+        if(!guard||!guard.enabled())throw Error("个人代理未启用");
+        background={id:runId,source:item.scheduled?"scheduler":item.backgroundSource??"personal-agent",sessionId,signal,block:stop};
+        guard.start(background,item.prompt);
+        if(!guard.checkBudget()){stop("blocked_budget");signal.throwIfAborted()}
+      }
       for (let round = 0; round <= MAX_KEEP_WORKING_ROUNDS; round++) {
         const validated = this.validate(item);
         if (validated.error !== undefined) throw new Error(validated.error);
         const { session, backendId, model, preset, prompt, attachments } = validated;
+        worker = Boolean(session.parentSessionId || session.workerRole);
+        const allowTools=session.channelSource ? item.allowTools!==false && this.options.settings?.getChannels().allowTools===true : item.allowTools;
         const isolated = Boolean(session.isolated || preset?.isolated);
+        if (background) Object.assign(this.currentToolPolicy()!, { background, guard, allowTools, isolated, servers:item.allowedMcpServers });
         if (session.keepWorking) {
           const remainingRounds = MAX_KEEP_WORKING_ROUNDS - round;
           run.summary.remainingRounds = remainingRounds;
           broadcast(run, { type: "status", message: round ? "继续工作" : "开始工作", remainingRounds });
           this.emit("run:progress", { sessionId, runId, remainingRounds });
         }
-        if (backendId !== session.backendId || model !== session.model) {
-          this.store.updateSession(sessionId, { backendId, model });
+        const changeEffort = session.channelSource && item.reasoningEffort !== session.reasoningEffort;
+        if (backendId !== session.backendId || model !== session.model || changeEffort) {
+          this.store.updateSession(sessionId, { backendId, model,
+            ...(changeEffort && { reasoningEffort: item.reasoningEffort ?? null }) });
         }
         const { settings, compact, runUtilityTurn } = this.options;
         const chat = settings?.getChat(),
@@ -583,9 +645,10 @@ export class RunManager {
           signal.throwIfAborted();
           let visible = false;
           const pending: UnifiedEvent[] = [];
-          result = await this.toolPolicy.run({isolated:preset?.isolated,servers:item.allowedMcpServers},()=>this.kernel.runTurn(
+          result = await this.toolPolicy.run({background,guard,allowTools,isolated:preset?.isolated,servers:item.allowedMcpServers},()=>this.kernel.runTurn(
             {
               sessionId,
+              allowTools,
               autoResumeRateLimit:settings?.getGeneral().autoResumeRateLimit,
               prompt: input,
               attachments: images,
@@ -609,12 +672,17 @@ export class RunManager {
               signal,
             },
             (event) => {
-              if (event.type === "usage" && maxCost) {
+              if (event.type === "usage" && (maxCost||background)) {
                 const price = settings
                   ?.resolveProviderOverride(target)
                   ?.models?.find((m) => m.id === (chosen ?? this.kernel.getBackend(target)?.defaultModel))?.pricing;
-                spent += usageCost(event, price);
-                if (spent >= maxCost) stop("cost_limit");
+                const cost=usageCost(event,price);
+                spent += cost;
+                if(background&&guard){
+                  guard.usage(runId,cost);
+                  if(!guard.checkBudget())stop("blocked_budget");
+                }
+                if (maxCost&&spent >= maxCost) stop("cost_limit");
               }
               if (limitReason && event.type === "done") event = { type: "done", finishReason: limitReason };
               if (["text_delta", "thinking_delta", "tool_call", "tool_result"].includes(event.type)) visible = true;
@@ -671,16 +739,17 @@ export class RunManager {
         finishReason = signal.aborted ? limitReason??"aborted" : doneReason ?? result.finishReason ?? (sawError ? "error" : undefined);
         const { usage, durationMs } = result;
         const assistantText = redactText(result.assistantText,latest);
+        summary=assistantText;
         const thinking = result.thinking && redactText(result.thinking,latest);
         const toolCalls = latest.length ? result.toolCalls?.map(t => redactToolFields(t,latest)) : result.toolCalls;
-        if (limitReason||assistantText.trim() || thinking?.trim() || toolCalls?.length || (session.parentSessionId && error)) {
+        if (limitReason||assistantText.trim() || thinking?.trim() || toolCalls?.length || (worker && (error || finishReason==="aborted"))) {
           const reply = this.store.appendMessage({
             sessionId, role: "assistant", content: assistantText, backendId: publicBackendId(result.backendId, latest, this.hasBackend),
             model: result.model && redactText(result.model,latest), meta: {
               ...(fallbackFrom && {fallbackFrom:publicBackendId(fallbackFrom, latest, this.hasBackend)}),
               presetId: preset?.id, isolated, durationMs, thinking, toolCalls, usage, error, finishReason },
           });
-          limitSaved=!!limitReason;
+          terminalSaved = !!limitReason || finishReason === "aborted";
           broadcast(run, { type: "assistant_message", message: reply });
           if(models?.autoUpdateTitle&&!error&&!signal.aborted&&round===0&&history.some(m=>m.role==="assistant"))this.options.updateTitle?.(session);
         }
@@ -707,10 +776,18 @@ export class RunManager {
       broadcast(run, { type: "done", finishReason });
     } finally {
       clearTimeout(timer);
-      if (limitReason && !limitSaved) {
-        finishReason = limitReason;
+      if (!terminalSaved && (limitReason || (worker && signal.aborted))) {
+        finishReason = limitReason ?? "aborted";
         const message = this.store.appendMessage({ sessionId, role: "assistant", content: "", meta: { finishReason } });
         broadcast(run, { type: "assistant_message", message });
+      }
+      if(background&&guard){
+        try{
+          guard.finish(runId,limitReason??(signal.aborted?"aborted":error||finishReason==="error"?"error":"completed"),summary,error);
+        }catch(cause){
+          error=redactText(String(cause),run.secrets);
+          broadcast(run,{type:"error",message:error});
+        }
       }
       run.finished = true;
       if (this.activeRuns.get(sessionId) === run) this.activeRuns.delete(sessionId);

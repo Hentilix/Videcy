@@ -196,7 +196,7 @@ export interface BranchOrigin {
 
 export function isCompletedReply(message: MessageRecord): boolean {
   return message.role === "assistant" && !!message.content.trim() && !message.meta?.error &&
-    !["aborted", "error","time_limit","cost_limit"].includes(String(message.meta?.finishReason));
+    !["aborted", "error", "time_limit", "cost_limit", "blocked_budget", "blocked_policy"].includes(String(message.meta?.finishReason));
 }
 
 export type SessionArchiveFilter = "active" | "archived" | "all";
@@ -374,6 +374,7 @@ export interface BoardCardDispatchResult {
 
 
 export interface RunRequest {
+  allowTools?: boolean;
   autoResumeRateLimit?: boolean;
   scheduled?: boolean;
   allowedMcpServers?: string[];
@@ -583,25 +584,68 @@ export interface CommandCompactorService {
     compacted: boolean;
   };
 }
+export type AgentAbility = "web" | "files" | "command" | "channelSend" | "spend";
+export type AgentSource = "personal-agent" | "scheduler" | "channel-route";
+export interface PersonalAgentSettings {
+  enabled: boolean;
+  permissions: Record<AgentAbility, "allow" | "ask" | "deny">;
+  dailyBudgetUsd: number;
+  mainSessionId: string;
+  reportToMainChat: boolean;
+  routes: { channel: ChannelName; chatId?: string; allowAutoStart: boolean }[];
+}
+export interface BackgroundRun {
+  id: string;
+  sessionId: string;
+  source: AgentSource;
+  signal: AbortSignal;
+  block(reason: "blocked_budget" | "blocked_policy"): void;
+}
+export interface BackgroundGuardService {
+  enabled(): boolean;
+  classifyTool(name: string): AgentAbility;
+  start(run: BackgroundRun, label: string): void;
+  removed(item: Pick<QueuedTurn, "id" | "sessionId" | "prompt" | "enqueuedAt">, source: AgentSource,
+    status: "aborted" | "blocked_policy"): void;
+  checkBudget(): boolean;
+  usage(id: string, cost: number): void;
+  authorizeAction(run: BackgroundRun, name: string, summary: string): Promise<boolean>;
+  finish(id: string, status: string, summary: string, error?: string): void;
+}
+export interface ChannelRouterService {
+  revokeRoutes(channel?:ChannelName):void;
+  matches(channel: ChannelName, chatId: string): boolean;
+  routeInbound(channel: ChannelName, chatId: string, input: import("./run-manager").RunSubmitInput): void;
+}
 export interface RuntimeService {
+  approvalUpdated(event:KernelEventMap["agent:approval_updated"]):void;
   guardedFetch: import("./network").GuardedFetch;
   ownPort?: number;
   validateOutboundEndpointUrl: typeof import("./web-guard").validateOutboundEndpointUrl;
   redact(text: string): string;
   redactData<T>(value:T):T;
   store: {
+    background:import("./store").SessionStore["background"];
+    appendMessage: import("./store").SessionStore["appendMessage"];
+    deleteSession(id:string):boolean;
+    listChannelSessions(prefix?:string):SessionRecord[];
+    listProjects():ProjectRecord[];
     memoryArchives: import("./store").SessionStore["memoryArchives"];
     memoryEmbeddings: import("./store").SessionStore["memoryEmbeddings"];
     people: import("./store").SessionStore["people"];
     listMessages: import("./store").SessionStore["listMessages"];
-    kv: {get<T>(key:string):T|null; set(key:string,value:unknown):void};
+    kv: {
+      get<T>(key: string): T | null;
+      set(key: string, value: unknown): void;
+      setMany(entries: Record<string, unknown>): void;
+    };
   };
  commandSavings:{record(entry:Omit<CommandSavingRecord,"id"|"createdAt">):CommandSavingRecord;stats(limit?:number):Omit<CommandSavingsStats,"enabled">;clear():number};
 
   allowsMcp?(name: string): boolean;
   readonly settings?: Pick<
     import("./settings").SettingsManager,
-    "getGeneral" | "getSkills" | "getImageGen" | "getNetwork" | "getSystem" | "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
+    "getPersonalAgent" | "getChannels" | "getGeneral" | "getSkills" | "getImageGen" | "getNetwork" | "getSystem" | "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
   >;
   runUtilityTurn?(
     spec: string,
@@ -611,7 +655,7 @@ export interface RuntimeService {
     signal: AbortSignal,
   ): Promise<string>;
   createSession?(
-    input: Pick<SessionRecord, "backendId" | "model" | "cwd" | "title" | "isolated" | "reasoningEffort">,
+    input: Pick<SessionRecord, "backendId" | "model" | "cwd" | "title" | "channelSource" | "isolated" | "reasoningEffort">,
   ): SessionRecord;
   readonly cwd: string;
   /** options.dbPath === ":memory:" 时为 undefined；否则为 dirname(resolve(options.dbPath)) */
@@ -620,7 +664,14 @@ export interface RuntimeService {
   listSessions(): SessionRecord[];
   parseCompactArgs: typeof import("./context").parseCompactArgs;
   compactSession(sessionId: string, options?: CompactSessionOptions): CompactSessionServiceResult | Promise<CompactSessionServiceResult>;
+  revokeQueuedBackground(scope: "all" | "channel-route", channel?: ChannelName): void;
+  reportUpdated(sessionId: string): void;
+  isRunning(sessionId:string):boolean;
+  runReply(input: import("./run-manager").RunSubmitInput):Promise<string>;
   submitTurn(input: {
+    background?:boolean;
+    backgroundSource?:AgentSource;
+    allowTools?: boolean;
     scheduled?: boolean;
     allowedMcpServers?: string[];
     reasoningEffort?: ReasoningEffort;
@@ -640,6 +691,8 @@ export interface RuntimeService {
 }
 
 export interface KernelEventMap {
+  "agent:report":{sessionId:string};
+  "agent:approval_updated":{id:string;status:"pending"|"approved"|"rejected"};
   "settings:updated": { namespaces: string[]; updatedAt: number };
   "tool:approval_requested": { id: string; sessionId: string; toolName: string; inputSummary: string };
   "tool:approval_resolved": { id: string; sessionId: string; approved: boolean };
@@ -869,7 +922,7 @@ export interface PersonNote {
   updatedAt: number;
 }
 export interface SkillsSettings { extractionEnabled: boolean; minToolCalls: number; autoSave: boolean }
-export type SettingsNamespace = "imageGen" | "skills" |
+export type SettingsNamespace = "personalAgent" | "channels" | "imageGen" | "skills" |
   "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch" | "tools" | "keybindings" | "themes" | "voice" | "network" | "data" | "system" | "desktop" | "updates";
 
 export type ProxyType = "direct" | "system" | "http" | "https";
@@ -1065,6 +1118,39 @@ export interface ImageEndpoint {
   apiKeySecret:string;
   allowLocalEndpoint:boolean;
 }
+export type ChannelName = "telegram" | "discord" | "feishu" | "lark" | "dingtalk" | "email";
+export interface ChannelBinding {
+  backendId?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  projectId?: string;
+}
+export interface ChannelConfig {
+  enabled: boolean;
+  allowedUsers: string[];
+  allowedChats: string[];
+  allowLocalEndpoint: boolean;
+  baseUrl?: string;
+  tokenSecret?: string;
+  allowedGuilds?: string[];
+  onlyWhenMentioned?: boolean;
+  appId?: string;
+  appSecretKey?: string;
+  encryptKeySecret?: string;
+  replyInThread?: boolean;
+  address?: string;
+  passwordSecret?: string;
+  imapHost?: string;
+  smtpHost?: string;
+  imapPort?: number;
+  smtpPort?: number;
+}
+export type ChannelsSettings = Record<ChannelName, ChannelConfig> & {
+  showInSidebar: boolean;
+  allowTools: boolean;
+  requireAllowlist: true;
+  bindings: Partial<Record<ChannelName, ChannelBinding>>;
+};
 export interface ImageGenSettings {
   defaultModel:string;
   aspectRatio:string;
@@ -1329,6 +1415,8 @@ export interface SecretsService {
 }
 
 export interface PublicSettingsSnapshot {
+  personalAgent: PersonalAgentSettings;
+  channels: ChannelsSettings;
   imageGen: ImageGenSettings;
   skills: SkillsSettings;
   secretStorage: SecretStorageStatus;

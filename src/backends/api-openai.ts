@@ -245,7 +245,7 @@ export function createOpenAiCompatBackend(config: OpenAiCompatConfig): AgentBack
         }
       }
       const stream = (utility ? prefs : chat)?.streamResponse ?? true;
-      const allowTools = !optimizing && options?.capabilities?.tools !== false;
+      const allowTools = req.allowTools !== false && !optimizing && options?.capabilities?.tools !== false;
       // In all mode a tool may install more tools during this very turn.
       const tools = () =>
         (config.kernel?.listTools() ?? []).filter((tool) => {

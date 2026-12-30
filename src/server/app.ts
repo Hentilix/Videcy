@@ -33,7 +33,7 @@ import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/
 import { toSafeError, VidecyKernel } from "../core/kernel";
 import { BUILTIN_PLUGIN_FILES,PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
-import { SessionStore } from "../core/store";
+import { SessionStore, usageCost } from "../core/store";
 import { validateOutboundEndpointUrl } from "../core/web-guard";
 import { createDeltaRedactor, omitImageData, redactText } from "../core/redaction";
 import { createOrchestrationServices, OrchestrationError } from "../core/orchestration";
@@ -192,9 +192,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const hookRunner = new HookRunner({store,getSystemSettings:()=>settings.getSystem(),defaultCwd:options.cwd,getRedactionValues,
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
-  const kernel = new VidecyKernel({hookRunner,
+  const kernel: VidecyKernel = new VidecyKernel({hookRunner,
     getRedactionValues,
     isWorkspaceUntrusted:cwd=>store.findProjectByPath(cwd)?.trusted===false,
+    getToolPolicy:()=>runManager.currentToolPolicy(),
     getAgentsPolicy:()=>settings.getAgents(),
     getToolApprovalPolicy: () => settings.getSecurity(),
     async requestToolApproval({sessionId,toolName,inputSummary,signal}) {
@@ -230,9 +231,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const backendId = route.backendId!;
     const backend = kernel.getBackend(backendId);
     if (!backend) throw new Error("后端未注册");
+    const policy = runManager.currentToolPolicy();
+    const { background, guard } = policy ?? {};
+    if (background && guard && !guard.checkBudget()) background.block("blocked_budget");
     const values = new Set(getRedactionValues());
     const safe = (s: string) => redactText(s, values);
-    const signal = AbortSignal.any([parent, shutdown.signal, AbortSignal.timeout(settings.getNetwork().toolModelTimeoutMs)]);
+    const signal = AbortSignal.any([parent, shutdown.signal, ...(background ? [background.signal] : []),
+      AbortSignal.timeout(settings.getNetwork().toolModelTimeoutMs)]);
     signal.throwIfAborted();
     let output = "",
       failure = "";
@@ -240,6 +245,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       backend.run(
         {
           sessionId: "utility:" + crypto.randomUUID(),
+          allowTools: policy?.allowTools,
           history: [],
           cwd: session.cwd,
           backendId,
@@ -251,6 +257,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           reasoningEffort: effort === "default" ? undefined : effort,
         },
         (event) => {
+          if (event.type === "usage" && background && guard) {
+            const price = settings.resolveProviderOverride(backendId)?.models?.find(
+              m => m.id === (route.model ?? backend.defaultModel)
+            )?.pricing;
+            guard.usage(background.id, usageCost(event, price));
+          }
           if (!closing) for (const v of getRedactionValues()) values.add(v);
           if (event.type === "text_delta") output += event.text;
           if (event.type === "error") failure = event.message;
@@ -502,16 +514,29 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         },
       });
       ctx.provideService<RuntimeService>("runtime", {
+        approvalUpdated:event=>kernel.emitEvent("agent:approval_updated",event),
         guardedFetch, ownPort:options.ownPort ?? Number(process.env.PORT || process.env.VIDECY_PORT || 3840), validateOutboundEndpointUrl,
         redactData: publicData,
         redact: text => redactText(text,getRedactionValues()),
         store: {
+          background:store.background,
+          appendMessage:input=>{
+            const message=store.appendMessage(input);
+            kernel.emitEvent("agent:report",{sessionId:input.sessionId});
+            return message;
+          },
+          listProjects:()=>store.listProjects(),
+          deleteSession:id=>!runManager.isRunning(id)&&store.deleteSession(id),
+          listChannelSessions:(prefix="")=>store.listSessions({archived:"all"}).filter(s=>s.channelSource?.startsWith(prefix)),
           memoryArchives: store.memoryArchives, memoryEmbeddings: store.memoryEmbeddings,
           people: store.people,
           listMessages: store.listMessages.bind(store),
           kv: {
             get: key => store.getSetting("plugin-private:" + key),
             set: (key,value) => store.setSetting("plugin-private:" + key,value),
+            setMany: entries => store.setSettings(Object.fromEntries(
+              Object.entries(entries).map(([key, value]) => ["plugin-private:" + key, value]),
+            )),
           },
         },
         commandSavings:{
@@ -523,7 +548,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             return result;
           },clear:()=>store.clearSavings()
         },
-        settings:{getImageGen:()=>settings.getImageGen(),getGeneral:()=>settings.getGeneral(),getSkills:()=>settings.getSkills(),getSystem:()=>settings.getSystem(),getNetwork:()=>settings.getNetwork(),getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
+        settings:{getPersonalAgent:()=>settings.getPersonalAgent(),getChannels:()=>settings.getChannels(),getImageGen:()=>settings.getImageGen(),getGeneral:()=>settings.getGeneral(),getSkills:()=>settings.getSkills(),getSystem:()=>settings.getSystem(),getNetwork:()=>settings.getNetwork(),getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
         allowsMcp:name=>runManager.allowsMcp(name),
         runUtilityTurn,createSession:input=>store.createSession(input),
         get cwd() {
@@ -556,6 +581,27 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             ? {ok:true, compacted:false, reason:result.reason, stats:result.stats}
             : {ok:true, compacted:true, message:result.message, stats:result.stats};
           }
+        },
+        revokeQueuedBackground: (scope, channel) => runManager.revokeQueuedBackground(scope, channel),
+        reportUpdated: sessionId => kernel.emitEvent("agent:report", {sessionId}),
+        isRunning:id=>runManager.isRunning(id),
+        async runReply(input) {
+          const result = runManager.submit({ ...input, enqueue: false });
+          if (result.kind !== "stream") throw Error(result.kind === "error" ? result.error : "会话忙");
+          const events = await new Response(result.stream).text();
+          let reply = "";
+          for (const frame of events.split("\n\n")) {
+            if (!frame.startsWith("data: ")) continue;
+            const event = JSON.parse(frame.slice(6));
+            if (
+              event.type === "error" ||
+              (event.type === "done" &&
+                ["aborted", "error", "blocked_policy", "blocked_budget"].includes(event.finishReason))
+            )
+              throw Error("渠道运行失败");
+            if (event.type === "assistant_message") reply = event.message.content;
+          }
+          return reply;
         },
         submitTurn: (input) => {
           const result = runManager.submit({ ...input, enqueue: input.enqueue === undefined ? !input.steer : input.enqueue });
@@ -1320,7 +1366,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({ ok: true, path, spawned });
     }
 
-    const setting = pathname.match(/^\/api\/settings\/(network|system|data|updates|desktop|custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|imageGen|skills|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    const setting = pathname.match(/^\/api\/settings\/(network|system|data|updates|desktop|custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|channels|personalAgent|imageGen|skills|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -1335,7 +1381,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if(section==="secrets" && id==="migrate" && method==="POST")
           return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
-        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","imageGen"].includes(section)) {
+        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","channels","personalAgent","imageGen"].includes(section)) {
           const result=settings.updateNamespace(section,body,hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
@@ -1582,7 +1628,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const rawFavorite = url.searchParams.get("favorite");
       const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
       const values = getRedactionValues();
-      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(!includeChildren && (s.parentSessionId || s.workerRole) ? {...s,unread:false} : s,values)),
+      const includeChannel=url.searchParams.get("includeChannel")==="1"||settings.getChannels().showInSidebar;
+      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).filter(s=>includeChannel||!s.channelSource).map(s=>publicSession(!includeChildren && (s.parentSessionId || s.workerRole) ? {...s,unread:false} : s,values)),
         groups: store.listGroups(archived).map(group=>redactText(group,values))});
     }
 
@@ -2236,6 +2283,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           };
           const offs = readOnly ? [] : [
             kernel.on("tool:approval_requested", p => push("tool:approval_requested", p)),
+            kernel.on("agent:report", p => push("agent:report",p)),
+            kernel.on("agent:approval_updated", p => push("agent:approval_updated",p)),
             kernel.on("tool:approval_resolved", p => push("tool:approval_resolved", p)),
             kernel.on("settings:updated", p => push("settings:updated", p)),
             kernel.on("plugin:disabled", (p) => push("plugin:disabled", p)),

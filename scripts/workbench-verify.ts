@@ -2983,6 +2983,8 @@ try {
     settingsApp.store.memoryEmbeddings.upsert(indexed.id, initial.memory.embeddingModel, digest, new Float32Array([1]));
     for (const [name,item,plugin,loaded] of [
       ["people","people","people-notes",'input[placeholder="搜索姓名、角色或渠道身份"]'],
+      ["channels","channels.showInSidebar","channel-bridge",'input[name="showInSidebar"]'],
+      ["personalAgent","personalAgent.enabled","personal-agent",'input[name="enabled"]'],
       ["imageGen","imageGen.defaultModel","image-gen",'select[name="aspectRatio"]'],
       ["memory","memory.sleepEnabled","memory-maintenance",'input[name="sleepEnabled"]'],
     ]) {
@@ -2996,6 +2998,22 @@ try {
       await wait(()=>saved()&&document.querySelector(".settings-body "+loaded),"enable "+name);
       assert.ok(document.querySelector('.settings-nav-more [data-settings-tab="'+name+'"]'));
       singleDialog();
+      if(name==="channels"){
+        togglePhase5("allowTools");
+        await wait(()=>document.querySelector(".inline-confirm"),"channel tool warning");
+        singleDialog();
+        assert.equal((await snapshot()).channels.allowTools,false);
+        get('.inline-confirm [data-action="confirm-reset"]').click();
+        await wait(()=>saved()&&settingsApp.store.getSetting<any>("settings:channels")?.allowTools,"confirm channel tools");
+        togglePhase5("allowTools");
+        await wait(()=>saved()&&settingsApp.store.getSetting<any>("settings:channels")?.allowTools===false,"disable channel tools");
+      }else if(name==="personalAgent"){
+        assert.equal(all('.settings-body select[name^="permission-"]').length,5);
+        for(const enabled of [true,false]){
+          togglePhase5("enabled");
+          await wait(()=>saved()&&settingsApp.store.getSetting<any>("settings:personalAgent")?.enabled===enabled,"toggle agent");
+        }
+      }
     }
     const indexText = () => get(".settings-body").textContent!;
     await wait(() => indexText().includes("索引 1 / 1 · 待重建 0"), "current index");
@@ -3006,7 +3024,7 @@ try {
     get('[data-setting="memory.embeddingModel"] [data-action="reset-setting"]').click();
     await wait(() => saved() && indexText().includes("索引 1 / 1 · 待重建 0"), "restored model index");
     settingsApp.store.deleteMemory(indexed.id);
-    console.log("PASS · Phase 6A/B · optional plugin search gates, live tabs and controls");
+    console.log("PASS · Phase 6 · five plugin gates, live tabs, channel confirmation and agent permissions");
     await tab("general");
     for (const label of ["Git","网络搜索","插件"]) {
       await fill(search,label);

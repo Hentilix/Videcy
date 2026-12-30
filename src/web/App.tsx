@@ -924,7 +924,7 @@ export function App() {
       });
       const data = await response.json();
       setSettings(prev=>prev && {...prev,[ns]:data[ns]});
-      if(ns==="ui" && "showLeadChildrenInUnread" in patch) await refreshSessions();
+      if((ns==="ui" && "showLeadChildrenInUnread" in patch)||(ns==="channels" && "showInSidebar" in patch)) await refreshSessions();
       if(ns==="desktop") await window.__VIDECY_DESKTOP__?.syncSettings?.(data.desktop);
     });
   }
@@ -1244,9 +1244,13 @@ export function App() {
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
       if (event === "settings:updated") {
-        if(payload.namespaces.includes("sessions")){void refreshSessions();if(payload.namespaces.length===1)return}
+        if(payload.namespaces.includes("sessions")||payload.namespaces.includes("channels")){void refreshSessions();if(payload.namespaces.length===1&&payload.namespaces[0]==="sessions")return}
         refreshSettings();
         if (payload.namespaces.includes("providers") || payload.namespaces.includes("agents")) void refreshMetadata();
+        return;
+      }
+      if(event==="agent:report"&&payload.sessionId===activeSessionIdRef.current&&!streamRef.current){
+        void loadMessages(payload.sessionId);
         return;
       }
       if (event === "tool:approval_requested") {

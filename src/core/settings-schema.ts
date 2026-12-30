@@ -6,7 +6,7 @@ import type {NetworkSettings, NetworkProxySettings, SystemSettings, DesktopSetti
   ProjectsSettings,
   GitSettings,
   WebSearchSettings,
-  ImageGenSettings,
+  PersonalAgentSettings, ChannelsSettings, ChannelName, ChannelConfig, ImageGenSettings,
   SkillsSettings,
   MemorySettings,
   ModelsSettings,
@@ -187,6 +187,41 @@ export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   timeoutMs:30000, retryAttempts:2, llmTimeoutMs:300000, streamIdleTimeoutMs:0, toolModelTimeoutMs:15000,
   requestLog:false, customUserAgent:"", preferIpv4:false, caCertPath:"",
 };
+export const channelNames: ChannelName[] = ["telegram", "discord", "feishu", "lark", "dingtalk", "email"];
+const channelDefaults = (): ChannelConfig => ({
+  enabled: false,
+  allowedUsers: [],
+  allowedChats: [],
+  allowLocalEndpoint: false,
+});
+const enterprise = () => ({
+  ...channelDefaults(),
+  baseUrl: "",
+  appId: "",
+  appSecretKey: "",
+  encryptKeySecret: "",
+  replyInThread: true,
+});
+const channels: ChannelsSettings = {
+  showInSidebar: false,
+  allowTools: false,
+  requireAllowlist: true,
+  bindings: {},
+  telegram: { ...channelDefaults(), baseUrl: "", tokenSecret: "" },
+  discord: { ...channelDefaults(), baseUrl: "", tokenSecret: "", onlyWhenMentioned: true, allowedGuilds: [] },
+  feishu: enterprise(),
+  lark: enterprise(),
+  dingtalk: { ...channelDefaults(), baseUrl: "", appId: "", appSecretKey: "" },
+  email: {
+    ...channelDefaults(),
+    address: "",
+    passwordSecret: "",
+    imapHost: "",
+    smtpHost: "",
+    imapPort: 993,
+    smtpPort: 465,
+  },
+};
 export const SETTINGS_DEFAULTS = {
   network: DEFAULT_NETWORK_SETTINGS,
   system: {windowsShell:"auto", terminalShell:""} as SystemSettings,
@@ -222,6 +257,9 @@ export const SETTINGS_DEFAULTS = {
   webSearch: DEFAULT_WEBSEARCH_SETTINGS,
 
   models: DEFAULT_MODELS_SETTINGS,
+  personalAgent:{enabled:false,permissions:{web:"allow",files:"ask",command:"ask",channelSend:"ask",spend:"ask"},
+    dailyBudgetUsd:2,reportToMainChat:true,mainSessionId:"",routes:[]} as PersonalAgentSettings,
+  channels,
   imageGen: {defaultModel:"", aspectRatio:"1:1", customEndpoints:[]} as ImageGenSettings,
   skills: {extractionEnabled:false, minToolCalls:5, autoSave:false} as SkillsSettings,
   memory: DEFAULT_MEMORY_SETTINGS,
@@ -363,6 +401,100 @@ const endpoint: Check = (v) => {
 };
 const keyName: Check = (v) => plain(v) && (!v || /^[A-Z_][A-Z0-9_]{0,63}$/.test(v));
 const safeEndpoint: Check = (v) => plain(v) && endpoint(v) && !/[?#\s\\\x00-\x1f\x7f-\x9f]/.test(v);
+const singleLine: Check = (v) => plain(v) && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v);
+const ids: Check = (v) =>
+  Array.isArray(v) && v.length <= 500 && v.every((x) => singleLine(x) && !!x.trim() && x === x.trim());
+const channelChecks: Record<keyof ChannelConfig, Check> = {
+  enabled: bool,
+  allowedUsers: ids,
+  allowedChats: ids,
+  allowedGuilds: ids,
+  allowLocalEndpoint: bool,
+  onlyWhenMentioned: bool,
+  replyInThread: bool,
+  appId: singleLine,
+  tokenSecret: keyName,
+  appSecretKey: keyName,
+  encryptKeySecret: keyName,
+  passwordSecret: keyName,
+  baseUrl: (v) =>
+    plain(v) && (!v || (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(v) && safeEndpoint(v))),
+  address: (v) => plain(v) && (!v || /^[\w.+-]+@[\w.-]+$/.test(v)),
+  imapHost: (v) => plain(v) && /^[\w.-]*$/.test(v),
+  smtpHost: (v) => plain(v) && /^[\w.-]*$/.test(v),
+  imapPort: integer(1, 65535),
+  smtpPort: integer(1, 65535),
+};
+export function mergeChannels(current: ChannelsSettings, patch: unknown): ChannelsSettings {
+  const next = { ...current };
+  const fields = validator<
+    Pick<ChannelsSettings, "allowTools" | "showInSidebar" | "requireAllowlist" | "bindings">
+  >({
+    allowTools: bool,
+    showInSidebar: bool,
+    requireAllowlist: (v) => v === true,
+    bindings: (v) => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      return Object.entries(v).every(
+        ([k, b]) =>
+          channelNames.includes(k as ChannelName) &&
+          validator<import("./types").ChannelBinding>({
+            backendId: singleLine,
+            model: singleLine,
+            projectId: singleLine,
+            reasoningEffort: oneOf("low", "medium", "high"),
+          })(b),
+      );
+    },
+  });
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new SettingsError("无效渠道设置");
+  for (const [key, value] of Object.entries(patch)) {
+    const k = key as ChannelName;
+    if (!channelNames.includes(k)) {
+      Object.assign(next, fields({ [key]: value }));
+      continue;
+    }
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      Object.keys(value).some((f) => !Object.hasOwn(channels[k], f))
+    )
+      throw new SettingsError("未知渠道字段");
+    next[k] = { ...current[k], ...validator<ChannelConfig>(channelChecks)(value) };
+    if (next[k].baseUrl && !next[k].allowLocalEndpoint) throw new SettingsError("仅允许显式开启的回环测试地址");
+  }
+  return next;
+}
+export function mergePersonalAgent(current: PersonalAgentSettings, patch: unknown): PersonalAgentSettings {
+  const permission = oneOf("allow", "ask", "deny");
+  const fields = validator<PersonalAgentSettings>({
+    enabled: bool,
+    reportToMainChat: bool,
+    dailyBudgetUsd: range(0, 100000),
+    mainSessionId: singleLine,
+    permissions: (v) =>
+      !!validator<PersonalAgentSettings["permissions"]>({
+        web: permission,
+        files: permission,
+        command: permission,
+        channelSend: permission,
+        spend: permission,
+      })(v),
+    routes: (v) =>
+      Array.isArray(v) &&
+      v.length <= 100 &&
+      v.every(
+        (r) =>
+          r &&
+          channelNames.includes(r.channel) &&
+          bool(r.allowAutoStart) &&
+          (r.chatId === undefined || singleLine(r.chatId)) &&
+          Object.keys(r).every((k) => ["channel", "chatId", "allowAutoStart"].includes(k)),
+      ),
+  })(patch);
+  return { ...current, ...fields, permissions: { ...current.permissions, ...fields.permissions } };
+}
 const officialImageModels = ["gpt-image-1", "gemini-2.5-flash-image"];
 export function normalizeImageGen(settings: ImageGenSettings): ImageGenSettings {
   const { defaultModel, customEndpoints } = settings;
@@ -546,7 +678,7 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
   return text.replace(variable, (raw, name) => (Object.hasOwn(values, name) ? values[name] : raw));
 }
 
-export type SettingsTab = "imageGen" | "people" | "network" | "data" | "themes" | "voice" | "tokenSavings"
+export type SettingsTab = "personalAgent" | "channels" | "imageGen" | "people" | "network" | "data" | "themes" | "voice" | "tokenSavings"
   | "agents"
   | "projects"
   | "skills"
@@ -590,6 +722,15 @@ export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
   { id: "memory.sleepModelMergeEnabled", tab: "memory", label: "用模型判断相似记忆是否重复" },
   { id: "memory.sleepModelMergeMinScore", tab: "memory", label: "模型去重最低分" },
   { id: "memory.sleepBatchSize", tab: "memory", label: "单次整理数量" },
+  { id:"personalAgent.enabled",tab:"personalAgent",label:"启用个人代理" },
+  { id:"personalAgent.permissions",tab:"personalAgent",label:"后台权限与待审批队列" },
+  { id:"personalAgent.dailyBudgetUsd",tab:"personalAgent",label:"每日后台预算（美元）" },
+  { id:"personalAgent.reportToMainChat",tab:"personalAgent",label:"汇报至主对话" },
+  { id:"personalAgent.mainSessionId",tab:"personalAgent",label:"主会话" },
+  { id:"personalAgent.routes",tab:"personalAgent",label:"渠道事件路由与后台审计" },
+  { id:"channels.showInSidebar",tab:"channels",label:"侧栏显示渠道会话" },
+  { id:"channels.allowTools",tab:"channels",label:"允许外部渠道使用工具" },
+  { id:"channels.bindings",tab:"channels",label:"渠道桥 · Telegram Discord 飞书 Lark 钉钉 邮箱 白名单与模型绑定" },
   { id: "imageGen.defaultModel", tab: "imageGen", label: "默认生图模型" },
   { id: "imageGen.aspectRatio", tab: "imageGen", label: "图像画幅" },
   { id: "imageGen.customEndpoints", tab: "imageGen", label: "自定义图像生成端点" },

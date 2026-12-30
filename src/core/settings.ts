@@ -25,7 +25,7 @@ import type {
 
 import type { SessionRecord, SettingsNamespace } from "./types";
 import {
-  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS, isFixedSetting, normalizeImageGen,
+  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS, isFixedSetting, mergePersonalAgent, mergeChannels, normalizeImageGen,
   validateAgentsPatch,validateProjectsPatch,validateGitPatch,validateWebSearchPatch,validateModelsPatch,validateSkillsPatch,validateImageGenPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
   validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
 } from "./settings-schema";
@@ -597,6 +597,18 @@ export class SettingsManager {
       ...validateModelsPatch(v),
     }));
   }
+  getPersonalAgent() {
+    return this.read("personalAgent", SETTINGS_DEFAULTS.personalAgent, (v) =>
+      mergePersonalAgent(SETTINGS_DEFAULTS.personalAgent, v),
+    );
+  }
+  getChannels() {
+    return this.read("channels", SETTINGS_DEFAULTS.channels, (v) => mergeChannels(SETTINGS_DEFAULTS.channels, v));
+  }
+  private publicNested<T>(value: T): T {
+    const values = this.collectRedactionValues();
+    return JSON.parse(JSON.stringify(value, (_, v) => (typeof v === "string" ? redactText(v, values) : v)));
+  }
   getImageGen() {
     return this.read("imageGen",SETTINGS_DEFAULTS.imageGen,v=>({...SETTINGS_DEFAULTS.imageGen,...validateImageGenPatch(v)}));
   }
@@ -760,6 +772,8 @@ export class SettingsManager {
       security: this.getSecurity(),
       models: this.publicModels(hasBackend),
       skills: this.getSkills(),
+      personalAgent:this.publicNested(this.getPersonalAgent()),
+      channels:this.publicNested(this.getChannels()),
       imageGen: this.publicImageGen(),
       memory: this.publicFields(this.getMemory()),
       acpProviders: this.listAcpProviders(),
@@ -929,6 +943,18 @@ export class SettingsManager {
         this.store.setSetting("settings:models", { ...this.getModels(), ...fields });
         return this.publicModels(hasBackend);
       }
+      case "personalAgent": {
+        this.checkSecrets(patch,ns);
+        const next=mergePersonalAgent(this.getPersonalAgent(),patch);
+        this.store.setSetting("settings:personalAgent",next);
+        return this.publicNested(next);
+      }
+      case "channels": {
+        this.checkSecrets(patch,ns);
+        const next=mergeChannels(this.getChannels(),patch);
+        this.store.setSetting("settings:channels",next);
+        return this.publicNested(next);
+      }
       case "imageGen": {
         this.checkSecrets(patch,ns);
         const next=normalizeImageGen({...this.getImageGen(),...validateImageGenPatch(patch)});
@@ -982,6 +1008,8 @@ export class SettingsManager {
       webSearch: this.getWebSearch(),
       models: this.getModels(),
       skills: this.getSkills(),
+      personalAgent:this.getPersonalAgent(),
+      channels:this.getChannels(),
       imageGen: this.getImageGen(),
       memory: this.getMemory(),
       general: this.getGeneral(),

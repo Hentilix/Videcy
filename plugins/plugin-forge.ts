@@ -24,6 +24,8 @@ const PROTECTED_BUILTIN_FILES = new Set([
   "image-gen.ts",
   "memory-maintenance.ts",
   "memory.ts",
+  "personal-agent.ts",
+  "channel-bridge.ts",
   "people-notes.ts",
   "multi-opinion.ts",
   "plugin-forge.ts",

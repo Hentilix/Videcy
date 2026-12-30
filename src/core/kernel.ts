@@ -117,7 +117,7 @@ function normalizePluginRoute(pluginName: string, route: PluginRoute): Registere
     pluginName,
     method,
     path: normalizedPath,
-    fullPath: `/api/ext/${["user:local-skills","user:mcp-client","user:people-notes","user:image-gen","user:memory-maintenance"].includes(pluginName) ? pluginName.slice(5) : pluginName}${normalizedPath}`,
+    fullPath: `/api/ext/${["user:personal-agent","user:channel-bridge","user:local-skills","user:mcp-client","user:people-notes","user:image-gen","user:memory-maintenance"].includes(pluginName) ? pluginName.slice(5) : pluginName}${normalizedPath}`,
     handler: route.handler,
   };
 }
@@ -230,6 +230,7 @@ export function isHighRiskToolCall(name: string, args: unknown) {
 }
 
 interface KernelOptions {
+  getToolPolicy?:()=>ReturnType<import("./run-manager").RunManager["currentToolPolicy"]>;
   getAgentsPolicy?:()=>Pick<import("./types").AgentsSettings,"enabled"|"subAgentsEnabled">;
   isWorkspaceUntrusted?:(cwd:string)=>boolean;
   hookRunner?:import("./hooks").HookRunner;
@@ -654,6 +655,8 @@ export class VidecyKernel implements KernelView {
   }
 
   async callTool(name: string, args: unknown, ctx: ToolExecutionContext): Promise<ToolExecutionResult> {
+    const current=this.options.getToolPolicy?.();
+    if(current?.allowTools===false)return {output:"渠道工具已禁用",isError:true};
     const record = this.tools.get(name);
     if (!record) {
       return { output: `Unknown tool: ${name}`, isError: true };
@@ -685,7 +688,26 @@ export class VidecyKernel implements KernelView {
           (!policy.highRiskOnly || isHighRiskToolCall(name, normalizedArgs))));
     // Detach approval and execution from caller-owned data. Keep cancellation live.
     const executionArgs =
-      needsApproval || (policy && policy.highRiskOnly) ? structuredClone(normalizedArgs) : normalizedArgs;
+      current?.background || needsApproval || (policy && policy.highRiskOnly) ? structuredClone(normalizedArgs) : normalizedArgs;
+    if (current?.background) {
+      const { background, guard } = current;
+      const summary = omitImageData(
+        JSON.stringify(snapshotToolInput(executionArgs, this.getRedactionValues())),
+      ).slice(0, 360);
+      if (
+        !guard ||
+        guard !== this.getService("background-guard") ||
+        background.signal.aborted ||
+        !(await guard.authorizeAction(background, name, summary)) ||
+        background.signal.aborted ||
+        ctx.signal.aborted ||
+        this.tools.get(name) !== record
+      ) {
+        background.block("blocked_policy");
+        return { output: "后台权限已拒绝", isError: true };
+      }
+      ctx = { ...ctx, signal: AbortSignal.any([background.signal, ctx.signal]) };
+    }
     if (needsApproval) {
       ctx = { ...ctx };
       const secrets = this.getRedactionValues();
@@ -864,6 +886,11 @@ export class VidecyKernel implements KernelView {
           throw new Error(`Backend "${hookCtx.request.backendId}" is not registered.`);
         }
 
+        if(this.options.getToolPolicy?.()?.background&&(backend.kind==="cli"||backend.kind==="acp"))throw Error("后台运行需要受控工具后端");
+        if (req.allowTools===false) {
+          if(backend.kind==="cli"||backend.kind==="acp")throw Error("该后端无法强制禁用工具");
+          hookCtx.request.allowTools=false;
+        }
         await backend.run(hookCtx.request, (ev) => {
           if (ev.type === "text_delta") {
             assistantText += ev.text;
