@@ -96,3 +96,26 @@ export function pinnedFetch(url: URL, ip: string, init: BunFetchRequestInit,
   const options = { ...init, headers, keepalive: false, tls: { ...init.tls, serverName: unbracket(url.hostname) } };
   return transport ? transport(target.href, options) : fetch(target, options);
 }
+
+export async function validateOutboundEndpointUrl(
+  raw: string,
+  options: {
+    allowLocalEndpoint?: boolean;
+    ownPort?: number;
+    preferIpv4?: boolean;
+    resolveHost?: ResolveHostFn;
+  } = {},
+): ReturnType<typeof validateWebUrl> {
+  if (typeof raw !== "string" || controlCharacters.test(raw) || !URL.canParse(raw))
+    return { ok: false, error: "Invalid endpoint URL" };
+  const url = new URL(raw);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+    return { ok: false, error: "Only HTTP(S) URLs without credentials are allowed" };
+  const host = unbracket(url.hostname);
+  if (options.allowLocalEndpoint && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(raw)) {
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    if (port === (options.ownPort ?? 3840)) return { ok: false, error: "Blocked Videcy endpoint" };
+    return { ok: true, url, resolvedIps: [host === "localhost" ? "127.0.0.1" : host] };
+  }
+  return validateWebUrl(raw, options);
+}

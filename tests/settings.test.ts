@@ -41,7 +41,7 @@ const available = async () =>
   (await call("/backends")).backends.find((b: { id: string }) => b.id === "api:deepseek").available;
 
 test("general persists, uses registered default for sessions and rejects invalid values", async () => {
-  const general = { language: "zh-CN", translateTargetLanguage: "auto", autoResumeRateLimit: false, confirmSessionDelete: true, defaultBackendId: "api:openai", theme: "light", density: "compact", fontSize: "lg" };
+  const general = { language: "zh-CN", translateTargetLanguage: "auto", autoResumeRateLimit: false, recapOnReturn: false, recapAwayMinutes: 30, confirmSessionDelete: true, defaultBackendId: "api:openai", theme: "light", density: "compact", fontSize: "lg" };
   expect(await call("/settings/general", "PUT", general)).toEqual({ general });
   for (const patch of [{ theme: "blue" }, { density: null }, { fontSize: 3 }, { defaultBackendId: "gone" }, []]) {
     await call("/settings/general", "PUT", patch, 400);
@@ -71,7 +71,7 @@ test("malformed settings degrade independently without touching plugin config", 
   expect(app.store.deleteSetting("settings:providers")).toBe(true);
   const snapshot = await call("/settings");
   expect(snapshot.general).toEqual({
-    language: "zh-CN", translateTargetLanguage: "auto", autoResumeRateLimit: false,
+    language: "zh-CN", translateTargetLanguage: "auto", autoResumeRateLimit: false, recapOnReturn: false, recapAwayMinutes: 30,
     defaultBackendId: "local:harness",
     theme: "light",
     density: "comfortable",

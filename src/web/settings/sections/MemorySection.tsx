@@ -1,15 +1,17 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useContext } from "react";
 import type { SettingsModalProps } from "../../SettingsModal";
-import { type Ask, resource, changedFields, SettingText, SettingToggle, SettingNumber } from "../controls";
+import { type Ask, PreferenceContext, SettingGroup, useResource, resource, changedFields, SettingText, SettingToggle, SettingNumber } from "../controls";
 import type { MemoryRecord } from "../../../core/types";
 type SectionProps = Pick<SettingsModalProps, "activeWorkspace" | "activeSessionId" | "onResourceWrite"> & {
+  gate:(name:string,content:React.ReactNode)=>React.ReactNode;
   ask: Ask;
   revision: number;
   setLoaded: React.Dispatch<React.SetStateAction<SettingsModalProps["resourceVersions"]>>;
   submit: (write: () => Promise<void>) => Promise<void>;
 };
 
-export function MemorySection({ ask, activeWorkspace, submit, revision, setLoaded, onResourceWrite }: SectionProps) {
+export function MemorySection({ gate, ask, activeWorkspace, submit, revision, setLoaded, onResourceWrite }: SectionProps) {
+  const [version,refresh]=useState(0);
   const blank = {
     title: "",
     content: "",
@@ -50,7 +52,7 @@ export function MemorySection({ ask, activeWorkspace, submit, revision, setLoade
     return () => {
       current = false;
     };
-  }, [q, scope, revision, activeWorkspace]);
+  }, [q, scope, revision, activeWorkspace, version]);
 
   function edit(m?: MemoryRecord) {
     setEditing(m?.id);
@@ -97,6 +99,7 @@ export function MemorySection({ ask, activeWorkspace, submit, revision, setLoade
       <SettingToggle id="memory.autoRetrieve" />
       <SettingNumber id="memory.maxRetrievedMemories" min={1} max={20} step={1} />
       <SettingNumber id="memory.maxChars" min={200} max={12000} step={1} />
+      {gate("memory-maintenance",<Maintenance ask={ask} submit={submit} revision={revision} refresh={()=>refresh(n=>n+1)}/>)}
       <section className="settings-card">
         <div className="settings-row">
           <label>
@@ -222,6 +225,117 @@ export function MemorySection({ ask, activeWorkspace, submit, revision, setLoade
           <pre>{m.content}</pre>
         </section>
       ))}
+    </>
+  );
+}
+
+function Maintenance({ ask, submit, refresh, revision }: Pick<SectionProps, "ask" | "submit" | "revision"> & { refresh: () => void }) {
+  const base = "ext/memory-maintenance/";
+  const { embeddingModel } = useContext(PreferenceContext)!.settings.memory;
+  const vectors = useResource<{ count: number; total: number; pending: number }>(
+    base + "embeddings/status?model=" + encodeURIComponent(embeddingModel) + "&revision=" + revision,
+  );
+  const archives = useResource<{
+    archives: { id: string; title: string; reason: string; restoredAt: number | null }[];
+  }>(base + "archives");
+  const runs = useResource<{ runs: { id: string; at: number; count: number; purged: number }[] }>(
+    base + "sleep/runs",
+  );
+  const [preview, set] = useState<{ title: string; reason: string }[]>();
+  function post(path: string, body = {}) {
+    return submit(async () => {
+      const data = await resource<{ actions: { title: string; reason: string }[] }>(base + path, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (path === "sleep/preview") {
+        set(data.actions);
+        return;
+      }
+      set(undefined);
+      vectors.reload();
+      archives.reload();
+      runs.reload();
+      refresh();
+    });
+  }
+  return (
+    <>
+      <SettingGroup title="增强召回">
+        <SettingNumber id="memory.similarityThreshold" min={0} max={1} step={0.01} />
+        <SettingToggle id="memory.queryRewriting" hint="由工具模型改写检索词，原始提问保持不变" />
+        <SettingToggle id="memory.autoSummarize" hint="总结保存到当前工作区。未指定工具模型时使用本地摘录。" />
+        <SettingText id="memory.memoryToolModel" hint="后端::模型，留空沿用通用工具模型" />
+      </SettingGroup>
+      <SettingGroup title="云端向量">
+        <SettingToggle id="memory.embeddingEnabled" hint="启用后查询会发往向量服务，重建时发送记忆正文" />
+        <SettingText id="memory.embeddingBaseUrl" hint="留空使用 OpenAI 官方 v1 服务" />
+        <SettingText id="memory.embeddingModel" />
+        <SettingText id="memory.embeddingApiKeySecret" hint="仅填写密钥中心的键名" />
+        <SettingToggle id="memory.embeddingAllowLocalEndpoint" />
+        {vectors.error}
+        <div className="setting-row">
+          {vectors.data && `索引 ${vectors.data.count} / ${vectors.data.total} · 待重建 ${vectors.data.pending}`}
+          <button
+            className="btn"
+            onClick={() => ask("将记忆发送到向量服务并重建索引？", () => post("embeddings/rebuild"))}
+          >
+            重建向量
+          </button>
+        </div>
+      </SettingGroup>
+      <SettingGroup title="睡眠整理">
+        <SettingToggle id="memory.sleepEnabled" />
+        <SettingText id="memory.sleepTime" />
+        <SettingToggle id="memory.sleepCrossChannelDedup" />
+        <SettingNumber id="memory.sleepTempRetentionDays" min={1} max={3650} step={1} />
+        <SettingNumber id="memory.sleepArchiveRetentionDays" min={1} max={3650} step={1} />
+        <SettingNumber id="memory.sleepMergeThreshold" min={0.5} max={0.99} step={0.01} />
+        <SettingToggle id="memory.sleepModelMergeEnabled" hint="需指定工具模型，将相似记忆发给模型判断" />
+        <SettingNumber id="memory.sleepModelMergeMinScore" min={0.3} max={0.95} step={0.01} />
+        <SettingNumber id="memory.sleepBatchSize" min={5} max={200} step={1} />
+        <button className="btn" onClick={() => post("sleep/preview")}>
+          预览整理
+        </button>
+        <button
+          className="btn"
+          onClick={() => ask("归档重复和过期临时记忆，并永久清除超期归档？", () => post("sleep/run"))}
+        >
+          立即整理
+        </button>
+        <a download="memories.json" href={"/api/" + base + "export"}>
+          导出记忆
+        </a>
+        {preview && (
+          <div>
+            预计归档 {preview.length} 条
+            {preview.map((a, i) => (
+              <p key={i}>
+                {a.title} · {a.reason === "duplicate" ? "重复" : "过期"}
+              </p>
+            ))}
+          </div>
+        )}
+        {runs.error || archives.error}
+        <details>
+          <summary>整理历史</summary>
+          {runs.data?.runs.map((r) => (
+            <p key={r.id}>
+              {new Date(r.at).toLocaleString()} · 归档 {r.count} · 清除 {r.purged}
+            </p>
+          ))}
+        </details>
+        {archives.data?.archives
+          .filter((a) => !a.restoredAt)
+          .map((a) => (
+            <div className="setting-row" key={a.id}>
+              {a.title} · {a.reason === "duplicate" ? "重复" : "过期"}
+              <button className="btn" onClick={() => post("archives/restore", { id: a.id })}>
+                恢复记忆
+              </button>
+            </div>
+          ))}
+      </SettingGroup>
     </>
   );
 }

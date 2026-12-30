@@ -447,7 +447,8 @@ function memoryTerms(q: string) {
 }
 
 export function filterAndRankMemories(memories: readonly MemoryRecord[],
-  {q = "",scope = "all",workspacePath,limit,includePinnedOnQuery: recall = false}: MemoryListFilter & {includePinnedOnQuery?:boolean},
+  {q = "",scope = "all",workspacePath,limit,includePinnedOnQuery: recall = false,
+    minSimilarity=0,vectorScores}: MemoryListFilter & {includePinnedOnQuery?:boolean;minSimilarity?:number;vectorScores?:ReadonlyMap<string,number>},
   redactionValues: readonly string[] = []) {
   if (!["all","global","workspace"].includes(scope) || typeof q !== "string" ||
       (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)))
@@ -469,10 +470,16 @@ export function filterAndRankMemories(memories: readonly MemoryRecord[],
       if (title.includes(term)) score += 12;
       if (content.includes(term)) score += 6;
     }
-    if (!score && (recall ? !m.pinned : !!q)) continue;
-    ranked.push({m,score:score + (local && cwd ? 5 : 0),local});
+    const vector = Math.max(0,vectorScores?.get(m.id) ?? 0);
+    if (minSimilarity > vector && !(recall && m.pinned)) {
+      const fields = [title,content,...tags];
+      const hits = [...terms].filter(term=>fields.some(field=>field.includes(term))).length;
+      if (hits / Math.max(1,terms.size) < minSimilarity) continue;
+    }
+    if (!score && !vector && (recall ? !m.pinned : !!q)) continue;
+    ranked.push({m,vector,score:score + (local && cwd ? 5 : 0),local});
   }
-  ranked.sort((a,b) => +b.m.pinned - +a.m.pinned || b.score - a.score ||
+  ranked.sort((a,b) => +b.m.pinned - +a.m.pinned || b.vector - a.vector || b.score - a.score ||
     (recall ? +b.local - +a.local : 0) || b.m.updatedAt - a.m.updatedAt || (a.m.id < b.m.id ? -1 : a.m.id > b.m.id ? 1 : 0));
   return ranked.slice(0,limit).map(r => r.m);
 }
@@ -501,6 +508,8 @@ export function formatMemoriesBlock(recalled: readonly MemoryRecord[],
 }
 
 interface PromptInput {
+  minSimilarity?:number;
+  vectorScores?:ReadonlyMap<string,number>;
   isolated?: boolean;
   systemPrompt: string;
   memories?: readonly MemoryRecord[];
@@ -515,6 +524,7 @@ export function resolveSessionSystemPrompt(input: PromptInput) {
   if (input.isolated) return {systemPrompt:input.systemPrompt, block:"", items:[]};
   const {systemPrompt,memories,workspacePath,query,redactionValues} = input;
   const recalled = memories?.length ? filterAndRankMemories(memories,{
+    minSimilarity:input.minSimilarity,vectorScores:input.vectorScores,
     scope:workspacePath ? "all" : "global",workspacePath,q:query,includePinnedOnQuery:true,
   },redactionValues) : [];
   const {block,items} = formatMemoriesBlock(recalled,{

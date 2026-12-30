@@ -1,7 +1,7 @@
 import { LogFolder } from "./DataSection";
 import { useContext, useEffect, useState } from "react";
 import type { SettingsModalProps } from "../../SettingsModal";
-import { PreferenceContext, resource, SettingText, SettingGroup, SettingSelect, SettingToggle } from "../controls";
+import { PreferenceContext, SettingNumber, resource, SettingText, SettingGroup, SettingSelect, SettingToggle } from "../controls";
 
 export function GeneralSection({
   backends,
@@ -69,6 +69,8 @@ export function GeneralSection({
             es: "Español",
           }}
         />
+        <SettingToggle id="general.recapOnReturn" />
+        <SettingNumber id="general.recapAwayMinutes" min={1} max={1440} step={1} />
         <SettingToggle id="general.autoResumeRateLimit" hint="HTTP 429 时按服务端建议退避，最多重试 3 次" />
       </SettingGroup>
       <SettingGroup title="后台模型">

@@ -34,6 +34,7 @@ if (process.env.VIDECY_KEY_BOOTSTRAP === "stdin") {
   delete process.env.VIDECY_KEY_BOOTSTRAP;
 }
 const app = await createVidecyApp({
+  ownPort: port,
   secretKeyMaterial,
   cwd,
   pluginsDir,

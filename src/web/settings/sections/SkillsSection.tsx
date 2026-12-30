@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { SettingGroup, resource, useResource, type SectionProps } from "../controls";
+import { SettingToggle, SettingNumber, SettingGroup, resource, useResource, type SectionProps } from "../controls";
 const base = "ext/local-skills/";
 type Skill = { name: string; description: string; source: string; enabled: boolean; path: string; sourceText: string };
 export function SkillsSection({ path, open, ask, submit, sessionId }: SectionProps) {
   const suffix = "?sessionId=" + encodeURIComponent(sessionId ?? "");
   const { data, error, reload } = useResource<{ skills: Skill[] }>(base + "list" + suffix);
+  const queue=useResource<{drafts:{name:string;id:string;sourceText:string}[]}>(base+"drafts"+suffix);
   const configs = useResource<{ configs: Record<string, { dirs?: string[]; disabledSkills?: string[] }> }>("plugins");
   const config = configs.data?.configs["user:local-skills"] ?? {};
   const [q, search] = useState(""),
@@ -17,7 +18,8 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
         method: "POST",
         body: JSON.stringify({ sessionId, ...body }),
       });
-      show(result.path ?? result.synced?.join(", ") ?? "已删除");
+      queue.reload();
+      show(action.startsWith("drafts/")?"已处理草稿":result.path ?? result.synced?.join(", ") ?? "已删除");
       reload();
     });
   const save = (patch: object) =>
@@ -37,6 +39,17 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
     );
   return (
     <>
+      <SettingGroup title="技能提炼">
+        <SettingToggle id="skills.extractionEnabled" />
+        <SettingNumber id="skills.minToolCalls" min={3} max={20} step={1}/>
+        <SettingToggle id="skills.autoSave" hint="直接写入工作区，同名技能仍保留为草稿"/>
+        {queue.error}
+        {queue.data?.drafts.map(d=><details key={d.id}><summary>{d.name}</summary>
+          <pre style={{whiteSpace:"pre-wrap"}}>{d.sourceText}</pre>
+          <button className="btn" onClick={()=>post("drafts/approve",{id:d.id})}>批准写入</button>
+          <button className="btn" onClick={()=>ask("丢弃草稿？",()=>post("drafts/dismiss",{id:d.id}))}>丢弃</button>
+        </details>)}
+      </SettingGroup>
       <SettingGroup title="技能目录">
         {error || configs.error}
         <form

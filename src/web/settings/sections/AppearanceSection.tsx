@@ -88,6 +88,7 @@ export function AppearanceSection({
         <SettingNumber id="ui.projectRecentLimit" min={0} max={50} step={1} />
         <SettingSelect id="ui.projectThreadSort" options={{ recent: "最近更新", title: "标题" }} />
         <SettingToggle id="ui.foldLeadThreads" />
+        <SettingToggle id="ui.showLeadChildrenInUnread" />
         {error && <p role="alert">{error}</p>}
         {data?.groups.map((g) => (
           <form

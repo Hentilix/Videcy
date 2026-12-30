@@ -8,7 +8,8 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { PromptTemplate, SettingsNamespace, SettingsResetRequest } from "../../core/types";
 import { searchSettingItems, SETTINGS_ITEM_REGISTRY, type SettingsTab } from "../../core/settings-schema";
 import type { SettingsModalProps } from "../SettingsModal";
-import { InlineConfirm, PreferenceContext } from "./controls";
+import {createLazy, LazyPanelBoundary} from "../LazyPanel";
+import { resource, InlineConfirm, PreferenceContext } from "./controls";
 import { GeneralSection } from "./sections/GeneralSection";
 import { ChatSection } from "./sections/ChatSection";
 import { AppearanceSection } from "./sections/AppearanceSection";
@@ -30,8 +31,14 @@ import { WebSearchSection } from "./sections/WebSearchSection";
 import { GitSection } from "./sections/GitSection";
 import { ProjectsSection } from "./sections/ProjectsSection";
 import { AgentsSection } from "./sections/AgentsSection";
+const ImageGen = createLazy(()=>import("./sections/ImageGenSection"));
+const People = createLazy(()=>import("./sections/PeopleSection"));
+function PluginGateCard({name,enable}:{name:string;enable:()=>void}){
+  return <div className="setting-row"><span>{name} 插件未启用</span>
+    <button className="btn" data-enable-plugin={name} onClick={enable}>启用插件</button></div>
+}
 const MORE_TABS = new Set<SettingsTab>([
-  "network","data",
+  "imageGen","people","network","data",
   "prompts",
   "memory",
   "plugins",
@@ -43,6 +50,7 @@ const MORE_TABS = new Set<SettingsTab>([
   "usage",
 ]);
 const tabs: Record<SettingsTab, string> = {
+  people:"联系人", imageGen:"图像生成",
   network:"网络",data:"数据",
   general: "通用",
   chat: "聊天",
@@ -184,7 +192,25 @@ export function SettingsShell(props: SettingsModalProps) {
   }, [focusItem]);
 
   const section = { path, open, submit, ask, sessionId: activeSessionId };
-  const nav = (name: SettingsTab) => (
+  const enabled = (name: string) => props.plugins.some((p) => p.name === "user:" + name && p.status === "loaded");
+  const gate = (name: string, content: React.ReactNode) =>
+    enabled(name) ? (
+      content
+    ) : (
+      <PluginGateCard
+        name={name}
+        enable={() =>
+          submit(async () => {
+            await resource("plugins/user%3A" + name + "/enabled", {
+              method: "PUT",
+              body: JSON.stringify({ enabled: true }),
+            });
+            await props.refreshPlugins();
+          })
+        }
+      />
+    );
+  const nav = (name: SettingsTab) => (name==="people"&&!enabled("people-notes"))||(name==="imageGen"&&!enabled("image-gen"))?null:(
     <button
       key={name}
       disabled={busy}
@@ -402,6 +428,12 @@ export function SettingsShell(props: SettingsModalProps) {
                   {tab==="network"&&<NetworkSection/>}
                   {tab==="data"&&<DataSection/>}
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
+                  {tab==="imageGen"&&gate("image-gen",<LazyPanelBoundary variant="pane" label="加载图像生成" onRetry={ImageGen.reset}>
+                    <ImageGen.Component {...section}/>
+                  </LazyPanelBoundary>)}
+                  {tab==="people"&&gate("people-notes",<LazyPanelBoundary variant="pane" label="加载联系人" onRetry={People.reset}>
+                    <People.Component {...section}/>
+                  </LazyPanelBoundary>)}
                   {tab === "skills" && <SkillsSection {...section} />}
                   {tab === "plugins" && (
                     <PluginsSection
@@ -474,7 +506,7 @@ export function SettingsShell(props: SettingsModalProps) {
                     <SecretsSection secrets={settings.secrets} submit={submit} onSectionChange={onSectionChange} />
                   )}
                   {tab === "memory" && (
-                    <MemorySection
+                    <MemorySection gate={gate}
                       ask={ask}
                       setLoaded={setLoaded}
                       revision={resourceVersions.memories}

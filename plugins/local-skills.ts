@@ -1,9 +1,9 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { linkSync, unlinkSync, writeFileSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, sep, relative, isAbsolute } from "node:path";
 import { rm, rename, writeFile, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { RuntimeService, SecretsService, VidecyPlugin } from "../src/core/types";
+import type { MemoryService, RuntimeService, SecretsService, VidecyPlugin } from "../src/core/types";
 
 const validName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -95,6 +95,101 @@ export default {
         if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
       }
       return true;
+    }
+    type Draft = { id: string; name: string; sourceText: string };
+    const queueKey = (cwd: string) => "local-skills:drafts:" + cwd;
+    const drafts = (cwd: string) => runtime!.store.kv.get<Draft[]>(queueKey(cwd)) ?? [];
+    function publish(cwd: string, draft: Draft) {
+      if (!validName.test(draft.name)) return false;
+      const dest = join(cwd, ".videcy/skills", draft.name);
+      if (!directory(cwd, dest, true)) return false;
+      const tmp = join(dest, "." + crypto.randomUUID());
+      writeFileSync(tmp, runtime!.redact(draft.sourceText), { flag: "wx", mode: 0o600 });
+      try {
+        // A hard link publishes the complete file only if the destination is still absent.
+        linkSync(tmp, join(dest, "SKILL.md"));
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw error;
+      } finally {
+        unlinkSync(tmp);
+      }
+    }
+    ctx.onAfterRun(({ request, assistantText, error, toolCalls = [] }) => {
+      const settings = runtime?.settings?.getSkills();
+      if (
+        !runtime ||
+        !settings?.extractionEnabled ||
+        error ||
+        request.signal.aborted ||
+        !toolCalls.length ||
+        ctx.getService<MemoryService>("memory")?.isIsolated(request.sessionId) ||
+        ctx.getService<SecretsService>("secrets")?.isReady?.() === false
+      )
+        return;
+      // Count calls across turns. Completed groups do not retrigger on every short follow-up.
+      const prior = request.history.flatMap((m) => {
+        if (m.role !== "assistant" || m.meta?.error || !Array.isArray(m.meta?.toolCalls)) return [];
+        const { isolated, presetId } = m.meta;
+        // A preset's current settings cannot establish isolation for a legacy turn.
+        return isolated === false || (isolated === undefined && presetId == null) ? m.meta.toolCalls : [];
+      });
+      const pending = prior.length % settings.minToolCalls;
+      if (pending + toolCalls.length < settings.minToolCalls) return;
+      const calls = pending ? [...prior.slice(-pending), ...toolCalls] : toolCalls;
+      const cwd = realpathSync(request.cwd);
+      const goal = runtime.redact(request.prompt).trim().slice(0, 500);
+      const name = "workflow-" + new Bun.CryptoHasher("sha256").update(goal).digest("hex").slice(0, 12);
+      const steps = calls
+        .map((tool, i) => i + 1 + ". " + runtime.redact(tool.name) + " (" + tool.status + ")")
+        .join("\n");
+      const sourceText = [
+        "---",
+        "name: " + name,
+        "description: " + JSON.stringify(goal.split("\n")[0]),
+        "---",
+        "## 目标",
+        goal,
+        "## 操作步骤",
+        steps,
+        "## 验证结果",
+        runtime.redact(assistantText).slice(0, 4000),
+      ].join("\n");
+      const draft = { id: crypto.randomUUID(), name, sourceText };
+      if (settings.autoSave && publish(cwd, draft)) return;
+      const queue = drafts(cwd);
+      if (!queue.some((d) => d.sourceText === draft.sourceText))
+        runtime.store.kv.set(queueKey(cwd), [...queue, draft]);
+    });
+    for (const path of ["/drafts", "/drafts/approve", "/drafts/dismiss"]) {
+      ctx.registerRoute({
+        method: path === "/drafts" ? "GET" : "POST",
+        path,
+        async handler(route) {
+          const args =
+            path === "/drafts"
+              ? Object.fromEntries(route.url.searchParams)
+              : ((await route.req.json()) as Record<string, unknown>);
+          const workspace = args.sessionId ? route.resolveSessionCwd(String(args.sessionId)) : route.cwd;
+          if (!workspace) return denied();
+          const cwd = realpathSync(workspace),
+            queue = drafts(cwd);
+          if (path === "/drafts")
+            return Response.json({
+              drafts: queue.map((d) => ({ ...d, sourceText: runtime!.redact(d.sourceText) })),
+            });
+          const draft = queue.find((d) => d.id === args.id);
+          if (!draft) return Response.json({ error: "草稿不存在" }, { status: 404 });
+          if (path === "/drafts/approve" && !publish(cwd, draft))
+            return Response.json({ error: "技能已存在或目录不安全" }, { status: 409 });
+          runtime!.store.kv.set(
+            queueKey(cwd),
+            queue.filter((d) => d !== draft),
+          );
+          return Response.json({ ok: true });
+        },
+      });
     }
     for (const action of ["list", "detail", "delete", "open-folder", "sync-external"]) {
       const method = action === "list" || action === "detail" ? "GET" : "POST";

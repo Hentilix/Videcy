@@ -6,6 +6,8 @@ import type {NetworkSettings, NetworkProxySettings, SystemSettings, DesktopSetti
   ProjectsSettings,
   GitSettings,
   WebSearchSettings,
+  ImageGenSettings,
+  SkillsSettings,
   MemorySettings,
   ModelsSettings,
   GeneralSettings,
@@ -34,6 +36,7 @@ export function isThemeMode(value: unknown): value is ThemeMode {
 export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   language: "zh-CN",
   translateTargetLanguage: "auto",
+  recapOnReturn: false, recapAwayMinutes: 30,
   autoResumeRateLimit: false,
 
   defaultBackendId: "local:harness",
@@ -85,9 +88,11 @@ export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
   listUnpickedSkills: true,
   skillModel: "",
   codexEphemeralScheduled: false,
+  infographicEnabled: false,
   codexEphemeralChats: false,
 };
 export const DEFAULT_UI_SETTINGS: UiSettings = {
+  showLeadChildrenInUnread: false,
   visibleFeatures: { board: true, plugins: true, sidechat: true, artifacts: true, inspector: true, outline: true },
   fontFamily: "",
   codeFontFamily: "",
@@ -120,6 +125,24 @@ export const DEFAULT_MODELS_SETTINGS: ModelsSettings = {
   visionFallbackModel: "",
 };
 export const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
+  similarityThreshold: 0,
+  queryRewriting: false,
+  autoSummarize: false,
+  memoryToolModel: "",
+  embeddingEnabled: false,
+  embeddingBaseUrl: "",
+  embeddingModel: "text-embedding-3-small",
+  embeddingApiKeySecret: "",
+  embeddingAllowLocalEndpoint: false,
+  sleepEnabled: false,
+  sleepTime: "03:00",
+  sleepCrossChannelDedup: true,
+  sleepTempRetentionDays: 30,
+  sleepArchiveRetentionDays: 90,
+  sleepMergeThreshold: 0.85,
+  sleepModelMergeEnabled: false,
+  sleepModelMergeMinScore: 0.7,
+  sleepBatchSize: 50,
   enabled: true,
   autoRetrieve: true,
   maxRetrievedMemories: 8,
@@ -199,6 +222,8 @@ export const SETTINGS_DEFAULTS = {
   webSearch: DEFAULT_WEBSEARCH_SETTINGS,
 
   models: DEFAULT_MODELS_SETTINGS,
+  imageGen: {defaultModel:"", aspectRatio:"1:1", customEndpoints:[]} as ImageGenSettings,
+  skills: {extractionEnabled:false, minToolCalls:5, autoSave:false} as SkillsSettings,
   memory: DEFAULT_MEMORY_SETTINGS,
   general: DEFAULT_GENERAL_SETTINGS,
   chat: DEFAULT_CHAT_SETTINGS,
@@ -254,6 +279,7 @@ function validator<T>(checks: Record<keyof T, Check>) {
 export const validateGeneralPatch = validator<GeneralSettings>({
   language: oneOf("auto", "zh-CN", "en-US"),
   translateTargetLanguage: oneOf("auto", "zh-CN", "en-US", "ja", "ko", "fr", "de", "es"),
+  recapOnReturn: bool, recapAwayMinutes: v => integer(1,1440)(v),
   autoResumeRateLimit: bool,
 
   defaultBackendId: (v) => typeof v === "string" && !!v.trim(),
@@ -319,13 +345,7 @@ export const validateWebSearchPatch = validator<WebSearchSettings>({
   mcpServer: plain,
   mcpTool: plain,
 });
-export const validateMemoryPatch = validator<MemorySettings>({
-  enabled: bool,
-  autoRetrieve: bool,
-  maxRetrievedMemories: integer(1, 20),
-  source: (v) => plain(v) && /^(builtin|mcp:[a-zA-Z0-9_.-]+)$/.test(v),
-  maxChars: integer(200, 12000),
-});
+export const validateSkillsPatch = validator<SkillsSettings>({extractionEnabled:bool, minToolCalls:integer(3,20), autoSave:bool});
 const range =
   (min: number, max: number): Check =>
   (v) =>
@@ -341,6 +361,65 @@ const endpoint: Check = (v) => {
   const url = URL.parse(v);
   return !!url && /^https?:$/.test(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
 };
+const keyName: Check = (v) => plain(v) && (!v || /^[A-Z_][A-Z0-9_]{0,63}$/.test(v));
+const safeEndpoint: Check = (v) => plain(v) && endpoint(v) && !/[?#\s\\\x00-\x1f\x7f-\x9f]/.test(v);
+const officialImageModels = ["gpt-image-1", "gemini-2.5-flash-image"];
+export function normalizeImageGen(settings: ImageGenSettings): ImageGenSettings {
+  const { defaultModel, customEndpoints } = settings;
+  return !defaultModel || officialImageModels.includes(defaultModel) || customEndpoints.some(e => e.id === defaultModel)
+    ? settings : { ...settings, defaultModel: "" };
+}
+export const validateImageGenPatch = validator<ImageGenSettings>({
+  defaultModel: text(160),
+  aspectRatio: oneOf("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9"),
+  customEndpoints: (v) =>
+    Array.isArray(v) &&
+    v.length <= 20 &&
+    v.every(
+      (e) =>
+        e &&
+        typeof e === "object" &&
+        Object.keys(e).length === 6 &&
+        plain(e.id) &&
+        !officialImageModels.includes(e.id) &&
+        /^[a-zA-Z0-9_.-]{1,64}$/.test(e.id) &&
+        ["openai", "gemini"].includes(e.protocol) &&
+        plain(e.model) &&
+        /^[a-zA-Z0-9_.-]{1,128}$/.test(e.model) &&
+        e.model !== ".." &&
+        e.model !== "." &&
+        !!e.baseUrl &&
+        safeEndpoint(e.baseUrl) &&
+        keyName(e.apiKeySecret) &&
+        bool(e.allowLocalEndpoint),
+    ) &&
+    new Set(v.map((e) => e.id)).size === v.length,
+});
+export const validateMemoryPatch = validator<MemorySettings>({
+  similarityThreshold: range(0, 1),
+  queryRewriting: bool,
+  autoSummarize: bool,
+  memoryToolModel: (v) => v === "auto" || spec(v),
+  embeddingEnabled: bool,
+  embeddingBaseUrl: safeEndpoint,
+  embeddingModel: text(200, 1),
+  embeddingApiKeySecret: keyName,
+  embeddingAllowLocalEndpoint: bool,
+  sleepEnabled: bool,
+  sleepTime: (v) => plain(v) && /^([01]\d|2[0-3]):[0-5]\d$/.test(v),
+  sleepCrossChannelDedup: bool,
+  sleepTempRetentionDays: integer(1, 3650),
+  sleepArchiveRetentionDays: integer(1, 3650),
+  sleepMergeThreshold: range(0.5, 0.99),
+  sleepModelMergeEnabled: bool,
+  sleepModelMergeMinScore: range(0.3, 0.95),
+  sleepBatchSize: integer(5, 200),
+  enabled: bool,
+  autoRetrieve: bool,
+  maxRetrievedMemories: integer(1, 20),
+  source: (v) => plain(v) && /^(builtin|mcp:[a-zA-Z0-9_.-]+)$/.test(v),
+  maxChars: integer(200, 12000),
+});
 const selectionActions: Check = (v) =>
   Array.isArray(v) &&
   v.length <= 12 &&
@@ -401,10 +480,12 @@ export const validateChatPatch = validator<ChatSettings>({
   listUnpickedSkills: bool,
   skillModel: spec,
   codexEphemeralScheduled: bool,
+  infographicEnabled: bool,
   codexEphemeralChats: bool,
   sendShortcut: oneOf("enter", "mod+enter"),
 });
 export const validateUiPatch = validator<UiSettings>({
+  showLeadChildrenInUnread: bool,
   visibleFeatures: visibleFeatures,
   fontFamily: isSafeFontFamily,
   codeFontFamily: isSafeFontFamily,
@@ -465,7 +546,7 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
   return text.replace(variable, (raw, name) => (Object.hasOwn(values, name) ? values[name] : raw));
 }
 
-export type SettingsTab = "network" | "data" | "themes" | "voice" | "tokenSavings"
+export type SettingsTab = "imageGen" | "people" | "network" | "data" | "themes" | "voice" | "tokenSavings"
   | "agents"
   | "projects"
   | "skills"
@@ -491,6 +572,35 @@ export interface SettingItemMeta {
   label: string;
 }
 export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
+  { id: "memory.similarityThreshold", tab: "memory", label: "最低召回相似度" },
+  { id: "memory.queryRewriting", tab: "memory", label: "召回前重写查询" },
+  { id: "memory.autoSummarize", tab: "memory", label: "自动总结对话并保存" },
+  { id: "memory.memoryToolModel", tab: "memory", label: "记忆工具模型" },
+  { id: "memory.embeddingEnabled", tab: "memory", label: "云端向量召回" },
+  { id: "memory.embeddingBaseUrl", tab: "memory", label: "向量服务地址" },
+  { id: "memory.embeddingModel", tab: "memory", label: "向量模型" },
+  { id: "memory.embeddingApiKeySecret", tab: "memory", label: "向量 API 密钥名称" },
+  { id: "memory.embeddingAllowLocalEndpoint", tab: "memory", label: "允许向量服务使用回环地址" },
+  { id: "memory.sleepEnabled", tab: "memory", label: "启用定时睡眠整理" },
+  { id: "memory.sleepTime", tab: "memory", label: "每日整理时间（HH:mm）" },
+  { id: "memory.sleepCrossChannelDedup", tab: "memory", label: "跨渠道去重" },
+  { id: "memory.sleepTempRetentionDays", tab: "memory", label: "临时记忆保留天数" },
+  { id: "memory.sleepArchiveRetentionDays", tab: "memory", label: "归档保留天数" },
+  { id: "memory.sleepMergeThreshold", tab: "memory", label: "重复归档阈值" },
+  { id: "memory.sleepModelMergeEnabled", tab: "memory", label: "用模型判断相似记忆是否重复" },
+  { id: "memory.sleepModelMergeMinScore", tab: "memory", label: "模型去重最低分" },
+  { id: "memory.sleepBatchSize", tab: "memory", label: "单次整理数量" },
+  { id: "imageGen.defaultModel", tab: "imageGen", label: "默认生图模型" },
+  { id: "imageGen.aspectRatio", tab: "imageGen", label: "图像画幅" },
+  { id: "imageGen.customEndpoints", tab: "imageGen", label: "自定义图像生成端点" },
+  { id: "people", tab: "people", label: "联系人笔记 跨渠道身份" },
+  { id: "general.recapOnReturn", tab: "general", label: "返回会话时回顾进展" },
+  { id: "general.recapAwayMinutes", tab: "general", label: "离开多久后回顾（分钟）" },
+  { id: "chat.infographicEnabled", tab: "chat", label: "内联 SVG 与信息图" },
+  { id: "ui.showLeadChildrenInUnread", tab: "appearance", label: "未读列表包含 Lead 子会话" },
+  { id: "skills.extractionEnabled", tab: "skills", label: "自动提炼技能草稿" },
+  { id: "skills.minToolCalls", tab: "skills", label: "最少工具调用次数" },
+  { id: "skills.autoSave", tab: "skills", label: "自动保存提炼的技能" },
   { id: "network.proxy", tab: "network", label: "代理设置" },
   { id: "network.timeoutMs", tab: "network", label: "请求超时" },
   { id: "network.retryAttempts", tab: "network", label: "退避重试" },

@@ -25,8 +25,8 @@ import type {
 
 import type { SessionRecord, SettingsNamespace } from "./types";
 import {
-  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS, isFixedSetting,
-  validateAgentsPatch,validateProjectsPatch,validateGitPatch,validateWebSearchPatch,validateModelsPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
+  SettingsError, SETTINGS_SCHEMA_VERSION, SETTINGS_DEFAULTS, DEFAULT_GENERAL_SETTINGS, isFixedSetting, normalizeImageGen,
+  validateAgentsPatch,validateProjectsPatch,validateGitPatch,validateWebSearchPatch,validateModelsPatch,validateSkillsPatch,validateImageGenPatch,validateMemoryPatch,decodeChat, decodeGeneral, decodeUi, decodeSecurity, parseNewChatModelSpec,
   validateChatPatch, validateGeneralPatch, validateUiPatch, validateSecurityPatch,
 } from "./settings-schema";
 export { SettingsError, DEFAULT_GENERAL_SETTINGS };
@@ -597,6 +597,16 @@ export class SettingsManager {
       ...validateModelsPatch(v),
     }));
   }
+  getImageGen() {
+    return this.read("imageGen",SETTINGS_DEFAULTS.imageGen,v=>({...SETTINGS_DEFAULTS.imageGen,...validateImageGenPatch(v)}));
+  }
+  private publicImageGen() {
+    const settings=this.getImageGen();
+    return {...this.publicFields(settings),customEndpoints:settings.customEndpoints.map(e=>this.publicFields(e))};
+  }
+  getSkills() {
+    return this.read("skills", SETTINGS_DEFAULTS.skills, v => ({...SETTINGS_DEFAULTS.skills, ...validateSkillsPatch(v)}));
+  }
   getMemory() {
     return this.read("memory", SETTINGS_DEFAULTS.memory, (v) => ({
       ...SETTINGS_DEFAULTS.memory,
@@ -749,6 +759,8 @@ export class SettingsManager {
       ui: this.publicUi(this.getUi()),
       security: this.getSecurity(),
       models: this.publicModels(hasBackend),
+      skills: this.getSkills(),
+      imageGen: this.publicImageGen(),
       memory: this.publicFields(this.getMemory()),
       acpProviders: this.listAcpProviders(),
       providers: this.listProviders(),
@@ -917,8 +929,22 @@ export class SettingsManager {
         this.store.setSetting("settings:models", { ...this.getModels(), ...fields });
         return this.publicModels(hasBackend);
       }
+      case "imageGen": {
+        this.checkSecrets(patch,ns);
+        const next=normalizeImageGen({...this.getImageGen(),...validateImageGenPatch(patch)});
+        this.store.setSetting("settings:imageGen",next);
+        return this.publicImageGen();
+      }
+      case "skills": {
+        const next = {...this.getSkills(), ...validateSkillsPatch(patch)};
+        this.store.setSetting("settings:skills", next);
+        return next;
+      }
       case "memory": {
-        const next = { ...this.getMemory(), ...validateMemoryPatch(patch) };
+        this.checkSecrets(patch,ns);
+        const fields = validateMemoryPatch(patch);
+        if (fields.memoryToolModel) this.checkSpecs([fields.memoryToolModel],hasBackend);
+        const next = { ...this.getMemory(), ...fields };
         this.store.setSetting("settings:memory", next);
         return this.publicFields(next);
       }
@@ -955,6 +981,8 @@ export class SettingsManager {
       git: this.getGit(),
       webSearch: this.getWebSearch(),
       models: this.getModels(),
+      skills: this.getSkills(),
+      imageGen: this.getImageGen(),
       memory: this.getMemory(),
       general: this.getGeneral(),
       chat: this.getChat(),
@@ -976,6 +1004,7 @@ export class SettingsManager {
       }
       reset.add(ns);
     }
+    if (reset.has("imageGen")) current.imageGen = normalizeImageGen(current.imageGen);
     if (current.desktop.hideTrayIcon) Object.assign(current.desktop,{closeToTray:false,minimizeToTray:false,startMinimized:false});
     this.store.setSettings(Object.fromEntries([...reset].map(ns => ["settings:" + ns,current[ns]])));
     return [...reset];

@@ -14,7 +14,10 @@ export const BUILTIN_PLUGIN_FILES = new Set([
   "lead-mode.ts",
   "local-skills.ts",
   "mcp-client.ts",
+  "image-gen.ts",
+  "memory-maintenance.ts",
   "memory.ts",
+  "people-notes.ts",
   "multi-opinion.ts",
   "plugin-forge.ts",
   "scheduler.ts",
@@ -87,6 +90,7 @@ function snapshotPlugin(name: string, plugin: VidecyPlugin) {
     description,
     configSchema: structuredClone(plugin.configSchema),
     dependencies: deps,
+    defaultDisabled: plugin.defaultDisabled === true,
     setup: setup.bind(plugin),
   });
 }
@@ -188,6 +192,8 @@ function orderPlugins<T extends Pick<VidecyPlugin, "name" | "dependencies">>(plu
 }
 
 export class PluginHost {
+  private enabledOverrides = new Set<string>();
+  private defaultDisabledPlugins = new Set<string>();
   private disabled = new Set<string>();
   private configs = new Map<string, Config>();
   private readonly fileToPluginName = new Map<string, string>();
@@ -206,6 +212,8 @@ export class PluginHost {
     private readonly store?: SessionStore,
   ) {
     if (!store) return;
+    const enabled = readSetting(store, "plugins:enabled");
+    if (Array.isArray(enabled)) for (const name of enabled) if (localName(name)) this.enabledOverrides.add(name);
     const disabled = readSetting(store, "plugins:disabled");
     if (Array.isArray(disabled)) {
       for (const name of disabled) if (localName(name)) this.disabled.add(name);
@@ -236,8 +244,12 @@ export class PluginHost {
     return result;
   }
 
-  private persistDisabled(next: Set<string>) {
-    this.store?.setSetting("plugins:disabled", [...next]);
+  private persistDisabled(next: Set<string>, name: string) {
+    const enabled = new Set(this.enabledOverrides);
+    if (next.has(name)) enabled.delete(name);
+    else enabled.add(name);
+    this.store?.setSettings({"plugins:disabled": [...next], "plugins:enabled": [...enabled]});
+    this.enabledOverrides = enabled;
     this.disabled = next;
   }
 
@@ -247,7 +259,7 @@ export class PluginHost {
   }
 
   isDisabled(name: string): boolean {
-    return this.disabled.has(name);
+    return this.disabled.has(name) || (this.defaultDisabledPlugins.has(name) && !this.enabledOverrides.has(name));
   }
 
   getPluginConfig(name: string): Config {
@@ -286,10 +298,10 @@ export class PluginHost {
     const next = new Set(this.disabled);
     if (enabled) next.delete(name);
     else next.add(name);
-    if (enabled || !this.isDisabled(name)) this.persistDisabled(next);
+    this.persistDisabled(next, name);
     if (!enabled) {
       if (previous?.status === "disabled") return previous;
-      return this.kernel.markPluginDisabled(name, filePath, previous?.description, previous?.dependencies);
+      return this.kernel.markPluginDisabled(name, filePath, previous?.description, previous?.dependencies, undefined, previous?.defaultDisabled);
     }
     const status = await this.reload(filePath);
     if (status.status === "loaded") {
@@ -309,6 +321,8 @@ export class PluginHost {
     return this.enqueueOp(async () => {
       const {filePath, status} = this.localPlugin(name);
       if (!isObject(config) || !isJson(config)) throw new PluginHostError(400, "Config must be a JSON object");
+      if (["user:people-notes", "user:image-gen", "user:memory-maintenance"].includes(name) && Object.keys(config).length)
+        throw new PluginHostError(400, "请通过设置中心配置该插件");
       this.persistConfigs(new Map(this.configs).set(name, localConfig(name, config)));
       return status?.status === "disabled" ? status : this.reload(filePath);
     });
@@ -427,7 +441,7 @@ export class PluginHost {
 
   private async mount(plugin: VidecyPlugin, path: string) {
     if (this.isDisabled(plugin.name)) {
-      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies);
+      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled);
     }
     const status = await this.kernel.mountPlugin(plugin, path, {
       config: this.configs.get(plugin.name),
@@ -437,7 +451,7 @@ export class PluginHost {
         if (!intent || intent.error) return true;
         // Cancel the pending scope only if the queued disable can actually be persisted.
         try {
-          this.persistDisabled(new Set(this.disabled).add(plugin.name));
+          this.persistDisabled(new Set(this.disabled).add(plugin.name), plugin.name);
           return false;
         } catch (error) {
           intent.error = toSafeError(error);
@@ -446,7 +460,7 @@ export class PluginHost {
       },
     });
     if (status.status === "disabled" && !this.closed && this.isDisabled(plugin.name)) {
-      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies);
+      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled);
     }
     return status;
   }
@@ -474,6 +488,8 @@ export class PluginHost {
       }
       if (prevName && prevName !== name) await this.detach(absPath);
       this.fileToPluginName.set(absPath, name);
+      if (snapshot.defaultDisabled) this.defaultDisabledPlugins.add(name);
+      else this.defaultDisabledPlugins.delete(name);
       return snapshot;
     } catch (err) {
       const message = toSafeError(err).message;
@@ -695,9 +711,13 @@ export class PluginHost {
     const disabled = new Set(this.disabled);
     const configs = new Map(this.configs);
     const changes: Record<string, unknown> = {};
+    const enabled = new Set(this.enabledOverrides);
+    if (enabled.delete(name)) changes["plugins:enabled"] = [...enabled];
     if (disabled.delete(name)) changes["plugins:disabled"] = [...disabled];
     if (configs.delete(name)) changes["plugins:configs"] = Object.fromEntries(configs);
     if (Object.keys(changes).length) this.store?.setSettings(changes);
+    this.defaultDisabledPlugins.delete(name);
+    this.enabledOverrides = enabled;
     this.disabled = disabled;
     this.configs = configs;
     this.conflicts.delete(fullPath);

@@ -288,7 +288,7 @@ export function App() {
   const settingsEscapeRef = useRef<(() => boolean) | null>(null);
   const refreshPending = useRef(false);
   const [approvals,setApprovals] = useState<KernelEventMap["tool:approval_requested"][]>([]);
-  const generalVersions = useRef({language:0,translateTargetLanguage:0,autoResumeRateLimit:0,confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
+  const generalVersions = useRef({recapAwayMinutes:0,recapOnReturn:0,language:0,translateTargetLanguage:0,autoResumeRateLimit:0,confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(()=>window.innerWidth<760);
   const [hostname,setHostname]=useState("");
   const [archivedCount,setArchivedCount]=useState(0);
@@ -538,6 +538,7 @@ export function App() {
     updateChatError(next);
   }, []);
   const [messagesFailed, setMessagesFailed] = useState(false);
+  const [loadedHistory, setLoadedHistory] = useState<Pick<SessionRecord, "id" | "updatedAt">>();
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [changingSession, setChangingSession] = useState(false);
   const mountedRef = useRef(false);
@@ -923,6 +924,7 @@ export function App() {
       });
       const data = await response.json();
       setSettings(prev=>prev && {...prev,[ns]:data[ns]});
+      if(ns==="ui" && "showLeadChildrenInUnread" in patch) await refreshSessions();
       if(ns==="desktop") await window.__VIDECY_DESKTOP__?.syncSettings?.(data.desktop);
     });
   }
@@ -960,6 +962,7 @@ export function App() {
     const sessionsVersion = sessionsReqIdRef.current;
     const current = () => reqId === loadReqIdRef.current;
     messagesAbortRef.current?.abort();
+    setLoadedHistory(undefined);
     setMessagesFailed(false);
     setIsLoadingMessages(!!sessionId);
     if (!sessionId) return;
@@ -980,6 +983,7 @@ export function App() {
         const ids = new Set(data.messages.map((message: MessageRecord) => message.id));
         return [...data.messages, ...previous.filter(message => !ids.has(message.id))];
       });
+      setLoadedHistory({ id: data.session.id, updatedAt: data.session.updatedAt });
     } catch (error) {
       if (current()) {
         setMessagesFailed(true);
@@ -1041,8 +1045,67 @@ export function App() {
     setStatusLine("");
   }, []);
 
+  const leftAt = useRef(new Map<string, number>());
+  const [recap, setRecap] = useState<string | null>(null);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const id = activeSessionId;
+    let current = true;
+    const back = () => {
+      if (document.hidden) {
+        leftAt.current.set(id, Date.now());
+        return;
+      }
+      const time = leftAt.current.get(id);
+      leftAt.current.delete(id);
+      const prefs = latest.current?.general;
+      if (time && prefs?.recapOnReturn && Date.now() - time >= prefs.recapAwayMinutes * 60000)
+        void api("/api/sessions/" + encodeURIComponent(id) + "/recap", { method: "POST" })
+          .then((r) => r.json())
+          .then((data) => {
+            if (current && latest.current?.general.recapOnReturn) setRecap(data.recap);
+          })
+          .catch(reportError);
+    };
+    back();
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      current = false;
+      document.removeEventListener("visibilitychange", back);
+      leftAt.current.set(id, Date.now());
+    };
+  }, [activeSessionId, reportError]);
+  const lastMessageId = messages.at(-1)?.id;
+  useEffect(() => {
+    if (tab !== "chat" || !activeSessionId || !activeSession?.unread ||
+        loadedHistory?.id !== activeSessionId || loadedHistory.updatedAt < activeSession.updatedAt) return;
+    const read = () => {
+      if (document.hidden || messagesAbortRef.current || activeSessionIdRef.current !== activeSessionId) return;
+      void api("/api/sessions/" + encodeURIComponent(activeSessionId) + "/read", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(lastMessageId ? { upToMessageId: lastMessageId } : { upToCreatedAt: 0 }),
+      })
+        .then((res) => res.json())
+        .then(({ session }: { session: SessionRecord }) =>
+          setSessions((rows) =>
+            rows.map((row) =>
+              row.id === activeSessionId && row.lastMessageId === lastMessageId && row.updatedAt === activeSession.updatedAt && row.unread &&
+                (row.lastReadAt ?? 0) <= (session.lastReadAt ?? 0)
+                ? { ...row, unread: session.unread, lastReadAt: session.lastReadAt }
+                : row,
+            ),
+          ),
+        )
+        .catch(reportError);
+    };
+    read();
+    document.addEventListener("visibilitychange", read);
+    return () => document.removeEventListener("visibilitychange", read);
+  }, [tab, loadedHistory, lastMessageId, activeSessionId, activeSession?.unread, activeSession?.updatedAt, reportError]);
   const selectSession = useCallback((id: string | null) => {
     if (id !== activeSessionIdRef.current) {
+      setRecap(null);
       const h=navigation.current;
       if(id && h.ids[h.index]!==id){
         h.ids.splice(++h.index,Infinity,id);
@@ -1210,6 +1273,7 @@ export function App() {
         // Read authoritative state even for delayed end events from a previous turn.
         void refreshRuns();
       }
+      if(event==="run:end") void refreshSessions();
       if(event==="run:end"&&payload.sessionId!==activeSessionIdRef.current&&latest.current?.voice?.readNotifications)
         speak({id:payload.runId,content:payload.error?"后台任务失败":"后台任务完成"});
       if (event === "run:end" && payload.sessionId === activeSessionIdRef.current) {
@@ -1852,7 +1916,6 @@ export function App() {
     )) setInspectorRevision(revision => revision + 1);
   }, [runsBySession, inspectId]);
 
-  const lastMessageId = messages.at(-1)?.id;
   useEffect(() => {
     setInspection(null);
     setInspectorError(null);
@@ -2491,8 +2554,12 @@ export function App() {
               )}
           </>}/>
 
+        {recap && settings?.general.recapOnReturn && <div className="command-output-bar" role="status">
+          <div style={{whiteSpace:"pre-wrap"}}>进展回顾 · {recap}</div>
+          <button className="icon-btn" aria-label="关闭回顾" onClick={()=>setRecap(null)}>×</button>
+        </div>}
         {commandOutput !== null && <div className="command-output-bar" role="status">
-          <div><Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={commandOutput} /></div>
+          <div><Markdown infographicEnabled={settings?.chat.infographicEnabled} wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={commandOutput} /></div>
           <button className="icon-btn" aria-label="关闭命令输出" onClick={() => setCommandOutput(null)}>×</button>
         </div>}
         {replayError && (
@@ -2551,7 +2618,7 @@ export function App() {
                       {m.role === "assistant" && <MessageMetrics showTokenUsage={settings?.chat.showTokenUsage} durationMs={m.meta?.durationMs} usage={m.meta?.usage} />}
                     </div>
                     {m.role === "assistant" && <MessageTrace showEditDiffPreview={ui.showEditDiffPreview} autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} thinking={m.meta?.thinking} toolCalls={m.meta?.toolCalls} />}
-                    <div className="msg-body">{m.role !== "user" ? <Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={m.content} /> : m.content}</div>
+                    <div className="msg-body">{m.role !== "user" ? <Markdown infographicEnabled={settings?.chat.infographicEnabled} wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={m.content} /> : m.content}</div>
                     {!!m.meta?.attachments?.length && (
                       <div className="msg-attachments">
                         {m.meta.attachments.map((image,index) => (
@@ -2605,7 +2672,7 @@ export function App() {
                     {statusLine && <span className="msg-status">{statusLine}</span>}
                   </div>
                   <MessageTrace showEditDiffPreview={ui.showEditDiffPreview} autoCollapseReasoning={settings?.chat.autoCollapseReasoning} toolCardDefaultExpand={settings?.ui.toolCardDefaultExpand} streaming hasOutputText={!!streamingText} thinking={streamingThinking} toolCalls={streamingTools} />
-                  <div className="msg-body">{streamingText?<Markdown wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={streamingText}/>:<div className="skeleton"/>}</div>
+                  <div className="msg-body">{streamingText?<Markdown infographicEnabled={settings?.chat.infographicEnabled} wordWrap={ui.wordWrap} showLineNumbers={ui.showLineNumbers} singleDollarMath={settings?.chat.singleDollarMath} enabled={settings?.chat.enableMarkdown} text={streamingText}/>:<div className="skeleton"/>}</div>
                 </div>
               )}
 
@@ -2868,7 +2935,7 @@ export function App() {
             onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
         </LazyPanelBoundary>
       )}
-      <SettingsModal key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal plugins={plugins} refreshPlugins={refreshMetadata} key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}

@@ -1,12 +1,12 @@
 import type {CommandSavingRecord} from "./types";
 import {isPathInside} from "./process";
 import type {AgentPreset,ProjectRecord,ManagedWorktreeRecord} from "./types";
-import type { UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
+import type { PersonNote, UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
 import { Database } from "bun:sqlite";
 import { statSync, realpathSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { redactText } from "./redaction";
-import { mergeUsage,normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
+import { MAX_MEMORIES, MemoryValidationError, mergeUsage,normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
@@ -32,7 +32,10 @@ function hookRecord(row: HookRow): LifecycleHookRecord {
     promptText:row.promptText ?? undefined,command:row.command ?? undefined};
 }
 
-const SESSION_QUERY = `SELECT s.*, b.parent_id, b.message_id, b.inherited_count
+const SESSION_QUERY = `SELECT s.*,
+  (SELECT m.id FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_message_id,
+  EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id
+    AND m.created_at>s.last_read_at AND m.role='assistant') AS unread, b.parent_id, b.message_id, b.inherited_count
   FROM sessions s LEFT JOIN branches b ON b.session_id = s.id`;
 
 // Lowercase first to unify ß/ẞ. Finish in uppercase so Σ is independent of word position.
@@ -107,6 +110,10 @@ interface SearchHitRow {
 }
 
 interface SessionRow {
+  last_message_id: string | null;
+  unread:number;
+  channel_source:string|null;
+  last_read_at:number;
   parent_session_id: string | null;
   worker_role: string | null;
   isolated: number;
@@ -227,6 +234,9 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     if (!columns.includes("reasoning_effort")) this.db.exec("ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT");
     if (!columns.includes("keep_working")) this.db.exec("ALTER TABLE sessions ADD COLUMN keep_working INTEGER NOT NULL DEFAULT 0");
     if (!columns.includes("isolated")) this.db.exec("ALTER TABLE sessions ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0");
+    if (!columns.includes("channel_source")) this.db.exec("ALTER TABLE sessions ADD COLUMN channel_source TEXT");
+    if (!columns.includes("last_read_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN last_read_at INTEGER");
+    this.db.exec("UPDATE sessions SET last_read_at=updated_at WHERE last_read_at IS NULL");
     if (!columns.includes("favorite")) this.db.exec("ALTER TABLE sessions ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0");
 
     this.db.exec(`
@@ -251,6 +261,11 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         inherited_count INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS people_notes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases_json TEXT NOT NULL, role TEXT NOT NULL,
+        notes TEXT NOT NULL, identities_json TEXT NOT NULL, tags_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -274,6 +289,29 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope,workspace_path);
       CREATE INDEX IF NOT EXISTS idx_memories_pinned ON memories(pinned DESC,updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS memory_archives (
+        id TEXT PRIMARY KEY, original_memory_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+        tags_json TEXT NOT NULL, scope TEXT NOT NULL, workspace_path TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL, merged_into_id TEXT, run_id TEXT NOT NULL, original_created_at INTEGER NOT NULL,
+        original_updated_at INTEGER NOT NULL, archived_at INTEGER NOT NULL, restored_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_archives_archived ON memory_archives(archived_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_memory_archives_run ON memory_archives(run_id);
+      CREATE TABLE IF NOT EXISTS memory_embeddings (
+        memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, model TEXT NOT NULL,
+        dims INTEGER NOT NULL, content_hash TEXT NOT NULL, vector BLOB NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_approvals (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, session_id TEXT, action_kind TEXT NOT NULL,
+        tool_name TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+        decision_note TEXT, created_at INTEGER NOT NULL, resolved_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS agent_bg_runs (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, trigger_label TEXT NOT NULL, session_id TEXT,
+        status TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
+        error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER
+      );
       CREATE TABLE IF NOT EXISTS hooks (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, event TEXT NOT NULL, action_type TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1, workspace_filter TEXT, prompt_text TEXT, command TEXT,
@@ -430,6 +468,107 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     return row && memoryRecord(row);
   }
 
+  archiveMemory(id: string, reason: string, runId: string, mergedIntoId?: string) {
+    return this.db.transaction(() => {
+      const archiveId = crypto.randomUUID();
+      const result = this.db.run(
+        `INSERT INTO memory_archives
+        (id,original_memory_id,title,content,tags_json,scope,workspace_path,pinned,reason,merged_into_id,
+          run_id,original_created_at,original_updated_at,archived_at)
+        SELECT ?,id,title,content,tags_json,scope,workspace_path,pinned,?,?,?,created_at,updated_at,?
+        FROM memories WHERE id=?`,
+        [archiveId, reason, mergedIntoId ?? null, runId, Date.now(), id],
+      );
+      if (!result.changes) return null;
+      this.deleteMemory(id);
+      return archiveId;
+    })();
+  }
+
+  restoreArchivedMemory(archiveId: string) {
+    return this.db.transaction(() => {
+      const row = this.db
+        .query<{ id: string; restored: number | null }, [string]>(
+          "SELECT original_memory_id id,restored_at restored FROM memory_archives WHERE id=?",
+        )
+        .get(archiveId);
+      if (!row) return null;
+      if (row.restored === null) {
+        if (this.countMemories() >= MAX_MEMORIES) throw new MemoryValidationError(`最多保存 ${MAX_MEMORIES} 条记忆`);
+        this.db.run(
+          `INSERT INTO memories(id,title,content,tags_json,scope,workspace_path,pinned,created_at,updated_at)
+          SELECT original_memory_id,title,content,tags_json,scope,workspace_path,pinned,original_created_at,original_updated_at
+          FROM memory_archives WHERE id=?`,
+          [archiveId],
+        );
+        this.db.run("UPDATE memory_archives SET restored_at=? WHERE id=?", [Date.now(), archiveId]);
+      }
+      return this.getMemory(row.id);
+    })();
+  }
+
+  readonly memoryArchives = {
+    archive: this.archiveMemory.bind(this),
+    restore: this.restoreArchivedMemory.bind(this),
+    list: () =>
+      this.db
+        .query<
+          {
+            id: string;
+            originalMemoryId: string;
+            title: string;
+            content: string;
+            reason: string;
+            mergedIntoId: string | null;
+            runId: string;
+            archivedAt: number;
+            restoredAt: number | null;
+          },
+          []
+        >(
+          `SELECT id,original_memory_id originalMemoryId,title,content,reason,merged_into_id mergedIntoId,
+        run_id runId,archived_at archivedAt,restored_at restoredAt FROM memory_archives ORDER BY archived_at DESC`,
+        )
+        .all(),
+    purgeExpired: (before: number) =>
+      this.db.run("DELETE FROM memory_archives WHERE archived_at<?", [before]).changes,
+  };
+
+  readonly memoryEmbeddings = {
+    upsert: (id: string, model: string, hash: string, vector: Float32Array) => {
+      this.db.run(
+        `INSERT OR REPLACE INTO memory_embeddings(memory_id,model,dims,content_hash,vector,updated_at)
+        VALUES(?,?,?,?,?,?)`,
+        [
+          id,
+          model,
+          vector.length,
+          hash,
+          new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
+          Date.now(),
+        ],
+      );
+    },
+    list: () =>
+      this.db
+        .query<
+          {
+            memoryId: string;
+            model: string;
+            dims: number;
+            contentHash: string;
+            vector: Uint8Array;
+            updatedAt: number;
+          },
+          []
+        >(
+          `SELECT memory_id memoryId,model,dims,content_hash contentHash,vector,updated_at updatedAt FROM memory_embeddings`,
+        )
+        .all()
+        .map((r) => ({ ...r, vector: new Float32Array(Uint8Array.from(r.vector).buffer) })),
+    delete: (id: string) => this.db.run("DELETE FROM memory_embeddings WHERE memory_id=?", [id]).changes > 0,
+  };
+
   countMemories(): number {
     return this.db.query<{n:number}, []>("SELECT COUNT(*) AS n FROM memories").get()!.n;
   }
@@ -567,6 +706,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     const now = Date.now();
     const record: SessionRecord = {
       id: crypto.randomUUID(),
+      unread:false, lastReadAt:now,
       parentSessionId: input.parentSessionId,
       workerRole: input.workerRole,
       isolated: input.isolated || undefined,
@@ -581,8 +721,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     };
     this.db
       .query(
-        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort, last_read_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -596,10 +736,79 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         record.parentSessionId ?? null,
         record.workerRole ?? null,
         record.isolated ? 1 : 0,
-        record.reasoningEffort ?? null,
+        record.reasoningEffort ?? null, now,
       );
     return record;
   }
+
+  markSessionRead(id: string, upToMessageId: string) {
+    // History is ordered by (created_at, rowid). Leave a tied millisecond unread
+    // while it contains a later assistant reply outside the displayed prefix.
+    const result = this.db.run(
+      `UPDATE sessions SET last_read_at = MAX(COALESCE(last_read_at, 0), seen.created_at - EXISTS (
+        SELECT 1 FROM messages later WHERE later.session_id = seen.session_id
+          AND later.created_at = seen.created_at AND later.rowid > seen.rowid AND later.role = 'assistant'
+      )) FROM messages seen WHERE sessions.id = ? AND seen.session_id = sessions.id AND seen.id = ?`,
+      [id, upToMessageId],
+    );
+    return result.changes ? this.getSession(id) : null;
+  }
+
+  readonly people = {
+    list: (q = ""): PersonNote[] => {
+      const rows = this.db
+        .query<
+          Omit<PersonNote, "tags" | "aliases" | "identities"> & {
+            tags: string;
+            aliases: string;
+            identities: string;
+          },
+          []
+        >(
+          `SELECT id,name,role,notes,tags_json tags,aliases_json aliases,identities_json identities,
+        created_at createdAt,updated_at updatedAt FROM people_notes ORDER BY updated_at DESC`,
+        )
+        .all();
+      return rows
+        .map((r) => ({
+          ...r,
+          tags: JSON.parse(r.tags),
+          aliases: JSON.parse(r.aliases),
+          identities: JSON.parse(r.identities),
+        }))
+        .filter(
+          (p) =>
+            !q ||
+            foldCase(
+              [p.name, p.role, p.notes, ...p.aliases, ...p.tags, ...Object.values(p.identities)].join(" "),
+            ).includes(foldCase(q)),
+        );
+    },
+    get: (id: string): PersonNote | null => this.people.list().find((p) => p.id === id) ?? null,
+    resolveIdentity: (channel: string, identity: string): PersonNote | null =>
+      this.people.list().find((p) => p.identities[channel] === identity) ?? null,
+    save: (p: PersonNote) => {
+      this.db.run(
+        `INSERT INTO people_notes(id,name,aliases_json,role,notes,identities_json,tags_json,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, aliases_json=excluded.aliases_json,
+        role=excluded.role,notes=excluded.notes,identities_json=excluded.identities_json,tags_json=excluded.tags_json,
+        updated_at=excluded.updated_at`,
+        [
+          p.id,
+          p.name,
+          JSON.stringify(p.aliases),
+          p.role,
+          p.notes,
+          JSON.stringify(p.identities),
+          JSON.stringify(p.tags),
+          p.createdAt,
+          p.updatedAt,
+        ],
+      );
+      return p;
+    },
+    delete: (id: string) => this.db.query("DELETE FROM people_notes WHERE id=?").run(id).changes > 0,
+  };
 
   countArchivedSessions() {
     return this.db.query<{total:number},[]>("SELECT COUNT(*) AS total FROM sessions WHERE archived_at IS NOT NULL").get()!.total;
@@ -741,12 +950,17 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     const tables: Record<string, number> = {};
     for (const table of [
       "sessions",
+      "people_notes",
       "messages",
       "branches",
       "projects",
       "managed_worktrees",
       "agent_presets",
       "memories",
+      "memory_archives",
+      "memory_embeddings",
+      "agent_approvals",
+      "agent_bg_runs",
       "board_cards",
       "hooks",
       "hook_logs",
@@ -880,7 +1094,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         const meta = remapCompaction(message.meta, ids);
         copy.run(id, child.id, meta === message.meta ? null : JSON.stringify(meta), message.id);
       }
-      return { ...child, branch };
+      return { ...child, branch, lastMessageId: ids.get(messageId) };
     })();
   }
 
@@ -1049,8 +1263,9 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         now, record.sessionId,
       )!.created_at;
     this.db
-      .query(`UPDATE sessions SET updated_at = ? WHERE id = ?`)
-      .run(now, record.sessionId);
+      .query(`UPDATE sessions SET updated_at = ?, last_read_at = CASE WHEN ?='assistant'
+        THEN MIN(COALESCE(last_read_at,?),?-1) ELSE last_read_at END WHERE id = ?`)
+      .run(now,record.role,now,record.createdAt,record.sessionId);
     return record;
   }
 
@@ -1232,6 +1447,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   private mapSession(row: SessionRow): SessionRecord {
     return {
       id: row.id,
+      lastMessageId: row.last_message_id ?? undefined,
+      lastReadAt:row.last_read_at ?? row.updated_at, unread:!!row.unread, channelSource:row.channel_source ?? undefined,
       parentSessionId: row.parent_session_id ?? undefined,
       workerRole: row.worker_role ?? undefined,
       reasoningEffort: row.reasoning_effort ?? undefined,

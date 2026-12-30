@@ -48,7 +48,10 @@ export function Sidebar(p: Props) {
   const [more, setMore] = useState<Record<string, boolean>>({});
   const simple = p.ui.sidebarMode === "simple";
   const limit = simple ? 0 : p.ui.projectRecentLimit;
-  const sorted = [...p.sessions].sort(
+  const [onlyUnread,filterUnread]=useState(false);
+  const isUnread=(s:SessionRecord)=>s.unread && (p.ui.showLeadChildrenInUnread || !(s.workerRole||s.parentSessionId));
+  const unread=p.sessions.filter(isUnread);
+  const sorted = (onlyUnread?unread:[...p.sessions]).sort(
     (a, b) =>
       (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) ||
       (p.ui.projectThreadSort === "title" ? a.title.localeCompare(b.title) : b.updatedAt - a.updatedAt),
@@ -65,7 +68,7 @@ export function Sidebar(p: Props) {
   const children = new Map<string, SessionRecord[]>(),
     groups = new Map<string, SessionRecord[]>();
   function parent(s: SessionRecord) {
-    if(!p.ui.foldLeadThreads)return;
+    if(onlyUnread||!p.ui.foldLeadThreads)return;
     return byId.get(s.parentSessionId ?? "") ?? byId.get(s.branch?.parentId ?? "");
   }
   for (const s of sorted) {
@@ -135,6 +138,7 @@ export function Sidebar(p: Props) {
         <span className="session-title" title={s.title}>
           {s.title}
         </span>
+        {isUnread(s) && <small aria-label="未读">●</small>}
         {s.workerRole && <small className="session-worker-tag">{s.workerRole}</small>}
         {!!run?.queue.length && <span className="session-queue-badge">+{run.queue.length}</span>}
         <time>{relativeTime(s.updatedAt, now)}</time>
@@ -232,6 +236,9 @@ export function Sidebar(p: Props) {
         <strong>本机 · {p.online ? "在线" : "未连接"}</strong>
         <p>{p.hostname}</p>单机模式，暂未接入远程设备{p.widgets}
       </div>
+      {(onlyUnread||unread.length>0)&&<button className="btn" aria-pressed={onlyUnread} onClick={()=>filterUnread(!onlyUnread)}>
+        {onlyUnread?"返回全部":"未读"} · {unread.length}
+      </button>}
       {(search || p.filtered) && p.filters}
       <div className="session-list">
         {[...groups].map(([name, roots]) => (
@@ -255,7 +262,7 @@ export function Sidebar(p: Props) {
             </>}
           </section>
         ))}
-        {!p.sessions.length && !p.busy && <div className="session-empty">没有匹配的会话</div>}
+        {!sorted.length && !p.busy && <div className="session-empty">没有匹配的会话</div>}
       </div>
       <footer>{p.footer}</footer>
     </aside>

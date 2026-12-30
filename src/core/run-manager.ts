@@ -422,6 +422,7 @@ export class RunManager {
         const validated = this.validate(item);
         if (validated.error !== undefined) throw new Error(validated.error);
         const { session, backendId, model, preset, prompt, attachments } = validated;
+        const isolated = Boolean(session.isolated || preset?.isolated);
         if (session.keepWorking) {
           const remainingRounds = MAX_KEEP_WORKING_ROUNDS - round;
           run.summary.remainingRounds = remainingRounds;
@@ -485,15 +486,20 @@ export class RunManager {
         const values = getRedactionValues?.() ?? [];
         const memory = settings?.getMemory();
         if (message && preset) this.store.incrementPresetUseCount(preset.id);
-        const recall = !(preset?.isolated || session.isolated || (memory && (!memory.enabled || !memory.autoRetrieve)));
+        const recall = !(isolated || (memory && (!memory.enabled || !memory.autoRetrieve)));
         const remote = recall && memory?.source.startsWith("mcp:") ? memory.source.slice(4) : undefined;
         const memories = recall && !remote ? this.store.listMemories() : [];
+        const enhancer = (remote || memories.length) ? this.kernel.getService<import("./types").MemoryEnhancerService>("memory-enhancer") : undefined;
+        const query = enhancer && memory?.queryRewriting
+          ? await enhancer.rewriteQuery(redactText(prompt,values),session,signal) : prompt;
+        const vectorScores = enhancer && memory?.embeddingEnabled && memories.length
+          ? await enhancer.scoreVectors(redactText(query,values),memories,signal) : undefined;
         let externalMemory = "";
         if (remote && memory && (!item.allowedMcpServers || item.allowedMcpServers.includes(remote))) {
           const mcp = this.kernel.getService<import("../../plugins/mcp-client").McpService>("mcp");
           if (!mcp) throw Error("MCP 记忆服务不可用");
           const result = await mcp.callTool(remote, "memory_search", {
-            query: redactText(prompt, values),
+            query: redactText(query, values),
             limit: memory.maxRetrievedMemories,
           }, signal);
           if (result.isError) throw Error("MCP 记忆检索失败");
@@ -521,7 +527,7 @@ export class RunManager {
         }
         const { systemPrompt } = resolveSessionSystemPrompt({
           systemPrompt: preset?.instructions ?? "",
-          query: prompt,
+          query, vectorScores, minSimilarity:enhancer ? memory?.similarityThreshold : undefined,
           workspacePath: session.cwd,
           isolated: session.isolated,
           memories,
@@ -672,7 +678,7 @@ export class RunManager {
             sessionId, role: "assistant", content: assistantText, backendId: publicBackendId(result.backendId, latest, this.hasBackend),
             model: result.model && redactText(result.model,latest), meta: {
               ...(fallbackFrom && {fallbackFrom:publicBackendId(fallbackFrom, latest, this.hasBackend)}),
-              presetId: preset?.id, durationMs, thinking, toolCalls, usage, error, finishReason },
+              presetId: preset?.id, isolated, durationMs, thinking, toolCalls, usage, error, finishReason },
           });
           limitSaved=!!limitReason;
           broadcast(run, { type: "assistant_message", message: reply });

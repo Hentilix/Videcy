@@ -247,6 +247,68 @@ const provider = await app.kernel.mountPlugin({
   },
 });
 assert.equal(provider.status, "loaded", provider.error);
+for (const delay of ["request", "response"]) {
+  const { id } = app.store.createSession({ title: "Delayed receipt", backendId: "local:harness", cwd: process.cwd() });
+  const append = (content: string) => app.store.appendMessage({ sessionId: id, role: "assistant", content });
+  const first = append("visible reply");
+  const releaseRead = Promise.withResolvers<void>();
+  const receipts: string[] = [];
+  let responseReady = false;
+  let delivered = false;
+  intercept = (url, init) => {
+    if (!url.endsWith(id + "/read") || init?.method !== "POST") return;
+    receipts.push(JSON.parse(String(init.body ?? "{}")).upToMessageId);
+    return (async () => {
+      if (delay === "request") await releaseRead.promise;
+      const res = await request(url, init);
+      responseReady = true;
+      if (delay === "response") await releaseRead.promise;
+      delivered = true;
+      return res;
+    })();
+  };
+  const reader = mount();
+  try {
+    await wait(() => receipts.length && document.querySelector(".msg-body")?.textContent === first.content, "pending read");
+    if (delay === "response") {
+      await wait(() => responseReady, "read processed before next reply");
+      assert.equal(app.store.getSession(id)?.unread, false);
+    }
+    const now = Date.now;
+    let second;
+    try {
+      if (delay === "response") Date.now = () => first.createdAt;
+      second = append("not yet visible");
+      if (delay === "response") app.store.updateSession(id, { title: "refreshed unread" });
+    } finally {
+      Date.now = now;
+    }
+    if (delay === "response") {
+      assert.equal(second.createdAt, first.createdAt);
+      assert.equal(app.store.getSession(id)?.updatedAt, first.createdAt);
+      app.kernel.emitEvent("settings:updated", { namespaces: ["sessions"], updatedAt: now() });
+      await wait(() => row(id).title === "refreshed unread", "new sidebar snapshot before stale response");
+      assert.ok(row(id).querySelector('[aria-label="未读"]'));
+    }
+    releaseRead.resolve();
+    await wait(() => delivered, "delayed receipt delivered");
+    await Bun.sleep(30);
+    assert.equal(app.store.getSession(id)?.unread, true);
+    assert.ok(row(id).querySelector('[aria-label="未读"]'));
+    assert.equal(all(".msg").length, 1);
+    assert.deepEqual(receipts, [first.id]);
+    row(id).click();
+    await wait(() => all(".msg").length === 2 && !app.store.getSession(id)?.unread &&
+      !row(id).querySelector('[aria-label="未读"]'), "second message displayed and acknowledged");
+    assert.deepEqual(receipts, [first.id, second.id]);
+  } finally {
+    releaseRead.resolve();
+    reader.unmount();
+    intercept = undefined;
+    app.store.deleteSession(id);
+  }
+  console.log("PASS · delayed read " + delay + " acknowledges only the displayed message");
+}
 const a = app.store.createSession({ title: "A", backendId: "local:harness", cwd: process.cwd() });
 app.store.appendMessage({ sessionId: a.id, role: "assistant", content: "A only" });
 const b = app.store.createSession({ title: "B", backendId: "local:harness", cwd: process.cwd() });
@@ -261,6 +323,30 @@ let root = mount();
 try {
   const scratchReady = () => document.querySelector(`.session-item.active[data-session-id="${scratch.id}"]`) && !area().disabled;
   await wait(scratchReady, "R18 bootstrap");
+  assert.equal(app.store.getSession(a.id)?.unread, true);
+  let receipts = 0;
+  let failHistory = true;
+  intercept = (url, init) => {
+    if (url.endsWith(a.id + "/read") && init?.method === "POST") receipts++;
+    if (failHistory && url.endsWith(a.id + "/messages"))
+      return Promise.resolve(Response.json({ error: "history unavailable" }, { status: 500 }));
+  };
+  try {
+    row(a.id).click();
+    await wait(() => document.querySelector(".history-retry") && document.querySelector(".chat-error")?.textContent?.includes("500"), "failed unread history");
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    assert.equal(receipts, 0);
+    assert.equal(app.store.getSession(a.id)?.unread, true);
+    failHistory = false;
+    buttons("重试")[0]!.click();
+    await wait(() => !area().disabled && get(".msg-body").textContent === "A only" && !app.store.getSession(a.id)?.unread, "read after successful retry");
+    assert.equal(receipts, 1);
+    row(scratch.id).click();
+    await wait(scratchReady, "return from unread history");
+  } finally {
+    intercept = undefined;
+  }
+  console.log("PASS · unread history survives HTTP 500 until successful visible retry");
   // Chromium 161 returns a promise here. React effects must never return that promise as cleanup.
   const originalScroll = window.HTMLElement.prototype.scrollIntoView;
   let sideScrolled = false;
@@ -2892,6 +2978,36 @@ try {
 
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
+    const indexed = settingsApp.store.createMemory({ title: "index", content: "test", scope: "global", pinned: false, tags: [] });
+    const digest = new Bun.CryptoHasher("sha256").update("index\ntest").digest("hex");
+    settingsApp.store.memoryEmbeddings.upsert(indexed.id, initial.memory.embeddingModel, digest, new Float32Array([1]));
+    for (const [name,item,plugin,loaded] of [
+      ["people","people","people-notes",'input[placeholder="搜索姓名、角色或渠道身份"]'],
+      ["imageGen","imageGen.defaultModel","image-gen",'select[name="aspectRatio"]'],
+      ["memory","memory.sleepEnabled","memory-maintenance",'input[name="sleepEnabled"]'],
+    ]) {
+      if(name!=="memory") assert.equal(document.querySelector('[data-settings-tab="'+name+'"]'),null);
+      await fill(search,item);
+      get('[data-setting-result="'+item+'"]').click();
+      const enable='[data-enable-plugin="'+plugin+'"]';
+      await wait(()=>document.querySelector(enable)&&saved(),"gate "+name);
+      singleDialog();
+      get(enable).click();
+      await wait(()=>saved()&&document.querySelector(".settings-body "+loaded),"enable "+name);
+      assert.ok(document.querySelector('.settings-nav-more [data-settings-tab="'+name+'"]'));
+      singleDialog();
+    }
+    const indexText = () => get(".settings-body").textContent!;
+    await wait(() => indexText().includes("索引 1 / 1 · 待重建 0"), "current index");
+    const embeddingField = 'input[name="embeddingModel"]';
+    await fill(embeddingField, "other-model");
+    get(embeddingField).dispatchEvent(new window.Event("focusout", { bubbles: true }));
+    await wait(() => saved() && indexText().includes("索引 0 / 1 · 待重建 1"), "stale model index");
+    get('[data-setting="memory.embeddingModel"] [data-action="reset-setting"]').click();
+    await wait(() => saved() && indexText().includes("索引 1 / 1 · 待重建 0"), "restored model index");
+    settingsApp.store.deleteMemory(indexed.id);
+    console.log("PASS · Phase 6A/B · optional plugin search gates, live tabs and controls");
+    await tab("general");
     for (const label of ["Git","网络搜索","插件"]) {
       await fill(search,label);
       await wait(()=>get<HTMLDetailsElement>(".settings-nav-more").open&&document.querySelector("[data-setting-result]"),label);
@@ -3002,6 +3118,7 @@ try {
       defaultBackendId: "api:openai",
       confirmSessionDelete: true,
       language:"zh-CN",translateTargetLanguage:"auto",autoResumeRateLimit:false,
+      recapOnReturn:false,recapAwayMinutes:30,
     });
     key(modal, "Escape");
     await wait(() => !document.querySelector(modal), "close settings");

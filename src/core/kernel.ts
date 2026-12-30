@@ -117,7 +117,7 @@ function normalizePluginRoute(pluginName: string, route: PluginRoute): Registere
     pluginName,
     method,
     path: normalizedPath,
-    fullPath: `/api/ext/${pluginName === "user:local-skills" || pluginName === "user:mcp-client" ? pluginName.slice(5) : pluginName}${normalizedPath}`,
+    fullPath: `/api/ext/${["user:local-skills","user:mcp-client","user:people-notes","user:image-gen","user:memory-maintenance"].includes(pluginName) ? pluginName.slice(5) : pluginName}${normalizedPath}`,
     handler: route.handler,
   };
 }
@@ -208,7 +208,7 @@ export class PluginScope {
 }
 
 export function isMutatingTool(name: string) {
-  return name.startsWith("mcp__") || ["workspace_hashline_edit","workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
+  return name.startsWith("mcp__") || ["people_save","image_generate","workspace_hashline_edit","workspace_write_file","workspace_run_command","plugin_forge_install","lead_spawn","lead_send"].includes(name);
 }
 
 export function isHighRiskToolCall(name: string, args: unknown) {
@@ -529,7 +529,7 @@ export class VidecyKernel implements KernelView {
       for (const write of stage.writes) write();
       this.scopes.set(name, scope);
       const status: PluginStatus = {
-        name, filePath, description, dependencies, configSchema:plugin.configSchema, status: "loaded",
+        name, filePath, description, dependencies, defaultDisabled: plugin.defaultDisabled, configSchema:plugin.configSchema, status: "loaded",
         loadedAt: Date.now(), disposablesCount: scope.size,
       };
       this.pluginStatuses.set(name, structuredClone(status));
@@ -544,13 +544,13 @@ export class VidecyKernel implements KernelView {
   }
 
   async markPluginDisabled(
-    name: string, filePath?: string, description?: string, dependencies?: string[], error?: string,
+    name: string, filePath?: string, description?: string, dependencies?: string[], error?: string, defaultDisabled?: boolean,
   ): Promise<PluginStatus> {
     await this.unmountPlugin(name);
     const status: PluginStatus = {
       name, filePath, description,
       dependencies: validDependencies(dependencies) ? dependencies : undefined,
-      status: "disabled", error, loadedAt: Date.now(), disposablesCount: 0,
+      status: "disabled", defaultDisabled, error, loadedAt: Date.now(), disposablesCount: 0,
     };
     this.pluginStatuses.set(name, structuredClone(status));
     this.emitEvent("plugin:disabled", { name, filePath });

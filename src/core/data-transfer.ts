@@ -66,7 +66,7 @@ const providerWarning = "已跳过标识符含密钥的自定义后端及其引�
 const modelWarning = "已跳过含密钥的模型规格";
 const omittedBackendWarning = "defaultBackendId 回退值含密钥，已省略相关后端引用，恢复时沿用本机配置";
 const omittedThemeWarning = "默认主题标识符含密钥，已省略相关主题选择，恢复时沿用本机配置";
-const localOnly = ["data", "desktop", "system", "network", "security", "projects", "agents", "voice"];
+const localOnly = ["imageGen", "data", "desktop", "system", "network", "security", "projects", "agents", "voice"];
 type Obj = Record<string, unknown>;
 type Transfer = {
   store: SessionStore;
@@ -113,7 +113,7 @@ const metaFields = new Map([
 ]);
 const settingReferences = new Set([
   "defaultBackendId", "codingAgentBackendId", "lightPreset", "darkPreset", "newChatModel", "fallbackModels",
-  "skillModel", "autoCompactSummaryModel", "toolModel", "visionFallbackModel",
+  "memoryToolModel", "skillModel", "autoCompactSummaryModel", "toolModel", "visionFallbackModel",
 ]);
 const sessionLinks = new Set(["session.id", "messages.id", "messages.sessionId", "branch.parentId", "branch.messageId",
   "compaction.coveredUntilMessageId", "compaction.excludedMessageIds"]);
@@ -236,6 +236,7 @@ export function exportBackup(ctx: Transfer, body: Obj, sync = false) {
   if (!portable(settings.getAgents().codingAgentBackendId)) snapshot.agents.codingAgentBackendId = "";
   for (const key of ["newChatModel", "skillModel", "autoCompactSummaryModel"] as const)
     if (!portableModel(chat[key])) snapshot.chat[key] = "";
+  if (!portableModel(snapshot.memory.memoryToolModel)) snapshot.memory.memoryToolModel = "";
   snapshot.chat.fallbackModels = chat.fallbackModels.filter(portableModel);
   for (const key of ["toolModel", "visionFallbackModel"] as const)
     if (!portableModel(models[key])) snapshot.models[key] = "";

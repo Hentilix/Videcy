@@ -4,6 +4,8 @@ import { createLazy, LazyPanelBoundary } from "./LazyPanel";
 const LazySettingsShell = createLazy(async () => ({ default: (await import("./settings/SettingsShell")).SettingsShell }));
 
 export interface SettingsModalProps {
+  plugins: import("../core/types").PluginStatus[];
+  refreshPlugins:()=>Promise<void>;
   initialTab?:import("../core/settings-schema").SettingsTab;
   refreshGroups:()=>void;
   activeSessionId?: string | null;

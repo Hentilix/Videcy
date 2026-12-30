@@ -34,12 +34,14 @@ import { toSafeError, VidecyKernel } from "../core/kernel";
 import { BUILTIN_PLUGIN_FILES,PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore } from "../core/store";
+import { validateOutboundEndpointUrl } from "../core/web-guard";
 import { createDeltaRedactor, omitImageData, redactText } from "../core/redaction";
 import { createOrchestrationServices, OrchestrationError } from "../core/orchestration";
 import type { BoardCardInput, BoardCardListFilter, LeadService, SpawnWorkerInput, SessionRecord } from "../core/types";
 import { RunManager, redactQueue } from "../core/run-manager";
 
 export interface VidecyAppOptions {
+  ownPort?: number;
   cwd: string;
   pluginsDir: string;
   dbPath: string;
@@ -500,6 +502,18 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         },
       });
       ctx.provideService<RuntimeService>("runtime", {
+        guardedFetch, ownPort:options.ownPort ?? Number(process.env.PORT || process.env.VIDECY_PORT || 3840), validateOutboundEndpointUrl,
+        redactData: publicData,
+        redact: text => redactText(text,getRedactionValues()),
+        store: {
+          memoryArchives: store.memoryArchives, memoryEmbeddings: store.memoryEmbeddings,
+          people: store.people,
+          listMessages: store.listMessages.bind(store),
+          kv: {
+            get: key => store.getSetting("plugin-private:" + key),
+            set: (key,value) => store.setSetting("plugin-private:" + key,value),
+          },
+        },
         commandSavings:{
           record:entry=>store.recordSaving({...entry,commandPrefix:redactText(entry.commandPrefix,getRedactionValues()).slice(0,80)}),
           stats:limit=>{
@@ -509,7 +523,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             return result;
           },clear:()=>store.clearSavings()
         },
-        settings:{getSystem:()=>settings.getSystem(),getNetwork:()=>settings.getNetwork(),getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
+        settings:{getImageGen:()=>settings.getImageGen(),getGeneral:()=>settings.getGeneral(),getSkills:()=>settings.getSkills(),getSystem:()=>settings.getSystem(),getNetwork:()=>settings.getNetwork(),getTools:()=>settings.getTools(),getChat:()=>settings.getChat(),getMemory:()=>settings.getMemory(),getModels:()=>settings.getModels(),getGit:()=>settings.getGit(),getWebSearch:()=>settings.getWebSearch()},
         allowsMcp:name=>runManager.allowsMcp(name),
         runUtilityTurn,createSession:input=>store.createSession(input),
         get cwd() {
@@ -1306,7 +1320,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       return json({ ok: true, path, spawned });
     }
 
-    const setting = pathname.match(/^\/api\/settings\/(network|system|data|updates|desktop|custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
+    const setting = pathname.match(/^\/api\/settings\/(network|system|data|updates|desktop|custom-themes|keybindings|voice|tools|themes|agents|git|projects|webSearch|general|chat|models|memory|imageGen|skills|ui|security|reset|providers|prompts|secrets)(?:\/([^/]+))?$/);
     if (setting && ["PUT", "POST", "DELETE"].includes(method)) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
@@ -1321,7 +1335,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if(section==="secrets" && id==="migrate" && method==="POST")
           return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
-        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory"].includes(section)) {
+        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","imageGen"].includes(section)) {
           const result=settings.updateNamespace(section,body,hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
@@ -1540,7 +1554,25 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }));
     }
 
+    const returnAction = pathname.match(/^\/api\/sessions\/([^/]+)\/(read|recap)$/);
+    if (method === "POST" && returnAction) {
+      const id = decodeURIComponent(returnAction[1]);
+      const session = store.getSession(id);
+      if (!session) return json({error:"Session not found"},404);
+      if (returnAction[2] === "read") {
+        const body = await readObjectBody(req);
+        if (body?.upToCreatedAt === 0 && body.upToMessageId === undefined) return json({session:publicSession(session)});
+        const updated = typeof body?.upToMessageId === "string" && store.markSessionRead(id, body.upToMessageId);
+        return updated ? json({session:publicSession(updated)}) : json({error:"无效的已读消息"},400);
+      }
+      if (!settings.getGeneral().recapOnReturn) return json({enabled:false,recap:null});
+      const values = getRedactionValues();
+      const recap = store.listMessages(id,8).filter(m=>m.role!=="system").slice(-4)
+        .map(m => (m.role==="user"?"任务":"进展")+" · "+redactMessage(m,values,hasBackend).content.slice(0,240)).join("\n");
+      return json({enabled:true,recap:recap || null});
+    }
     if (method === "GET" && pathname === "/api/sessions") {
+      const includeChildren = settings.getUi().showLeadChildrenInUnread;
       const archived = url.searchParams.get("archived") ?? "active";
       if (archived !== "active" && archived !== "archived" && archived !== "all") {
         return json({error: "Invalid archived filter"}, 400);
@@ -1550,7 +1582,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const rawFavorite = url.searchParams.get("favorite");
       const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
       const values = getRedactionValues();
-      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(s,values)),
+      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).map(s=>publicSession(!includeChildren && (s.parentSessionId || s.workerRole) ? {...s,unread:false} : s,values)),
         groups: store.listGroups(archived).map(group=>redactText(group,values))});
     }
 

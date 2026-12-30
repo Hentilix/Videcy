@@ -72,6 +72,7 @@ export interface ImageAttachment extends ImageAttachmentMeta {
 }
 
 export interface MessageTraceMeta {
+  isolated?: boolean;
   attachments?: ImageAttachment[];
   thinking?: string;
   toolCalls?: ToolCallTrace[];
@@ -245,6 +246,10 @@ export interface SessionUpdatePatch {
 }
 
 export interface SessionRecord {
+  lastMessageId?: string;
+  lastReadAt?: number;
+  channelSource?: string;
+  unread?: boolean;
   reasoningEffort?: ReasoningEffort;
   keepWorking?: boolean;
   parentSessionId?: string;
@@ -495,6 +500,7 @@ export interface ToolMetadata {
 export type Disposable = () => void | Promise<void>;
 
 export interface PluginStatus {
+  defaultDisabled?: boolean;
   protected?: boolean;
   configSchema?: PluginConfigFieldSchema[];
   name: string;
@@ -578,12 +584,24 @@ export interface CommandCompactorService {
   };
 }
 export interface RuntimeService {
+  guardedFetch: import("./network").GuardedFetch;
+  ownPort?: number;
+  validateOutboundEndpointUrl: typeof import("./web-guard").validateOutboundEndpointUrl;
+  redact(text: string): string;
+  redactData<T>(value:T):T;
+  store: {
+    memoryArchives: import("./store").SessionStore["memoryArchives"];
+    memoryEmbeddings: import("./store").SessionStore["memoryEmbeddings"];
+    people: import("./store").SessionStore["people"];
+    listMessages: import("./store").SessionStore["listMessages"];
+    kv: {get<T>(key:string):T|null; set(key:string,value:unknown):void};
+  };
  commandSavings:{record(entry:Omit<CommandSavingRecord,"id"|"createdAt">):CommandSavingRecord;stats(limit?:number):Omit<CommandSavingsStats,"enabled">;clear():number};
 
   allowsMcp?(name: string): boolean;
   readonly settings?: Pick<
     import("./settings").SettingsManager,
-    "getNetwork" | "getSystem" | "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
+    "getGeneral" | "getSkills" | "getImageGen" | "getNetwork" | "getSystem" | "getTools" | "getChat" | "getMemory" | "getModels" | "getGit" | "getWebSearch"
   >;
   runUtilityTurn?(
     spec: string,
@@ -665,6 +683,7 @@ export interface PluginContext {
 }
 
 export interface VidecyPlugin {
+  defaultDisabled?: boolean;
   configSchema?: PluginConfigFieldSchema[];
   name: string;
   description?: string;
@@ -838,7 +857,19 @@ export interface VoiceSettings {
 }
 
 
-export type SettingsNamespace =
+export interface PersonNote {
+  id: string;
+  name: string;
+  aliases: string[];
+  role: string;
+  notes: string;
+  identities: Record<string,string>;
+  tags: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+export interface SkillsSettings { extractionEnabled: boolean; minToolCalls: number; autoSave: boolean }
+export type SettingsNamespace = "imageGen" | "skills" |
   "general" | "chat" | "ui" | "security" | "models" | "memory" | "agents" | "projects" | "git" | "webSearch" | "tools" | "keybindings" | "themes" | "voice" | "network" | "data" | "system" | "desktop" | "updates";
 
 export type ProxyType = "direct" | "system" | "http" | "https";
@@ -1022,7 +1053,42 @@ export interface ModelsSettings {
   visionFallbackModel: string;
 }
 
+export interface MemoryEnhancerService {
+  rewriteQuery(query:string,session:SessionRecord,signal:AbortSignal):Promise<string>;
+  scoreVectors(query:string,memories:readonly MemoryRecord[],signal:AbortSignal):Promise<Map<string,number>>;
+}
+export interface ImageEndpoint {
+  id:string;
+  protocol:"openai"|"gemini";
+  model:string;
+  baseUrl:string;
+  apiKeySecret:string;
+  allowLocalEndpoint:boolean;
+}
+export interface ImageGenSettings {
+  defaultModel:string;
+  aspectRatio:string;
+  customEndpoints:ImageEndpoint[];
+}
 export interface MemorySettings {
+  similarityThreshold: number;
+  queryRewriting: boolean;
+  autoSummarize: boolean;
+  memoryToolModel: string;
+  embeddingEnabled: boolean;
+  embeddingBaseUrl: string;
+  embeddingModel: string;
+  embeddingApiKeySecret: string;
+  embeddingAllowLocalEndpoint: boolean;
+  sleepEnabled: boolean;
+  sleepTime: string;
+  sleepCrossChannelDedup: boolean;
+  sleepTempRetentionDays: number;
+  sleepArchiveRetentionDays: number;
+  sleepMergeThreshold: number;
+  sleepModelMergeEnabled: boolean;
+  sleepModelMergeMinScore: number;
+  sleepBatchSize: number;
   source: string; // MEM-02: "builtin" | `mcp:${string}`, default "builtin"
   enabled: boolean;
   autoRetrieve: boolean;
@@ -1032,6 +1098,8 @@ export interface MemorySettings {
 
 
 export interface GeneralSettings {
+  recapOnReturn: boolean;
+  recapAwayMinutes: number;
   language: UiLanguage;                            translateTargetLanguage: TranslateTargetLanguage;// GEN-02, default "auto"
   autoResumeRateLimit: boolean;                    // GEN-14, default false
   defaultBackendId: string;
@@ -1042,6 +1110,7 @@ export interface GeneralSettings {
 }
 
 export interface ChatSettings {
+  infographicEnabled: boolean;
   historyRetentionDays: number;
   maxTurnMinutes: number;                  maxTurnCostUsd: number;                  singleDollarMath: boolean;               quickReplySuggestions: boolean;          selectionActions: SelectionActionItem[]; // CHAT-21, 0..12 items, default 3 Builtins (explain/translate/summarize)
   imageOffloadAt: number;                  autoArchiveInactiveDays: number;         soundEffectsEnabled: boolean;            soundPreset: SoundPreset;                soundVolume: number;                     // CHAT-45, finite 0..1, default 0.3
@@ -1076,6 +1145,7 @@ export interface ChatSettings {
 }
 
 export interface UiSettings {
+  showLeadChildrenInUnread: boolean;
   visibleFeatures: VisibleFeaturesConfig;  fontFamily: string;                      codeFontFamily: string;                  replyStyle: ReplyStyle;                  strongColor: string;                     showEditDiffPreview: boolean;            sidebarMode: SidebarMode;                sidebarWidth: number;                    projectRecentLimit: number;              projectThreadSort: ProjectThreadSort;    foldLeadThreads: boolean;                showLineNumbers: boolean;                wordWrap: boolean;                       terminalFontFamily: string;              terminalFontSize: number;                confirmStopRunningTerminal: boolean;     // UI-29, default false（保持 workbench-verify:L2204 立即停止兼容）
   chatWidth: ChatWidthMode;
   toolCardDefaultExpand: ToolCardExpandMode;
@@ -1259,6 +1329,8 @@ export interface SecretsService {
 }
 
 export interface PublicSettingsSnapshot {
+  imageGen: ImageGenSettings;
+  skills: SkillsSettings;
   secretStorage: SecretStorageStatus;
   network: NetworkSettings;
   data: DataSettings;

@@ -1,5 +1,8 @@
 import { Fragment, memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import {createLazy,LazyPanelBoundary} from "./LazyPanel";
+const Graphic = createLazy(()=>import("./InfographicBlock"));
+
 export function sanitizeLinkUrl(raw: string): string | null {
   try {
     const url = new URL(raw);
@@ -173,7 +176,7 @@ function diffClass(line: string) {
   if (line.startsWith("-")) return "diff-del";
 }
 
-type CodeOptions={showLineNumbers?:boolean;wordWrap?:boolean}
+type CodeOptions={infographicEnabled?:boolean;showLineNumbers?:boolean;wordWrap?:boolean}
 export function CodeBlock({language, text,showLineNumbers,wordWrap}: {language: string; text: string}&CodeOptions) {
   const [copyLabel, setCopyLabel] = useState("复制");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -215,7 +218,13 @@ export function CodeBlock({language, text,showLineNumbers,wordWrap}: {language: 
 export const Markdown = memo(function Markdown({text,enabled=true,singleDollarMath,...options}: {text: string; enabled?:boolean;singleDollarMath?:boolean}&CodeOptions) {
   if (!enabled) return <div className="markdown-plain" data-markdown="off">{text}</div>;
   return <>{parseMarkdownBlocks(text).map((block, i) => {
-    if (block.type === "code") return <CodeBlock key={i} {...block} {...options} />;
+    if (block.type === "code") {
+      const code = <CodeBlock key={i} {...block} {...options} />;
+      if (!options.infographicEnabled || !["svg","infographic"].includes(block.language)) return code;
+      return <LazyPanelBoundary variant="pane" key={i} label="加载信息图" onRetry={Graphic.reset}>
+        <Graphic.Component {...block}>{code}</Graphic.Component>
+      </LazyPanelBoundary>;
+    }
     if (block.type === "table") {
       const renderCells = (cells: string[], Cell: "th" | "td") => cells.map((cell, j) => {
         const align = block.alignments[j];

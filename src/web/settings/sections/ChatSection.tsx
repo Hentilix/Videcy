@@ -68,6 +68,7 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
       </SettingGroup>
       <SettingGroup title="显示与交互">
         <SettingToggle id="chat.enableMarkdown" />
+        <SettingToggle id="chat.infographicEnabled" />
         <SettingToggle id="chat.showTokenUsage" />
         <SettingToggle id="chat.autoCollapseReasoning" />
         <SettingSelect id="chat.followUpBehavior" options={{ queue: "加入队列", steer: "立即插队" }} />
