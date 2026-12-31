@@ -4,7 +4,7 @@ import {backupLimit,exportBackup,importBackup,syncBackup,diagnostics,checkUpdate
 import {proxyVoiceTts,proxyVoiceTranscribe} from "../core/voice-proxy";
 import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
-import {parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
+import {SETTINGS_DEFAULTS,parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
 import {parseSshBackendId,validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
@@ -1426,7 +1426,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if(section==="secrets" && id==="migrate" && method==="POST")
           return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
-        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","channels","personalAgent","imageGen"].includes(section)) {
+        if (method === "PUT" && !id && Object.hasOwn(SETTINGS_DEFAULTS, section)) {
           const result=settings.updateNamespace(section,body,["general","chat","models","memory"].includes(section)?globalBackend:hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();

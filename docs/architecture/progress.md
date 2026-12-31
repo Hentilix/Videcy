@@ -24,4 +24,13 @@
 
 ## Completed Batches
 
-_(Batches will be logged here as they are verified and committed.)_
+### Batch 1 (`23cefd2`) — Built-in Plugin Manifest Authority & Exact-Set Release Checks (`GOV-01`, `GOV-03`)
+- **Authoritative location**: `src/core/plugin-host.ts` (`BUILTIN_PLUGIN_FILES`, `isBuiltinPluginFile`), exposed to plugins via `PluginHostService` (`core:plugin-host`).
+- **Removed duplication**: Deleted hardcoded `PROTECTED_BUILTIN_FILES` from `plugins/plugin-forge.ts`; unified `GET /api/plugins` and `PUT`/`DELETE /api/plugins/file/:filename` on `isBuiltinPluginFile`; upgraded `scripts/package-windows.ts:checkContents` from count-only to exact set equality against `BUILTIN_PLUGIN_FILES` (rejecting equal-count swaps, missing, extra, non-`.ts`, and nested paths).
+- **Docs synced**: `README.md` and `desktop/README.md` updated to 23 built-in plugins (`remote-hosts.ts` added), 29 `/api/health` `pluginsCount` (6 `core:*` + 23 files), and 29 settings pages (主导航 14 含远程主机).
+- **Independent review**: Read-only `research` subagent reviewed full diff; both P2 notes (`startsWith("plugins/")` in `checkContents` and backslash normalization in `isBuiltinPluginFile`) addressed and re-verified.
+- **Verified**: `tests/package-windows.test.ts`, `tests/plugins-settings.test.ts`, `tests/plugin-forge.test.ts`, `tests/core-boundaries.test.ts` (16/16 pass) + `bun run typecheck` (0 errors).
+
+### Batch 2 (pending commit) — Settings Namespace Authority & Fallback Isolation (`GOV-02`)
+- **Authoritative location**: `SETTINGS_DEFAULTS` in `src/core/settings-schema.ts`.
+- **Removed duplication & mutation hazard**: Replaced 23-item hardcoded namespace list in `src/server/app.ts` (`PUT /api/settings/:section`) with `Object.hasOwn(SETTINGS_DEFAULTS, section)`; cloned fallback defaults via `structuredClone` in `SettingsManager` (`getModels`, `getPersonalAgent`, `getChannels`, `getImageGen`, `getSkills`, `getMemory`); removed duplicate `memory` secret scan in `updateNamespace`.
