@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
-import type { SessionRecord, SessionRunSnapshot, SessionUpdatePatch } from "../core/types";
+import type { RemoteHostRecord, SessionRecord, SessionRunSnapshot, SessionUpdatePatch } from "../core/types";
 import { Icon, type IconName } from "./icons";
 
 export const pathBasename = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop();
-export const projectName = (s: SessionRecord) => s.groupName?.trim() || pathBasename(s.cwd) || "对话";
+export const projectName = (s: SessionRecord) => s.groupName?.trim() || pathBasename(s.remoteCwd || s.cwd) || "对话";
 const VISIBLE_LIMIT = 4;
 function relativeTime(time: number, now: number) {
   const minutes = Math.floor((now - time) / 60000);
@@ -29,6 +29,12 @@ type Props = {
   reading: string | null;
   online: boolean;
   hostname: string;
+  remoteHosts: RemoteHostRecord[];
+  selectedRemoteHostId?: string;
+  remoteCwdDraft: string;
+  setRemoteCwd: (value:string) => void;
+  selectHost: (host?:RemoteHostRecord) => void;
+  manageHosts: () => void;
   select: (id: string) => void;
   create: (project?: SessionRecord) => void;
   patch: (id: string, p: SessionUpdatePatch) => void;
@@ -46,6 +52,9 @@ type Props = {
 };
 export function Sidebar(p: Props) {
   const [more, setMore] = useState<Record<string, boolean>>({});
+  const selectedHost = p.remoteHosts.find(h=>h.id===p.selectedRemoteHostId);
+  const deviceName = selectedHost?.name ?? p.hostname;
+  function closeDevices() { document.getElementById("device-info")?.hidePopover?.(); }
   const simple = p.ui.sidebarMode === "simple";
   const limit = simple ? 0 : p.ui.projectRecentLimit;
   const [onlyUnread,filterUnread]=useState(false);
@@ -139,6 +148,7 @@ export function Sidebar(p: Props) {
           {s.title}
         </span>
         {isUnread(s) && <small aria-label="未读">●</small>}
+        {s.remoteHostId && <small className="session-remote-tag">{p.remoteHosts.find(h=>h.id===s.remoteHostId)?.name ?? "远程"}</small>}
         {s.workerRole && <small className="session-worker-tag">{s.workerRole}</small>}
         {!!run?.queue.length && <span className="session-queue-badge">+{run.queue.length}</span>}
         <time>{relativeTime(s.updatedAt, now)}</time>
@@ -228,13 +238,23 @@ export function Sidebar(p: Props) {
       </div>
       <button className="device" popoverTarget="device-info">
         <Icon name="device" />
-        本机 · <span title={p.hostname}>{p.hostname}</span>
-        <i className={p.online ? "online" : ""} />
+        {selectedHost ? "远程" : "本机"} · <span title={deviceName}>{deviceName}</span>
+        <i className={(selectedHost ? selectedHost.status==="online" : p.online) ? "online" : ""} />
         <Icon name="down" />
       </button>
       <div id="device-info" className="floating-menu" popover="auto">
-        <strong>本机 · {p.online ? "在线" : "未连接"}</strong>
-        <p>{p.hostname}</p>单机模式，暂未接入远程设备{p.widgets}
+        <button aria-pressed={!selectedHost} onClick={()=>{p.selectHost();closeDevices()}}>
+          <i className="remote-host-dot" data-status={p.online?"online":"offline"}/>本机 · {p.hostname}
+        </button>
+        {p.remoteHosts.map(host=><button key={host.id} aria-pressed={host.id===selectedHost?.id} onClick={()=>p.selectHost(host)}>
+          <i className="remote-host-dot" data-status={host.status}/>{host.name}
+        </button>)}
+        {selectedHost && <>
+          <input aria-label="远程工作目录" value={p.remoteCwdDraft} onChange={e=>p.setRemoteCwd(e.target.value)}/>
+          <button disabled={p.busy} onClick={()=>{closeDevices();p.create()}}>在此主机新建会话</button>
+        </>}
+        <button onClick={()=>{closeDevices();p.manageHosts()}}>管理远程主机…</button>
+        {p.widgets}
       </div>
       {(onlyUnread||unread.length>0)&&<button className="btn btn-ghost" aria-pressed={onlyUnread} onClick={()=>filterUnread(!onlyUnread)}>
         {onlyUnread?"返回全部":"未读"} · {unread.length}
@@ -245,7 +265,7 @@ export function Sidebar(p: Props) {
           <section key={name}>
             {!simple&&<div className="group-heading">
               <button
-                title={roots[0].cwd}
+                title={roots[0].remoteCwd ?? roots[0].cwd}
                 aria-expanded={collapsed[name] !== true}
                 onClick={() => setCollapsed((prev) => ({ ...prev, [name]: prev[name] !== true }))}
               >

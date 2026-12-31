@@ -2420,7 +2420,7 @@ try {
 }
 
 // Keep all Studio writes and lifecycle changes in an isolated, real app.
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 const pluginDir = await mkdtemp(resolve(tmpdir(), "videcy-studio-"));
 await Bun.write(resolve(pluginDir, "probe.ts"), `export default {
@@ -2843,6 +2843,184 @@ try {
   }
 }
 
+// Remote sessions must never dispatch panel requests to the local runner or Git routes.
+{
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-remote-ui-"));
+  const sshBin = resolve(dir, "ssh");
+  await Bun.write(sshBin, "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexport HOME=\"$(dirname \"$0\")/$2\"\nprintf '%s\\n' \"$3\" | /bin/sh\n");
+  await chmod(sshBin, 0o700);
+  await mkdir(resolve(dir,"dev"));
+  await mkdir(resolve(dir,"next"));
+  await Bun.write(resolve(dir, "dev/remote.txt"), "remote-only-content");
+  await Bun.write(resolve(dir, "dev/late.txt"), "stale-host-content");
+  await Bun.write(resolve(dir, "next/updated.txt"), "updated-host-content");
+  const server = await createVidecyApp({cwd: process.cwd(), pluginsDir: resolve("plugins"),dbPath:":memory:",watchPlugins:false});
+  const {createRemoteHostsPlugin}=await import("../plugins/remote-hosts");
+  await server.kernel.mountPlugin(createRemoteHostsPlugin({sshBin}));
+  const host=server.store.remoteHosts.create({name:"UI cloud",host:"dev",defaultCwd:"~"});
+  server.store.createSession({cwd:process.cwd(),backendId:"local:harness"});
+  const local:string[]=[];
+  const reads:AbortSignal[]=[];
+  const releaseFile=Promise.withResolvers<void>();
+  let lateFile:AbortSignal | undefined;
+  let failHostList=false;
+  intercept=async(url,init)=>{
+    if(failHostList && url==="/api/ext/remote-hosts/hosts" && (init?.method??"GET")==="GET")
+      return Response.json({error:"host list unavailable"},{status:503});
+    if (url.startsWith("/api/ext/remote-hosts/tree?") && init?.signal) reads.push(init.signal);
+    if(url.startsWith("/api/ext/workspace-"))local.push(url);
+    const response=await server.fetch(new Request("http://localhost"+url,init));
+    if(url.startsWith("/api/ext/remote-hosts/file?") && url.includes("path=late.txt")){
+      assert.equal(response.status,200);
+      lateFile=init?.signal ?? undefined;
+      await releaseFile.promise;
+    }
+    return response;
+  };
+  const root=mount();
+  try {
+    await wait(()=>buttons("UI cloud").length && !area().disabled,"remote selector");
+    buttons("UI cloud")[0].click();
+    await wait(()=>buttons("在此主机新建会话").length,"remote session button");
+    buttons("在此主机新建会话")[0].click();
+    await wait(()=>document.querySelector(".session-remote-tag") && !area().disabled,"remote session");
+    const session=server.store.listSessions({remoteHostId:host.id})[0];
+    assert.equal(session.remoteCwd,"~");
+    assert.ok(get(".breadcrumb").textContent?.includes(host.name));
+    get(".artifacts-toggle").click();
+    await wait(()=>document.querySelector('.artifact-file-btn[data-file-path="remote.txt"]'),"remote file tree");
+    assert.equal(document.querySelector('[data-action="search-in-project"]'),null);
+    get('.artifact-file-btn[data-file-path="remote.txt"]').click();
+    await wait(()=>document.querySelector(".artifact-preview")?.textContent?.includes("remote-only-content"),"remote file");
+    await send("read @remote.txt");
+    assert.ok(runs.at(-1)?.prompt.includes("remote-only-content"));
+    const firstReads=reads.slice();
+    assert.ok(firstReads.length>=2,"panel and @file tree requests are cancellable");
+    get('.artifact-file-btn[data-file-path="late.txt"]').click();
+    await wait(()=>lateFile,"hold the old host's file response");
+    assert.equal(lateFile?.aborted,false);
+    const manage=async()=>{
+      buttons("管理远程主机…")[0].click();
+      await wait(()=>document.querySelector(".settings-body .row-title-btn"),"host list");
+    };
+    const fill=(selector:string,value:string)=>{
+      const field=get<HTMLInputElement>(selector);
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value")!.set!.call(field,value);
+      field.dispatchEvent(new window.Event("input",{bubbles:true}));
+    };
+    await manage();
+    get(".settings-body .row-title-btn").click();
+    await wait(()=>document.querySelector('.settings-body input[name="host"]'),"edit SSH host");
+    fill('.settings-body input[name="host"]',"next");
+    fill('.settings-body input[name="name"]',"Updated cloud");
+    await Bun.sleep(10);
+    failHostList=true;
+    get('[data-action="save-remote-host"]').click();
+    await wait(()=>server.store.remoteHosts.get(host.id)?.host==="next" &&
+      document.querySelector(".settings-body [role=alert]")?.textContent?.includes("host list unavailable"),"PUT succeeds but host list returns 503");
+    releaseFile.resolve();
+    assert.ok(lateFile?.aborted,"PUT invalidates the old file request even if GET fails");
+    get('[aria-label="关闭设置"]').click();
+    await wait(()=>document.querySelector('.artifact-file-btn[data-file-path="updated.txt"]'),"reload tree after host edit");
+    assert.ok(get(".breadcrumb").textContent?.includes("Updated cloud"),"PUT response updates host metadata");
+    failHostList=false;
+    assert.equal(document.querySelector(".artifact-preview"),null);
+    assert.equal(document.querySelector('[data-file-path="remote.txt"]'),null);
+    assert.ok(firstReads.every(signal=>signal.aborted),"old connection reads cancelled");
+    await type("read @upd");
+    await wait(()=>document.querySelector('[data-mention-path="updated.txt"]'),"invalidate @file cache after host edit");
+    await send("read @updated.txt");
+    assert.ok(runs.at(-1)?.prompt.includes("updated-host-content"));
+    console.log("PASS · host PUT cancels stale preview and reloads Files and @file despite a 503 list refresh");
+    get('[data-artifact-tab="changes"]').click();
+    await wait(()=>document.querySelector(".artifact-panel .artifact-empty")?.textContent?.includes("Git"),"remote changes");
+    for(const mode of ["commit","terminal","preview"]) {
+      get('[data-artifact-tab="'+mode+'"]').click();
+      await wait(()=>document.querySelector('[data-artifact-tab="'+mode+'"][aria-selected="true"]') && get(".artifact-panel").textContent?.includes("P1-B"),mode);
+    }
+    const cwdInput='#device-info input[aria-label="远程工作目录"]';
+    const changeDefault=async(cwd:string)=>{
+      await manage();
+      get(".settings-body .row-title-btn").click();
+      const field='.settings-body input[name="defaultCwd"]';
+      await wait(()=>document.querySelector(field),"edit default directory");
+      fill(field,cwd);
+      await Bun.sleep(10);
+      get('[data-action="save-remote-host"]').click();
+      await wait(()=>document.querySelector(".settings-body .row-title-btn")?.closest(".setting-row")?.textContent?.includes(cwd),"updated directory in host list");
+      get('[aria-label="关闭设置"]').click();
+      await wait(()=>!document.querySelector(".settings-modal") && !buttons("在此主机新建会话")[0].disabled,"close directory settings");
+    };
+    const createAt=async(expected:string)=>{
+      const previous=get(".session-item.active").getAttribute("data-session-id");
+      buttons("在此主机新建会话")[0].click();
+      await wait(()=>document.querySelector(`.session-item.active:not([data-session-id="${previous}"])`) && !area().disabled,"new remote session");
+      const created=server.store.getSession(get(".session-item.active").getAttribute("data-session-id")!);
+      assert.equal(created?.remoteHostId,host.id);
+      assert.equal(created.remoteCwd,expected);
+    };
+    const originalPanel=get(".artifact-panel");
+    await changeDefault("~/project");
+    assert.notEqual(get(".artifact-panel"),originalPanel,"PUT advances workspace version even with the same SSH address and session path");
+    await createAt("~/project");
+    assert.equal(get<HTMLInputElement>(cwdInput).value,"~/project");
+    assert.equal(server.store.getSession(session.id)?.remoteCwd,"~");
+    fill(cwdInput,"~/custom");
+    await changeDefault("~/other");
+    assert.equal(get<HTMLInputElement>(cwdInput).value,"~/custom");
+    await createAt("~/custom");
+    get("#device-info button").click();
+    await wait(()=>!document.querySelector(cwdInput),"select local device");
+    buttons("Updated cloud")[0].click();
+    await wait(()=>document.querySelector<HTMLInputElement>(cwdInput)?.value==="~/other","reset override on device switch");
+    row(session.id).click();
+    await wait(()=>row(session.id).classList.contains("active") && !area().disabled,"restore original remote session");
+    console.log("PASS · new sessions follow edited host defaults, preserve manual directories and reset on device switch");
+    const rerun=()=>document.dispatchEvent(new window.KeyboardEvent("keydown",{key:"R",ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+    rerun();
+    await manage();
+    get('[data-action="delete-remote-host"]').click();
+    await wait(()=>document.querySelector(".inline-confirm"),"remove host");
+    get('.inline-confirm [data-action="confirm-reset"]').click();
+    await wait(()=>!document.querySelector(".session-remote-tag") && !server.store.getSession(session.id)?.remoteHostId,"remote to local");
+    get('[aria-label="关闭设置"]').click();
+    await wait(()=>!document.querySelector(".settings-modal"),"close host manager");
+    assert.deepEqual(local,[]);
+    assert.equal(get('[data-artifact-tab="preview"]').getAttribute("aria-selected"),"true");
+    get('[data-artifact-tab="terminal"]').click();
+    await wait(()=>document.querySelector(".artifact-term-input"),"local terminal");
+    fill(".artifact-term-input","echo local-replay");
+    await wait(()=>!get<HTMLButtonElement>('[data-action="terminal-run"]').disabled,"local command ready");
+    get('[data-action="terminal-run"]').click();
+    await wait(()=>document.querySelector(".artifact-term-output")?.textContent?.includes("local-replay"),"seed local history");
+    const starts=()=>local.filter(url=>url==="/api/ext/workspace-runner/run").length;
+    assert.equal(starts(),1);
+    rerun();
+    await wait(()=>starts()===2 && document.querySelector(".artifact-term-output")?.textContent?.includes("local-replay"),"local replay once");
+    get(".studio-toggle").click();
+    await wait(()=>!document.querySelector(".artifact-panel"),"unmount local terminal");
+    get(".studio-toggle").click();
+    await wait(()=>document.querySelector(".artifact-term-run-row"),"restore history without rerunning");
+    assert.equal(starts(),2);
+    get('[data-composer-action="select-cwd"]').click();
+    await wait(()=>document.querySelector(".workspace-cwd-input"),"edit local cwd");
+    fill(".workspace-cwd-input",dir);
+    await Bun.sleep(10);
+    buttons("保存目录")[0].click();
+    const newLists=()=>local.filter(url=>url.startsWith("/api/ext/workspace-runner/list?") && new URL(url,"http://localhost").searchParams.get("cwd")===dir);
+    await wait(()=>newLists().length,"new workspace history");
+    assert.equal(newLists().length,1,"only the normal terminal list fetch, no replay lookup");
+    assert.equal(starts(),2);
+    console.log("PASS · remote device, session binding, Files, @file, Changes and local execution guards");
+  } finally {
+    releaseFile.resolve();
+    root.unmount();
+    intercept=undefined;
+    await server.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+}
+
 // R19 · isolate settings and drafts from prior workbench fixtures.
 {
   const oldKey = process.env.DEEPSEEK_API_KEY;
@@ -2929,7 +3107,7 @@ try {
     gate.resolve();
     key(chat, ",", { ctrlKey: true });
     await wait(() => document.querySelector(modal + " select"), "Ctrl+, opens settings");
-    assert.equal(all("[data-settings-tab]").length, 24);
+    assert.equal(all("[data-settings-tab]").length, 25);
     assert.equal(all(".settings-nav-more [data-settings-tab]").length,11);
     function togglePhase5(name: string) {
       const box = get<HTMLInputElement>('input[name="' + name + '"]');
@@ -2938,6 +3116,16 @@ try {
     }
     assert.match(get(".settings-body").textContent!, /Windows 桌面端专属/);
     assert.ok(document.querySelector('fieldset[disabled] input[name="launchAtLogin"]'));
+    await tab("remoteHosts");
+    action("add-remote-host");
+    await wait(() => document.querySelector('.settings-body input[name="host"]'), "SSH editor");
+    await fill('.settings-body input[name="name"]', "Test cloud");
+    await fill('.settings-body input[name="host"]', "dev.local");
+    action("save-remote-host");
+    await wait(() => document.querySelector("#device-info")?.textContent?.includes("Test cloud") && saved(), "host switcher refresh");
+    await wait(() => document.querySelector('[data-action="delete-remote-host"]'), "host list");
+    await confirmAction("delete-remote-host");
+    await wait(() => !get("#device-info").textContent?.includes("Test cloud") && saved(), "host removed");
     await tab("network");
     togglePhase5("preferIpv4");
     await wait(
@@ -2974,7 +3162,7 @@ try {
     togglePhase5("launchAtLogin");
     await wait(() => saved() && synced[1] === false, "desktop toggle restored");
     window.__VIDECY_DESKTOP__ = previousBridge;
-    console.log("PASS · Phase 5 · 24/11 tabs, network, storage, pruning, encryption, Windows bridge");
+    console.log("PASS · Phase 5 · 25/11 tabs, network, storage, pruning, encryption, Windows bridge");
 
     assert.deepEqual(all('select[name="defaultBackendId"] optgroup').map(el=>el.getAttribute("label")),["local","api","cli","acp"]);
     const search = '[data-action="settings-search"]';
@@ -3105,7 +3293,7 @@ try {
       key(modal, "Escape");
       await wait(() => !document.querySelector(".inline-confirm"), "dismiss deletion");
       singleDialog();
-      console.log("PASS · Phase 4 · 24 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
+      console.log("PASS · Phase 4 · 25 tabs, More search, eight pages, breadcrumbs, single dialog, inline confirmation");
     } finally {
       await settingsApp.pluginHost.setPluginConfig("user:local-skills", {});
       await rm(skillsRoot, { recursive: true, force: true });

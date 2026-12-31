@@ -201,7 +201,46 @@ export function isCompletedReply(message: MessageRecord): boolean {
 
 export type SessionArchiveFilter = "active" | "archived" | "all";
 
+export type RemoteHostStatus = "unknown" | "online" | "offline";
+export interface RemoteHostProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  os?: string;
+  arch?: string;
+  hostname?: string;
+  home?: string;
+  cwdExists?: boolean;
+  resolvedCwd?: string;
+  tools: { git: boolean; codex: boolean; claude: boolean; agy: boolean };
+  error?: string;
+  checkedAt: number;
+}
+export interface RemoteHostInput {
+  name: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  identityFile?: string;
+  sshConfigAlias?: string;
+  defaultCwd?: string;
+}
+export type RemoteHostPatch = Partial<RemoteHostInput>;
+export interface RemoteHostRecord extends RemoteHostInput {
+  id: string;
+  defaultCwd: string;
+  status: RemoteHostStatus;
+  lastCheckedAt?: number;
+  probe?: RemoteHostProbeResult;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface SshConfigEntry extends Pick<RemoteHostInput, "host"|"port"|"user"|"identityFile"> {
+  alias: string;
+  alreadyImported: boolean;
+}
+
 export interface SessionListFilter {
+  remoteHostId?: string;
   q?: string;
   archived?: SessionArchiveFilter;
   group?: string;
@@ -232,6 +271,8 @@ export interface SessionSearchHit {
 export type ReasoningEffort = "low" | "medium" | "high";
 
 export interface SessionUpdatePatch {
+  remoteHostId?: string | null;
+  remoteCwd?: string | null;
   reasoningEffort?: ReasoningEffort | null;
   keepWorking?: boolean;
   isolated?: boolean;
@@ -246,6 +287,8 @@ export interface SessionUpdatePatch {
 }
 
 export interface SessionRecord {
+  remoteHostId?: string;
+  remoteCwd?: string;
   lastMessageId?: string;
   lastReadAt?: number;
   channelSource?: string;
@@ -680,6 +723,7 @@ export interface RuntimeService {
     listProjects():ProjectRecord[];
     memoryArchives: import("./store").SessionStore["memoryArchives"];
     memoryEmbeddings: import("./store").SessionStore["memoryEmbeddings"];
+    remoteHosts: import("./store").SessionStore["remoteHosts"];
     people: import("./store").SessionStore["people"];
     listMessages: import("./store").SessionStore["listMessages"];
     kv: {

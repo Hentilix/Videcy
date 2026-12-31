@@ -42,6 +42,7 @@ import {
   type WidgetAction,
   type WidgetPayload,
   type SessionRecord,
+  type RemoteHostRecord,
   type SessionSearchHit,
   type SessionUpdatePatch,
   type RunStreamEvent,
@@ -163,6 +164,18 @@ const MAX_SINGLE_MENTION_BYTES = 32_768;
 const MAX_TOTAL_MENTION_BYTES = 65_536;
 
 const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:"", favoriteOnly:false};
+function workspace(session:SessionRecord,host:RemoteHostRecord | undefined) {
+  const {id:sessionId,remoteHostId}=session;
+  const cwd=session.remoteCwd ?? session.cwd;
+  const query:Record<string,string>={sessionId,cwd};
+  if(remoteHostId) query.hostId=remoteHostId;
+  return {
+    // A probe changes updatedAt without changing the SSH destination.
+    key: JSON.stringify([remoteHostId,cwd,host?.host,host?.port,host?.user,host?.sshConfigAlias,host?.identityFile]),
+    base:remoteHostId?"/api/ext/remote-hosts/":"/api/ext/workspace-artifacts/",
+    query,
+  };
+}
 const compareSessions = (a: SessionRecord, b: SessionRecord) =>
   (b.pinnedAt ?? -1) - (a.pinnedAt ?? -1) || b.updatedAt - a.updatedAt;
 
@@ -256,8 +269,8 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
 export function App() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
   const [theme, setTheme] = useState<ThemeMode>(loadTheme);
-  const [dialog, setDialog] = useState<"settings" | "usage" | ImageAttachment | null>(null);
-  const settingsOpen = dialog === "settings" || dialog === "usage";
+  const [dialog, setDialog] = useState<"settings" | "usage" | "remoteHosts" | ImageAttachment | null>(null);
+  const settingsOpen = dialog === "settings" || dialog === "usage" || dialog === "remoteHosts";
   const lightboxImage = settingsOpen ? null : dialog;
   const lightboxCloseRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -269,7 +282,7 @@ export function App() {
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const settingsRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
-  const initialTab = dialog === "usage" ? "usage" : undefined;
+  const initialTab = dialog === "usage" || dialog === "remoteHosts" ? dialog : undefined;
   const ui = settings?.ui ?? SETTINGS_DEFAULTS.ui;
   const features = ui.visibleFeatures;
   const lang = resolveUiLanguage(settings?.general.language);
@@ -295,6 +308,13 @@ export function App() {
   const navigation=useRef({ids:[] as string[],index:-1});
   const [historyIndex,setHistoryIndex]=useState(-1);
   const [backends, setBackends] = useState<BackendInfo[] | null>(null);
+  const [remoteHosts,setRemoteHosts] = useState<RemoteHostRecord[]>([]);
+  const [selectedRemoteHostId,setSelectedRemoteHostId] = useState<string>();
+  const [remoteCwdOverride,setRemoteCwdOverride] = useState<string>();
+  const remoteCwdDraft = remoteCwdOverride ?? remoteHosts.find(h=>h.id===selectedRemoteHostId)?.defaultCwd ?? "";
+  const [hostsRevision,reloadHosts] = useState(0);
+  const [hostVersions,setHostVersions] = useState<Record<string,number>>({});
+  const hostListRequest = useRef<AbortController | null>(null);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [filters, setFilters] = useState(defaultFilters);
   const {searchQuery, archivedFilter, groupFilter, favoriteOnly} = filters;
@@ -789,7 +809,14 @@ export function App() {
     setDialog(current => typeof current === "string" ? current : null);
   }, [activeSessionId,tab,stopListening,stopSpeaking]);
 
-  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const currentSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeHost = remoteHosts.find(h=>h.id===currentSession?.remoteHostId);
+  const activeSession = currentSession?.remoteHostId && !currentSession.remoteCwd
+    ? {...currentSession,remoteCwd:activeHost?.defaultCwd ?? "~"} : currentSession;
+
+  const hostVersion = activeHost ? hostVersions[activeHost.id] ?? 0 : 0;
+  const workspaceKey = activeSession && activeSession.id+":"+hostVersion+":"+workspace(activeSession,activeHost).key;
+  const remoteReads = useRef<AbortController | null>(null);
 
   const [branchDraft, setBranchDraft] = useState<{ messageId: string; backendId: string } | null>(null);
   const [isBranching, setIsBranching] = useState(false);
@@ -1181,13 +1208,38 @@ export function App() {
     await refreshSessions();
   }, [refreshSessions, selectSession]);
 
-  const createSession = useCallback(async (backendId?: string,project?:SessionRecord,useWorktree?:boolean) => {
+  const hostsEnabled = plugins.some(p=>p.name==="remote-hosts" && p.status==="loaded");
+  function onRemoteHostsChanged(saved?: RemoteHostRecord) {
+    if (saved) {
+      // A pending list may predate the PUT, and the next GET may fail.
+      hostListRequest.current?.abort();
+      setRemoteHosts(hosts => hosts.some(h => h.id === saved.id)
+        ? hosts.map(h => h.id === saved.id ? saved : h) : [...hosts, saved]);
+      setHostVersions(versions => ({ ...versions, [saved.id]: (versions[saved.id] ?? 0) + 1 }));
+    }
+    workspaceFilesCacheRef.current.clear();
+    reloadHosts(n=>n+1);
+    void refreshSessions();
+  }
+  useEffect(()=>{
+    if(!hostsEnabled) return;
+    const controller=new AbortController();
+    hostListRequest.current=controller;
+    void api("/api/ext/remote-hosts/hosts",{signal:controller.signal}).then(r=>r.json()).then(({hosts}:{hosts:RemoteHostRecord[]})=>{
+      if(controller.signal.aborted)return;
+      setRemoteHosts(hosts);
+      setSelectedRemoteHostId(id=>hosts.some(h=>h.id===id)?id:undefined);
+    }).catch(e=>{if(!controller.signal.aborted) reportError(e)});
+    return ()=>controller.abort();
+  },[hostsEnabled,hostsRevision,reportError]);
+
+  const postSession = useCallback(async (backendId?: string,project?:SessionRecord,useWorktree?:boolean,remoteHostId?:string,remoteCwd?:string) => {
     setChangingSession(true);
     try {
       const res = await api("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backendId,useWorktree,cwd:project?.cwd,groupName:project?.groupName }),
+        body: JSON.stringify({ backendId,useWorktree,remoteHostId,remoteCwd,cwd:project?.cwd,groupName:project?.groupName }),
       });
       const { session } = await res.json();
       await openCreatedSession(session);
@@ -1198,6 +1250,12 @@ export function App() {
     }
   }, [openCreatedSession, reportError]);
 
+  function createSession(backendId?:string,project?:SessionRecord,useWorktree?:boolean) {
+    if(useWorktree===false) return postSession(backendId,project,false);
+    return postSession(backendId,project,useWorktree,project?project.remoteHostId:selectedRemoteHostId,
+      project?project.remoteCwd:selectedRemoteHostId?remoteCwdDraft:undefined);
+  }
+
   useEffect(() => {
     mountedRef.current = true;
     void api("/api/health").then(r=>r.json()).then(data=>setHostname(data.hostname)).catch(reportError);
@@ -1206,7 +1264,7 @@ export function App() {
     setChangingSession(true);
     void refreshSessions().then(async list => {
       if (disposed || !list) return;
-      if (!list.length) await createSession();
+      if (!list.length) await postSession();
     }).catch(reportError).finally(() => {
       if (!disposed) {
         setChangingSession(false);
@@ -1222,7 +1280,7 @@ export function App() {
       messagesAbortRef.current?.abort();
       detachStream();
     };
-  }, [refreshMetadata, refreshSessions, createSession, selectSession, reportError, detachStream, refreshRuns]);
+  }, [refreshMetadata, refreshSessions, postSession, selectSession, reportError, detachStream, refreshRuns]);
 
   const retrySync = useCallback(() => {
     setFailedReplay(null);
@@ -1579,16 +1637,18 @@ export function App() {
     void attachStream(activeSessionId, activeRun.runId);
   }, [activeSessionId, activeRun, reading, sending, isLoadingMessages, messagesFailed, failedReplay, attachStream]);
 
-  const loadWorkspaceFiles = useCallback(async (sessionId: string, cwd: string): Promise<string[]> => {
-    const cached = workspaceFilesCacheRef.current.get(cwd);
+  const loadWorkspaceFiles = useCallback(async (session: SessionRecord,signal?:AbortSignal): Promise<string[]> => {
+    const {key,base,query}=workspace(session,activeHost);
+    const cached = workspaceFilesCacheRef.current.get(key);
     if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) return cached.files;
-    const params = new URLSearchParams({ sessionId, cwd, maxDepth: "6", maxEntries: "500" });
-    const res = await api(`/api/ext/workspace-artifacts/tree?${params.toString()}`);
+    const params = new URLSearchParams({ ...query, maxDepth: "6", maxEntries: "500" });
+    const res = await api(base+"tree?"+params,{signal});
     const data = (await res.json()) as { entries?: ArtifactTreeEntry[] };
     const flat = flattenTreeFiles(Array.isArray(data.entries) ? data.entries : []);
-    workspaceFilesCacheRef.current.set(cwd, { files: flat, fetchedAt: Date.now() });
+    signal?.throwIfAborted();
+    workspaceFilesCacheRef.current.set(key, { files: flat, fetchedAt: Date.now() });
     return flat;
-  }, []);
+  }, [activeHost]);
 
   const syncMentionState = useCallback((value: string, caret: number | null) => {
     if (!activeSession || caret === null) {
@@ -1605,13 +1665,13 @@ export function App() {
     const start = caret - query.length - 1;
     setMentionState({ start, end: caret, query });
     setMentionIndex(0);
-    const cached = workspaceFilesCacheRef.current.get(activeSession.cwd);
+    const cached = workspaceFilesCacheRef.current.get(workspace(activeSession,activeHost).key);
     if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) {
       setMentionFiles(cached.files);
       return;
     }
     const reqId = ++mentionLoadReqRef.current;
-    void loadWorkspaceFiles(activeSession.id, activeSession.cwd)
+    void loadWorkspaceFiles(activeSession,remoteReads.current?.signal)
       .then((files) => {
         if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles(files);
       })
@@ -1619,13 +1679,18 @@ export function App() {
         // Keep composer usable if workspace-artifacts plugin is disabled while typing '@'
         if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles([]);
       });
-  }, [activeSession, loadWorkspaceFiles]);
+  }, [activeSession, activeHost, loadWorkspaceFiles]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const controller = activeSession?.remoteHostId ? new AbortController() : null;
+    remoteReads.current = controller;
+    ++mentionLoadReqRef.current;
+    setMentionFiles([]);
     setMentionState(null);
     setMentionIndex(0);
     setPromptPopoverState(null);
-  }, [activeSessionId, activeSession?.cwd]);
+    return () => controller?.abort();
+  }, [workspaceKey]);
 
   const promptMatches = promptPopoverState && settings
     ? settings.prompts.filter(p => [p.name, p.title, p.description].some(
@@ -1759,7 +1824,7 @@ export function App() {
     if (sendDisabled) return;
     stopSpeaking();
     scrollBottom();
-    const { id, backendId, model, cwd } = activeSession;
+    const { id, backendId, model } = activeSession;
     setMentionState(null);
     setPromptPopoverState(null);
     setSending(previous => new Set(previous).add(id));
@@ -1776,10 +1841,13 @@ export function App() {
         new Set(Array.from(text.matchAll(/(?:^|\s)@([^\s@]+)/g), (m) => m[1]!)),
       );
       if (!options?.repeat && mentionCandidates.length > 0) {
+        const signal=remoteReads.current?.signal;
         let files: string[] = [];
         try {
-          files = await loadWorkspaceFiles(id, cwd);
-        } catch {
+          files = await loadWorkspaceFiles(activeSession,signal);
+          signal?.throwIfAborted();
+        } catch (error) {
+          if (activeSession.remoteHostId) throw error;
           // Plugin disabled or unavailable: degrade gracefully and send original text.
           files = [];
         }
@@ -1804,12 +1872,11 @@ export function App() {
             const maxBytes = Math.min(MAX_SINGLE_MENTION_BYTES, remainingBytes);
             try {
               const params = new URLSearchParams({
-                sessionId: id,
-                cwd,
+                ...workspace(activeSession,activeHost).query,
                 path: relPath,
                 maxBytes: String(maxBytes),
               });
-              const res = await api(`/api/ext/workspace-artifacts/file?${params.toString()}`);
+              const res = await api(workspace(activeSession,activeHost).base+"file?"+params,{signal});
               const data = (await res.json()) as {
                 path: string;
                 size: number;
@@ -1817,6 +1884,7 @@ export function App() {
                 truncated: boolean;
                 content: string;
               };
+              signal?.throwIfAborted();
               const safePath = escapeXmlAttr(data.path);
               if (data.isBinary) {
                 blocks.push(`<file path="${safePath}" binary="true" size="${data.size}">[binary file omitted]</file>`);
@@ -1825,7 +1893,8 @@ export function App() {
                 const truncAttr = data.truncated ? ' truncated="true"' : "";
                 blocks.push(`<file path="${safePath}"${truncAttr}>\n${data.content}\n</file>`);
               }
-            } catch {
+            } catch (error) {
+              if (activeSession.remoteHostId) throw error;
               // File removed or plugin disabled mid-flight: skip this mention without blocking send.
             }
           }
@@ -1941,7 +2010,8 @@ export function App() {
   }, [inspectId, inspectorRevision, resourceVersions, activeSession?.backendId, preset, lastMessageId, plugins, sessions.length]);
 
   const [maximized, setMaximized] = useState(false);
-  const [panelRequest, setPanelRequest] = useState<import("./ArtifactPanel").ArtifactPanelProps["request"]>();
+  type PanelRequest = NonNullable<import("./ArtifactPanel").ArtifactPanelProps["request"]>;
+  const [panelRequest, setPanelRequest] = useState<PanelRequest & {workspaceKey:string}>();
   const [quickItems, setQuickItems] = useState<CommandPaletteItem[]>();
 
   useEffect(() => {
@@ -1995,7 +2065,8 @@ export function App() {
     setRightPanel(panel => (tab === "plugins" || typeof panel !== "object" ? {kind:"artifacts",tab:"files"} : "none"));
   }, [activeSession, tab]);
 
-  useEffect(()=>{setPanelRequest(undefined);turnCursor.current=undefined},[activeSessionId]);
+  useLayoutEffect(()=>{setPanelRequest(undefined)},[workspaceKey]);
+  useEffect(()=>{turnCursor.current=undefined},[activeSessionId]);
 
   useLayoutEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -2051,10 +2122,11 @@ export function App() {
         const index = ids.indexOf(id!);
         return ids[(index + direction + ids.length) % ids.length];
       }
-      function panel(tab: import("./ArtifactPanel").ArtifactTab, request?: typeof panelRequest) {
-        if (!s || !features.artifacts) return;
+      function panel(tab: import("./ArtifactPanel").ArtifactTab, request?: PanelRequest) {
+        if (!s || !workspaceKey || !features.artifacts) return;
+        if (request?.type === "runLastAction" && s.remoteHostId) return;
         setTab("chat");
-        setPanelRequest(request);
+        setPanelRequest(request && {...request,workspaceKey});
         setRightPanel(
           !request && typeof rightPanel === "object" && rightPanel.tab === tab ? "none" : { kind: "artifacts", tab },
         );
@@ -2144,7 +2216,7 @@ export function App() {
           if (!sessionBusy)
             void createSession(
               undefined,
-              action === "newChatNoProject" ? undefined : (s ?? undefined),
+              action === "newChatNoProject" || (action==="newChat" && selectedRemoteHostId!==s?.remoteHostId) ? undefined : (s ?? undefined),
               action === "newLocalChat" ? false : undefined,
             );
           return;
@@ -2243,22 +2315,24 @@ export function App() {
           void post("/api/system/open-editor", { sessionId: s.id }).catch(reportError);
           return;
         case "switchBranch": {
-          const path = "/api/ext/workspace-artifacts/";
-          void api(path + "branches?" + new URLSearchParams({ sessionId: s.id, cwd: s.cwd }))
+          const {base:path,query,key} = workspace(s,activeHost);
+          const signal=remoteReads.current?.signal;
+          void api(path + "branches?" + new URLSearchParams(query), {signal})
             .then((r) => r.json())
             .then(({ branches, current }: { branches: string[]; current: string }) => {
-              if (activeSessionIdRef.current !== s.id) return;
-              if (!branches.length) throw Error("没有本地 Git 分支");
+              if (signal?.aborted || activeSessionIdRef.current !== s.id) return;
+              if (!branches.length) throw Error(s.remoteHostId?"没有远程 Git 分支":"没有本地 Git 分支");
               setQuickItems(
                 branches.map((branch) => ({
                   id: "branch:" + branch,
-                  label: branch,
+                  label: s.remoteHostId ? branch+" · 只读" : branch,
                   group: "action",
                   active: current === branch,
                   onSelect: async () => {
+                    if (s.remoteHostId) return;
                     try {
                       await post(path + "checkout", { sessionId: s.id, cwd: s.cwd, branch });
-                      workspaceFilesCacheRef.current.delete(s.cwd);
+                      workspaceFilesCacheRef.current.delete(key);
                       setRightPanel({ kind: "artifacts", tab: "changes" });
                     } catch (error) {
                       reportError(error);
@@ -2268,7 +2342,7 @@ export function App() {
               );
               setPaletteOpen(true);
             })
-            .catch(reportError);
+            .catch(error=>{if(!signal?.aborted)reportError(error)});
           return;
         }
       }
@@ -2480,6 +2554,9 @@ export function App() {
     <div className={`layout${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <Sidebar collapseTitle={shortcutTitle("折叠侧栏","toggleSidebar")} ui={ui} onWidth={sidebarWidth=>void saveNamespace("ui",{sidebarWidth}).catch(reportError)} sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
         runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
+        remoteHosts={remoteHosts} selectedRemoteHostId={selectedRemoteHostId} remoteCwdDraft={remoteCwdDraft}
+        setRemoteCwd={setRemoteCwdOverride} selectHost={h=>{setSelectedRemoteHostId(h?.id);setRemoteCwdOverride(undefined)}}
+        manageHosts={()=>setDialog("remoteHosts")}
         select={selectSession} create={project=>void createSession(undefined,project)} patch={patchSession}
         pendingDeleteId={pendingDeleteId} onConfirmDelete={handleDeleteSession} onCancelDelete={()=>setPendingDeleteId(null)}
         remove={requestDeleteSession} edit={(s,field)=>setEdit({id:s.id,field,value:s[field]??""})}
@@ -2518,7 +2595,7 @@ export function App() {
         </>}/>
       <div className="workbench">
         <main className="main">
-        <TopBar features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
+        <TopBar remoteHostName={activeHost?.name} features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
           toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
           patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
           extras={<>
@@ -2757,7 +2834,7 @@ export function App() {
                 repeat={lastUser?()=>void handleSend(lastUser.content,{repeat:lastUser}):undefined}
                 remove={()=>requestDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
                 request={api} reportError={reportError}
-                directories={[...new Set(sessions.map(s=>s.cwd))].filter(cwd=>cwd!==activeSession?.cwd).slice(0,5)}
+                directories={[...new Set(sessions.filter(s=>s.remoteHostId===activeSession?.remoteHostId).map(s=>s.remoteHostId?s.remoteCwd:s.cwd))].filter((cwd):cwd is string=>!!cwd&&cwd!==(activeSession?.remoteCwd??activeSession?.cwd)).slice(0,5)}
                 model={preset?.model||activeSession?.model||backends?.find(b=>b.id===activeSession?.backendId)?.defaultModel||activeSession?.backendId||"选择模型"}
                 modelPicker={<>
           <div className="backend-picker">
@@ -2894,13 +2971,17 @@ export function App() {
           {artifactsOpen && activeSession && (
             <LazyPanelBoundary variant="panel" label="正在加载工作区…" onRetry={LazyArtifactPanel.reset}
               onClose={() => setRightPanel("none")}>
-              <LazyArtifactPanel.Component maximized={maximized} request={panelRequest} ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
-                key={`${activeSession.id}:${activeSession.cwd}`}
+              <LazyArtifactPanel.Component maximized={maximized}
+                request={panelRequest?.workspaceKey===workspaceKey ? panelRequest : undefined}
+                onRequestConsumed={()=>setPanelRequest(current=>current===panelRequest?undefined:current)}
+                ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
+                key={workspaceKey}
+                remoteHostId={activeSession.remoteHostId} remoteCwd={activeSession.remoteCwd} remoteHostName={activeHost?.name}
                 sessionId={activeSession.id}
                 cwd={activeSession.cwd}
                 pluginVersion={pluginVersion}
                 onMentionFile={handleInsertFileMention}
-                onRefresh={() => workspaceFilesCacheRef.current.delete(activeSession.cwd)}
+                onRefresh={() => workspaceFilesCacheRef.current.delete(workspace(activeSession,activeHost).key)}
                 onClose={() => setRightPanel("none")}
               />
             </LazyPanelBoundary>
@@ -2941,7 +3022,7 @@ export function App() {
             onOpenSession={openCreatedSession} onSelectSessionById={openLinkedSession} />
         </LazyPanelBoundary>
       )}
-      <SettingsModal plugins={plugins} refreshPlugins={refreshMetadata} key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
+      <SettingsModal onRemoteHostsChanged={onRemoteHostsChanged} plugins={plugins} refreshPlugins={refreshMetadata} key={initialTab} initialTab={initialTab} refreshGroups={()=>void refreshSessions()} onJump={id=>{setDialog(null);setTab("chat");void openLinkedSession(id)}} onOpenPlugins={()=>{setDialog(null);setTab("plugins")}} activeSessionId={activeSessionId} activeWorkspace={activeSession?.cwd} open={settingsOpen && !paletteOpen} settings={settings} backends={backends ?? []}
         activeSessionReady={!composerDisabled} onClose={() => setDialog(null)}
         loadError={settingsLoadError} onRetry={loadSettings} savingProviders={savingProviders}
         resourceVersions={resourceVersions} onResourceWrite={saveResource}

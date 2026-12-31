@@ -101,7 +101,7 @@ export function Composer(p: Props) {
     setMenu(menu === value ? undefined : value);
   }
   function saveCwd(cwd: string) {
-    p.patch({ cwd }, () => setMenu(current => current === "cwd" ? undefined : current));
+    p.patch(s?.remoteHostId ? { remoteCwd:cwd } : { cwd }, () => setMenu(current => current === "cwd" ? undefined : current));
   }
   function expand() {
     const el = composerRef.current!;
@@ -254,7 +254,7 @@ export function Composer(p: Props) {
                 <input
                   autoFocus
                   className="workspace-cwd-input"
-                  aria-label="工作目录"
+                  aria-label={s?.remoteHostId?"远程工作目录":"工作目录"}
                   placeholder="工作目录"
                   value={cwdDraft}
                   disabled={p.locked}
@@ -429,15 +429,15 @@ export function Composer(p: Props) {
         </button>
         <button
           data-composer-action="select-cwd"
-          title={s?.cwd}
+          title={s?.remoteCwd ?? s?.cwd}
           disabled={p.locked || !s}
           onClick={() => {
-            setCwdDraft(s!.cwd);
+            setCwdDraft(s!.remoteCwd ?? s!.cwd);
             toggle("cwd");
           }}
         >
           <Icon name="files" />
-          <span>{pathBasename(s?.cwd ?? "") || "目录"}</span>
+          <span>{pathBasename(s?.remoteCwd ?? s?.cwd ?? "") || "目录"}</span>
         </button>
         <button
           data-composer-action="reasoning-effort"

@@ -41,6 +41,7 @@ const PROTECTED_BUILTIN_FILES = new Set([
   "system-prompt.ts",
   "web-tools.ts",
   "workspace-artifacts.ts",
+  "remote-hosts.ts",
   "workspace-runner.ts",
   "workspace-tools.ts",
   "workspace-widget.ts",

@@ -50,6 +50,7 @@ const priority: Item[] = [
 const storageKey = "videcy:toolbar-hidden";
 type Props = {
   features:import("../core/types").VisibleFeaturesConfig;lang:import("../core/types").UiLanguage;
+  remoteHostName?: string;
   session: SessionRecord | null;
   count: number;
   locked: boolean;
@@ -63,7 +64,7 @@ type Props = {
   reportError: (err: unknown) => void;
 };
 export function TopBar({
-  features,lang,session: s,
+  features,lang,session: s,remoteHostName,
   count,
   locked,
   collapsed,
@@ -178,7 +179,9 @@ export function TopBar({
         </button>
       )}
       <div className="breadcrumb">
-        <span title={s?.cwd}>{s ? projectName(s) : "对话"}</span> /{" "}
+        <span title={s?.remoteHostId ? (remoteHostName ?? "远程")+" · "+s.remoteCwd : s?.cwd}>
+          {s?.remoteHostId ? (remoteHostName ?? "远程")+" · "+s.remoteCwd : s ? projectName(s) : "对话"}
+        </span> /{" "}
         <strong title={s?.title}>{s?.title ?? "新建聊天"}</strong>
       </div>
       {hidden ? (

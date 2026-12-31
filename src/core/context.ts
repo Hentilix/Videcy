@@ -223,9 +223,16 @@ export function redactSessionTitle(title: string, values: readonly string[], fir
     ? initialSessionTitle(redactHistoryText(first,values)) : redactText(title,values);
 }
 
+export function validateRemoteCwd(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && !/[\x00-\x1f\x7f-\x9f\\]/.test(value)
+    && !value.split("/").includes("..") && !/-----BEGIN .*PRIVATE KEY-----/i.test(value);
+}
+
 export function redactSession(session: SessionRecord, values: readonly string[], first?: string): SessionRecord {
   if (!values.length) return session;
   return {...session, title:redactSessionTitle(session.title,values,first), backendId:redactText(session.backendId,values),
+    remoteHostId:session.remoteHostId && redactText(session.remoteHostId,values),
+    remoteCwd:session.remoteCwd && redactText(session.remoteCwd,values),
     cwd:redactText(session.cwd,values), model:session.model && redactText(session.model,values),
     channelSource:session.channelSource && redactText(session.channelSource,values),
     workerRole:session.workerRole && redactText(session.workerRole,values),

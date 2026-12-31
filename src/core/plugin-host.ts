@@ -34,6 +34,7 @@ export const BUILTIN_PLUGIN_FILES = new Set([
   "system-prompt.ts",
   "web-tools.ts",
   "workspace-artifacts.ts",
+  "remote-hosts.ts",
   "workspace-runner.ts",
   "workspace-tools.ts",
   "workspace-widget.ts",
@@ -548,6 +549,10 @@ export class PluginHost {
     return this.enqueueOp(async () => {
       const {filePath, status} = this.localPlugin(name);
       if (!isObject(config) || !isJson(config)) throw new PluginHostError(400, "Config must be a JSON object");
+      if (name === "remote-hosts" && Object.entries(config).some(([key,value]) =>
+        typeof value !== "number" || !Number.isInteger(value) || value < 1 ||
+        value > (key === "connectTimeoutSec" ? 120 : key === "commandTimeoutMs" ? 120000 : 0)))
+        throw new PluginHostError(400, "仅支持有效的 SSH 连接与命令超时设置");
       if (["user:personal-agent", "user:channel-bridge", "user:people-notes", "user:image-gen", "user:memory-maintenance"].includes(name) && Object.keys(config).length)
         throw new PluginHostError(400, "请通过设置中心配置该插件");
       this.persistConfigs(new Map(this.configs).set(name, localConfig(name, config)));

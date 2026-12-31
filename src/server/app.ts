@@ -6,7 +6,7 @@ import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
 import {parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
-import {estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
+import {validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
 import {fetchProviderModels} from "../backends/api-openai";
 import {createAcpBackend} from "../backends/acp-backend";
@@ -408,6 +408,24 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (view.backendId !== session.backendId) view.backendId = publicBackendId(session.backendId, values, hasBackend);
     return view;
   }
+  function remoteBinding(body: SessionUpdatePatch, current?: SessionRecord) {
+    if (body.remoteHostId !== undefined || body.remoteCwd !== undefined) {
+      if (Object.keys(body).some(key=>/^(password|passphrase|privateKey|privateKeyContent)$/i.test(key)))
+        return json({error:"远程会话不接受凭据"},400);
+    }
+    const id = body.remoteHostId === undefined ? current?.remoteHostId : body.remoteHostId;
+    if (id == null) {
+      if (body.remoteCwd != null) return json({error:"请先选择远程主机"},400);
+      return {remoteHostId:undefined, remoteCwd:undefined};
+    }
+    if (typeof id !== "string" || !id.trim()) return json({error:"无效的远程主机"},400);
+    const host = store.remoteHosts.get(id);
+    if (!host) return json({error:"远程主机不存在"},404);
+    const cwd = body.remoteCwd ?? host.defaultCwd;
+    if (!validateRemoteCwd(cwd) || redactText(cwd,getRedactionValues()) !== cwd)
+      return json({error:"远程目录无效或含有密钥"},400);
+    return {remoteHostId:id, remoteCwd:cwd};
+  }
   function sessionDirectory(raw: unknown) {
     const values = getRedactionValues();
     const denied = {ok:false as const,error:"工作目录含有密钥"};
@@ -544,6 +562,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           listChannelSessions:(prefix="")=>store.listSessions({archived:"all"}).filter(s=>s.channelSource?.startsWith(prefix)),
           memoryArchives: store.memoryArchives, memoryEmbeddings: store.memoryEmbeddings,
           people: store.people,
+          remoteHosts: store.remoteHosts,
           listMessages: store.listMessages.bind(store),
           kv: {
             get: key => store.getSetting("plugin-private:" + key),
@@ -1643,7 +1662,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const favorite = rawFavorite === "1" || rawFavorite === "true" ? true : undefined;
       const values = getRedactionValues();
       const includeChannel=url.searchParams.get("includeChannel")==="1"||settings.getChannels().showInSidebar;
-      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite}).filter(s=>includeChannel||!s.channelSource).map(s=>publicSession(!includeChildren && (s.parentSessionId || s.workerRole) ? {...s,unread:false} : s,values)),
+      return json({archivedCount:store.countArchivedSessions(),sessions: store.listSessions({q, archived, group, favorite, remoteHostId:url.searchParams.get("remoteHostId") ?? undefined}).filter(s=>includeChannel||!s.channelSource).map(s=>publicSession(!includeChildren && (s.parentSessionId || s.workerRole) ? {...s,unread:false} : s,values)),
         groups: store.listGroups(archived).map(group=>redactText(group,values))});
     }
 
@@ -1676,7 +1695,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (method === "POST" && pathname === "/api/sessions") {
       const body = await readObjectBody<SessionUpdatePatch & {useWorktree?:boolean}>(req);
       if (closing) return unavailable();
-      if (!body) return json({error:"Invalid session"}, 400);
+      if (!body || body.remoteHostId === null || body.remoteCwd === null) return json({error:"Invalid session"}, 400);
+      const binding = remoteBinding(body);
+      if (binding instanceof Response) return binding;
+      if (binding.remoteHostId && body.useWorktree) return json({error:"远程会话不支持本机 Worktree"},400);
       const projects=settings.getProjects();
       if(body.useWorktree!==undefined&&typeof body.useWorktree!=="boolean")return json({error:"无效的 Worktree 选项"},400);
       const directory = sessionDirectory(body.cwd === undefined ? store.listProjects().find(p=>p.isDefault)?.path??(projects.defaultCwd||options.cwd) : body.cwd);
@@ -1694,7 +1716,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (typeof backendId !== "string" || publicBackendId(backendId, values, hasBackend) !== backendId)
         return json({error:"无效的 backendId 或包含密钥"},400);
       let tree: ManagedWorktreeRecord | undefined;
-      if (body.useWorktree ?? projects.autoWorktree) {
+      if (!binding.remoteHostId && (body.useWorktree ?? projects.autoWorktree)) {
         const top = git(directory.cwd, "rev-parse", "--show-toplevel");
         if (top.exitCode === 0) {
           const repoRoot = realpathSync(top.stdout.toString().trim());
@@ -1723,6 +1745,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         } else if (body.useWorktree) return json({ error: "当前目录不是 Git 仓库" }, 400);
       }
       const session = store.createSession({
+        ...binding,
         title: body.title && redactText(body.title,values),
         backendId,
         model: model && redactText(model,values),
@@ -1859,6 +1882,12 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (!body) return json({error:"Invalid session patch"}, 400);
         const values = getRedactionValues();
         const patch: SessionUpdatePatch = {};
+        if (body.remoteHostId !== undefined || body.remoteCwd !== undefined) {
+          const binding = remoteBinding(body,store.getSession(sessionId)!);
+          if (binding instanceof Response) return binding;
+          patch.remoteHostId = binding.remoteHostId ?? null;
+          patch.remoteCwd = body.remoteCwd === null ? null : binding.remoteCwd;
+        }
         for (const key of ["isolated","keepWorking"] as const) {
           if (body[key] === undefined) continue;
           if (typeof body[key] !== "boolean") return json({error:"Invalid "+key},400);
@@ -2370,7 +2399,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             req,
             url,
             cwd: options.cwd,
-            resolveSessionCwd: (sessionId) => store.getSession(sessionId)?.cwd,
+            resolveSessionCwd: (sessionId) => {
+              const session = store.getSession(sessionId);
+              if (session?.remoteHostId && ["workspace-artifacts","workspace-runner"].includes(match.route.pluginName)) return undefined;
+              return session?.cwd;
+            },
             kernel,
           });
           if (!(res instanceof Response)) {

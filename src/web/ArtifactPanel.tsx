@@ -122,12 +122,16 @@ export type ArtifactTab = "files" | "changes" | "commit" | "terminal" | "preview
 
 export interface ArtifactPanelProps {
   maximized:boolean;
+  onRequestConsumed: () => void;
   request?:{type:"findFile"|"searchInProject"|"runLastAction"};
   ui:import("../core/types").UiSettings;
   activeTab: ArtifactTab;
   onTabChange: (tab:ArtifactTab)=>void;
   sessionId: string;
   cwd: string;
+  remoteHostId?: string;
+  remoteCwd?: string;
+  remoteHostName?: string;
   pluginVersion: string;
   onMentionFile: (relPath: string) => void;
   onRefresh?: () => void;
@@ -180,18 +184,22 @@ async function readExtError(res: Response, fallback: string): Promise<string> {
 }
 
 export function ArtifactPanel({
-  ui,maximized,request,activeTab:mode, onTabChange:setMode,
+  ui,maximized,request,onRequestConsumed,activeTab:mode, onTabChange:setMode,
   sessionId,
   cwd,
+  remoteHostId, remoteCwd, remoteHostName,
   pluginVersion,
   onMentionFile,
   onRefresh,
   onClose,
 }: ArtifactPanelProps) {
+  const isRemote = Boolean(remoteHostId);
+  const artifactBase = isRemote ? "/api/ext/remote-hosts" : "/api/ext/workspace-artifacts";
   const [commitMessage,setCommitMessage] = useState("");
   const [gitBusy,setGitBusy] = useState(false);
   const [gitNotice,setGitNotice] = useState("");
   async function generateMessage() {
+    if (isRemote) return;
     setGitBusy(true);
     setGitNotice("");
     try {
@@ -208,6 +216,7 @@ export function ArtifactPanel({
     }
   }
   async function writeGit(file?: GitFileChange, unstage = false) {
+    if (isRemote) return;
     // For a staged rename with further edits (RM), only the destination still exists in the index.
     const paths = file && file.previousPath && file.status[unstage ? 0 : 1] === "R"
       ? [file.path, file.previousPath] : file && [file.path];
@@ -282,7 +291,9 @@ export function ArtifactPanel({
     termStreamAbort.current = null;
   }, []);
 
+  const replayAbort = useRef<AbortController | null>(null);
   const cancelAllTerminalAsync = useCallback(() => {
+    replayAbort.current?.abort();
     ++workspaceEpoch.current;
     ++termListReqId.current;
     stopTermStream();
@@ -316,14 +327,15 @@ export function ArtifactPanel({
     setTermSubmitting(false);
     setPreviewInput("");
     setPreviewActiveRaw("");
-  }, [sessionId, cwd, cancelAllTerminalAsync]);
+  }, [sessionId, cwd, remoteHostId, remoteCwd, cancelAllTerminalAsync]);
 
   // Cleanup SSE stream & in-flight terminal requests on unmount
-  useEffect(() => cancelAllTerminalAsync, [cancelAllTerminalAsync]);
+  useLayoutEffect(() => cancelAllTerminalAsync, [cancelAllTerminalAsync]);
 
   const baseQuery = useCallback(
     (extra?: Record<string, string | undefined>) => {
-      const params = new URLSearchParams({ sessionId, cwd });
+      const params = new URLSearchParams({ sessionId, cwd:remoteCwd ?? cwd });
+      if (remoteHostId) params.set("hostId",remoteHostId);
       if (extra) {
         for (const [k, v] of Object.entries(extra)) {
           if (v !== undefined && v !== "") params.set(k, v);
@@ -331,7 +343,7 @@ export function ArtifactPanel({
       }
       return params.toString();
     },
-    [sessionId, cwd],
+    [sessionId, cwd, remoteHostId, remoteCwd],
   );
 
   // Load workspace tree
@@ -342,10 +354,10 @@ export function ArtifactPanel({
     setTreeLoading(true);
     setTreeError(null);
 
-    fetch(`/api/ext/workspace-artifacts/tree?${baseQuery()}`, { signal: controller.signal })
+    fetch(`${artifactBase}/tree?${baseQuery()}`, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
-          if (res.status === 404) {
+          if (!isRemote && res.status === 404) {
             throw new Error("workspace-artifacts 插件未启用或未加载 (404)");
           }
           throw new Error(await readExtError(res, "无法加载工作区文件树"));
@@ -379,7 +391,7 @@ export function ArtifactPanel({
     setFileLoading(true);
     setFileError(null);
 
-    fetch(`/api/ext/workspace-artifacts/file?${baseQuery({ path: selectedFile })}`, {
+    fetch(`${artifactBase}/file?${baseQuery({ path: selectedFile })}`, {
       signal: controller.signal,
     })
       .then(async (res) => {
@@ -409,19 +421,19 @@ export function ArtifactPanel({
 
   // Load git changes
   useEffect(() => {
-    if (mode !== "changes" && mode !== "commit") return;
+    if (mode !== "changes" && (isRemote || mode !== "commit")) return;
     const reqId = ++changesReqId.current;
     const controller = new AbortController();
     setChangesLoading(true);
     setChangesError(null);
 
     fetch(
-      `/api/ext/workspace-artifacts/changes?${baseQuery({ path: selectedDiffPath ?? undefined })}`,
+      `${artifactBase}/changes?${baseQuery({ path: selectedDiffPath ?? undefined })}`,
       { signal: controller.signal },
     )
       .then(async (res) => {
         if (!res.ok) {
-          if (res.status === 404) {
+          if (!isRemote && res.status === 404) {
             throw new Error("workspace-artifacts 插件未启用或未加载 (404)");
           }
           throw new Error(await readExtError(res, "无法加载 Git 变更"));
@@ -485,7 +497,7 @@ export function ArtifactPanel({
   }, [baseQuery]);
 
   useEffect(() => {
-    if (mode !== "terminal") return;
+    if (isRemote || mode !== "terminal") return;
     return loadTermRuns();
   }, [mode, loadTermRuns, refreshTick, pluginVersion]);
 
@@ -572,7 +584,7 @@ export function ArtifactPanel({
   const runTerminalCommand = useCallback(
     async (rawCmd?: string) => {
       const command = (rawCmd ?? termCommand).trim();
-      if (!command || termSubmitting) return;
+      if (isRemote || !command || termSubmitting) return;
       if (rawCmd !== undefined) setTermCommand(command);
       const epoch = workspaceEpoch.current;
       termRunAbort.current?.abort();
@@ -620,10 +632,15 @@ export function ArtifactPanel({
     searchRef = useRef<HTMLInputElement>(null),
     terminalRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (request?.type === "findFile") filterRef.current?.focus();
-    if (request?.type === "searchInProject") searchRef.current?.focus();
-    if (request?.type !== "runLastAction") return;
+    if (!request) return;
+    // Consuming the request clears the parent prop. The workspace owns the pending lookup.
+    onRequestConsumed();
+    replayAbort.current?.abort();
+    if (request.type === "findFile") filterRef.current?.focus();
+    if (request.type === "searchInProject") searchRef.current?.focus();
+    if (isRemote || request.type !== "runLastAction") return;
     const controller = new AbortController();
+    replayAbort.current = controller;
     void fetch("/api/ext/workspace-runner/list?" + baseQuery(), { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw Error(await readExtError(r, "无法读取命令历史"));
@@ -635,12 +652,11 @@ export function ArtifactPanel({
       .catch((e) => {
         if (!controller.signal.aborted) setTermError(String(e));
       });
-    return () => controller.abort();
-  }, [request]);
+  }, [request,isRemote]);
   useEffect(() => {
     setHits(undefined);
     setSearchError("");
-    if (!search.trim()) return;
+    if (isRemote || !search.trim()) return;
     const controller = new AbortController();
     const timer = setTimeout(
       () =>
@@ -823,11 +839,15 @@ export function ArtifactPanel({
         </div>
       </div>
 
+      {isRemote && <div className="artifact-meta"><span>远程 · {remoteHostName ?? remoteHostId} · {remoteCwd}</span></div>}
+      {isRemote && ["commit","terminal","preview"].includes(mode) && (
+        <div className="artifact-empty">远程工作区仅支持只读文件和 Git 变更。提交、终端和浏览器预览将在 P1-B 开放。</div>
+      )}
       {mode === "files" && (
         <div className="artifact-body">
           <div className="artifact-search-row">
             <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
-            <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
+            {!isRemote && <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>}
           </div>
           {searchError&&<p role="alert">{searchError}</p>}
           {hits&&<div className="artifact-tree">{hits.matches.map(m=><button key={m.path+":"+m.line} className="artifact-tree-row" onClick={()=>setSelectedFile(m.path)}>{m.path}:{m.line} · {m.snippet}</button>)}
@@ -893,7 +913,7 @@ export function ArtifactPanel({
           )}
         </div>
       )}
-      {mode === "commit" && <div className="git-editor">
+      {!isRemote && mode === "commit" && <div className="git-editor">
         {gitNotice&&<div role="status">{gitNotice}<button onClick={()=>setGitNotice("")}>×</button></div>}
         {changesError?<div role="alert">{changesError}</div>:changesLoading?<div className="skeleton"/>:
           !changesData?.isGitRepo?<p>当前目录不是 Git 仓库</p>:<>
@@ -927,7 +947,7 @@ export function ArtifactPanel({
             ) : (
               <>
                 <div className="artifact-meta">
-                  <span>分支：{changesData.branch ?? "(unborn HEAD)"}</span>
+                  <span>分支：{changesData.branch ?? (isRemote ? "(detached HEAD)" : "(unborn HEAD)")}</span>
                   <span>{changesData.files.length} 个变更{changesData.filesTruncated && "（文件列表已截断）"}</span>
                   {selectedDiffPath && (
                     <button
@@ -1000,7 +1020,7 @@ export function ArtifactPanel({
           ) : null}
         </div>
       )}
-      {mode === "terminal" && (
+      {!isRemote && mode === "terminal" && (
         <div className="artifact-body artifact-term-body">
           <small>命令运行器（非交互式 TTY）</small>
           <form
@@ -1111,7 +1131,7 @@ export function ArtifactPanel({
           )}
         </div>
       )}
-      {mode === "preview" && (
+      {!isRemote && mode === "preview" && (
         <div className="artifact-body artifact-preview-body">
           <form
             className="artifact-preview-controls"

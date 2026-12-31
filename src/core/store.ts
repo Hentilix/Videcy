@@ -1,4 +1,4 @@
-import type {CommandSavingRecord} from "./types";
+import type {RemoteHostInput, RemoteHostPatch, RemoteHostRecord, RemoteHostStatus, RemoteHostProbeResult, CommandSavingRecord} from "./types";
 import {isPathInside} from "./process";
 import type {AgentPreset,ProjectRecord,ManagedWorktreeRecord} from "./types";
 import type { PersonNote, UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
@@ -109,7 +109,17 @@ interface SearchHitRow {
   matched_at: number;
 }
 
+const HOST_SELECT = 'SELECT id,name,host,port,user,identity_file identityFile,ssh_config_alias sshConfigAlias,default_cwd defaultCwd,status,last_checked_at lastCheckedAt,probe_json probeJson,created_at createdAt,updated_at updatedAt FROM remote_hosts';
+type HostRow = Omit<RemoteHostRecord,"probe"> & {probeJson:string|null};
+function mapHost({probeJson, ...host}: HostRow): RemoteHostRecord {
+  return {...host, host:host.host ?? undefined, port:host.port ?? undefined, user:host.user ?? undefined,
+    identityFile:host.identityFile ?? undefined, sshConfigAlias:host.sshConfigAlias ?? undefined,
+    lastCheckedAt:host.lastCheckedAt ?? undefined, probe:probeJson ? JSON.parse(probeJson) : undefined};
+}
+
 interface SessionRow {
+  remote_host_id: string | null;
+  remote_cwd: string | null;
   last_message_id: string | null;
   unread:number;
   channel_source:string|null;
@@ -206,6 +216,12 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS managed_worktrees(path TEXT PRIMARY KEY,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agent_presets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS remote_hosts (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT, port INTEGER, user TEXT, identity_file TEXT,
+        ssh_config_alias TEXT, default_cwd TEXT NOT NULL DEFAULT '~', status TEXT NOT NULL DEFAULT 'unknown',
+        last_checked_at INTEGER, probe_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_hosts_alias ON remote_hosts(ssh_config_alias) WHERE ssh_config_alias IS NOT NULL;
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -226,6 +242,9 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       );
     `);
     const columns = this.db.query<{name:string}, []>("PRAGMA table_info(sessions)").all().map(c => c.name);
+    if (!columns.includes("remote_host_id")) this.db.exec("ALTER TABLE sessions ADD COLUMN remote_host_id TEXT");
+    if (!columns.includes("remote_cwd")) this.db.exec("ALTER TABLE sessions ADD COLUMN remote_cwd TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_remote_host ON sessions(remote_host_id)");
     if (!columns.includes("archived_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN archived_at INTEGER");
     if (!columns.includes("group_name")) this.db.exec("ALTER TABLE sessions ADD COLUMN group_name TEXT");
     if (!columns.includes("pinned_at")) this.db.exec("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER");
@@ -713,6 +732,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   }
 
   createSession(input: {
+    remoteHostId?: string;
+    remoteCwd?: string;
     channelSource?:string;
     reasoningEffort?: SessionRecord["reasoningEffort"];
     parentSessionId?: string;
@@ -727,6 +748,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     const now = Date.now();
     const record: SessionRecord = {
       id: crypto.randomUUID(),
+      remoteHostId: input.remoteHostId, remoteCwd: input.remoteCwd,
       unread:false, lastReadAt:now, channelSource:input.channelSource,
       parentSessionId: input.parentSessionId,
       workerRole: input.workerRole,
@@ -742,8 +764,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     };
     this.db
       .query(
-        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort, last_read_at, channel_source)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, backend_id, model, cwd, created_at, updated_at, group_name, parent_session_id, worker_role, isolated, reasoning_effort, last_read_at, channel_source, remote_host_id, remote_cwd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -758,6 +780,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         record.workerRole ?? null,
         record.isolated ? 1 : 0,
         record.reasoningEffort ?? null, now, record.channelSource ?? null,
+        record.remoteHostId ?? null, record.remoteCwd ?? null,
       );
     return record;
   }
@@ -774,6 +797,41 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     );
     return result.changes ? this.getSession(id) : null;
   }
+
+  readonly remoteHosts = {
+    list: (): RemoteHostRecord[] => this.db.query<HostRow,[]>(HOST_SELECT+" ORDER BY name,id").all().map(mapHost),
+    get: (id:string): RemoteHostRecord | null => {
+      const row = this.db.query<HostRow,[string]>(HOST_SELECT+" WHERE id=?").get(id);
+      return row && mapHost(row);
+    },
+    getByAlias: (alias:string): RemoteHostRecord | null => {
+      const row = this.db.query<HostRow,[string]>(HOST_SELECT+" WHERE ssh_config_alias=?").get(alias);
+      return row && mapHost(row);
+    },
+    create: (input:RemoteHostInput): RemoteHostRecord => {
+      const id = crypto.randomUUID(), now = Date.now();
+      this.db.run("INSERT INTO remote_hosts(id,name,host,port,user,identity_file,ssh_config_alias,default_cwd,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [id,input.name,input.host??null,input.port??null,input.user??null,input.identityFile??null,input.sshConfigAlias??null,input.defaultCwd??"~",now,now]);
+      return this.remoteHosts.get(id)!;
+    },
+    update: (id:string, patch:RemoteHostPatch): RemoteHostRecord | null => {
+      const current = this.remoteHosts.get(id);
+      if (!current) return null;
+      const h = {...current,...patch};
+      this.db.run("UPDATE remote_hosts SET name=?,host=?,port=?,user=?,identity_file=?,ssh_config_alias=?,default_cwd=?,updated_at=?,status='unknown',last_checked_at=NULL,probe_json=NULL WHERE id=?",
+        [h.name,h.host??null,h.port??null,h.user??null,h.identityFile??null,h.sshConfigAlias??null,h.defaultCwd,Date.now(),id]);
+      return this.remoteHosts.get(id);
+    },
+    updateProbe: (id:string, status:RemoteHostStatus, probe:RemoteHostProbeResult) => {
+      this.db.run("UPDATE remote_hosts SET status=?,last_checked_at=?,probe_json=?,updated_at=? WHERE id=?",
+        [status,probe.checkedAt,JSON.stringify(probe),Date.now(),id]);
+      return this.remoteHosts.get(id);
+    },
+    delete: (id:string) => this.transaction(() => {
+      this.db.run("UPDATE sessions SET remote_host_id=NULL,remote_cwd=NULL WHERE remote_host_id=?", [id]);
+      return this.db.run("DELETE FROM remote_hosts WHERE id=?", [id]).changes > 0;
+    }),
+  };
 
   readonly people = {
     list: (q = ""): PersonNote[] => {
@@ -957,15 +1015,17 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
 
   listSessions(filter: SessionListFilter = {}): SessionRecord[] {
     const group = filter.group;
+    const remote = filter.remoteHostId;
+    const hostSql = remote === "local" ? " AND s.remote_host_id IS NULL" : remote ? " AND s.remote_host_id = ?" : "";
     const favSql = filter.favorite ? " AND s.favorite = 1" : "";
     const rows = this.db.query<SessionRow, string[]>(`
-      ${SESSION_QUERY} WHERE ${archiveCondition(filter.archived)}${group ? " AND s.group_name = ?" : ""}${favSql}
+      ${SESSION_QUERY} WHERE ${archiveCondition(filter.archived)}${group ? " AND s.group_name = ?" : ""}${favSql}${hostSql}
       ORDER BY (s.pinned_at IS NULL) ASC, s.pinned_at DESC, s.updated_at DESC, s.rowid DESC
-    `).all(...(group ? [group] : []));
+    `).all(...(group ? [group] : []), ...(remote && remote !== "local" ? [remote] : []));
     // SQLite lower() is ASCII-only. Match literal substrings, including % and _.
     const q = foldCase(filter.q?.trim() ?? "");
     const matches = q ? rows.filter(row =>
-      [row.title, row.group_name, row.cwd].some(value => value !== null && foldCase(value).includes(q))
+      [row.title, row.group_name, row.cwd, row.remote_cwd].some(value => value !== null && foldCase(value).includes(q))
     ) : rows;
     return matches.map(this.mapSession);
   }
@@ -1084,6 +1144,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     const tables: Record<string, number> = {};
     for (const table of [
       "sessions",
+      "remote_hosts",
       "people_notes",
       "messages",
       "branches",
@@ -1211,6 +1272,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       const child = this.createSession({
         title: "分支 · " + parent.title,
         cwd: parent.cwd,
+        remoteHostId: parent.remoteHostId, remoteCwd: parent.remoteCwd,
         groupName: parent.groupName,
         backendId,
         model: backendId === parent.backendId ? parent.model : undefined,
@@ -1323,6 +1385,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       title: patch.title ?? current.title,
       backendId: patch.backendId ?? current.backendId,
       cwd: patch.cwd ?? current.cwd,
+      remoteHostId: patch.remoteHostId === null ? undefined : patch.remoteHostId ?? current.remoteHostId,
+      remoteCwd: patch.remoteHostId === null || patch.remoteCwd === null ? undefined : patch.remoteCwd ?? current.remoteCwd,
       groupName: "groupName" in patch ? patch.groupName?.trim() || undefined : current.groupName,
       archivedAt: patch.archived === undefined ? current.archivedAt
         : patch.archived ? current.archivedAt ?? Date.now() : undefined,
@@ -1336,7 +1400,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     this.db
       .query(
         `UPDATE sessions
-         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?, pinned_at = ?, favorite = ?, isolated = ?, reasoning_effort = ?, keep_working = ?
+         SET title = ?, backend_id = ?, model = ?, cwd = ?, updated_at = ?, archived_at = ?, group_name = ?, pinned_at = ?, favorite = ?, isolated = ?, reasoning_effort = ?, keep_working = ?, remote_host_id = ?, remote_cwd = ?
          WHERE id = ?`,
       )
       .run(
@@ -1350,6 +1414,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         updated.pinnedAt ?? null,
         updated.favorite ? 1 : 0,
         updated.isolated ? 1 : 0, updated.reasoningEffort ?? null, updated.keepWorking ? 1 : 0,
+        updated.remoteHostId ?? null, updated.remoteCwd ?? null,
         id,
       );
     return updated;
@@ -1581,6 +1646,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   private mapSession(row: SessionRow): SessionRecord {
     return {
       id: row.id,
+      remoteHostId: row.remote_host_id ?? undefined, remoteCwd: row.remote_cwd ?? undefined,
       lastMessageId: row.last_message_id ?? undefined,
       lastReadAt:row.last_read_at ?? row.updated_at, unread:!!row.unread, channelSource:row.channel_source ?? undefined,
       parentSessionId: row.parent_session_id ?? undefined,

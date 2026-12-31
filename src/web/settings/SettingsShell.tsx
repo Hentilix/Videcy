@@ -30,6 +30,7 @@ import { SchedulerSection } from "./sections/SchedulerSection";
 import { McpSection } from "./sections/McpSection";
 import { WebSearchSection } from "./sections/WebSearchSection";
 import { GitSection } from "./sections/GitSection";
+import { RemoteHostsSection } from "./sections/RemoteHostsSection";
 import { ProjectsSection } from "./sections/ProjectsSection";
 import { AgentsSection } from "./sections/AgentsSection";
 const Channels = createLazy(()=>import("./sections/ChannelsSection"));
@@ -66,6 +67,7 @@ const tabs: Record<SettingsTab, string> = {
   providers: "提供商",
   agents: "智能体团队",
   projects: "项目",
+  remoteHosts: "远程主机",
   skills: "技能",
   mcp: "MCP",
   scheduler: "定时任务",
@@ -466,6 +468,7 @@ export function SettingsShell(props: SettingsModalProps) {
                   {tab === "mcp" && <McpSection {...section} />}
                   {tab === "webSearch" && <WebSearchSection />}
                   {tab === "git" && <GitSection {...section} />}
+                  {tab === "remoteHosts" && <RemoteHostsSection {...section} onChanged={props.onRemoteHostsChanged} />}
                   {tab === "projects" && <ProjectsSection {...section} />}
                   {tab === "agents" && <AgentsSection {...section} backends={backends} />}
                   {tab === "chat" && <ChatSection backends={backends} />}

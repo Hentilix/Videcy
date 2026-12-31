@@ -681,6 +681,7 @@ export function resolvePromptTemplate(text: string, values: Record<string, strin
 export type SettingsTab = "personalAgent" | "channels" | "imageGen" | "people" | "network" | "data" | "themes" | "voice" | "tokenSavings"
   | "agents"
   | "projects"
+  | "remoteHosts"
   | "skills"
   | "mcp"
   | "scheduler"
@@ -863,6 +864,7 @@ export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
   { id: "webSearch.mcpServer", tab: "webSearch", label: "MCP搜索服务器" },
   { id: "webSearch.mcpTool", tab: "webSearch", label: "MCP搜索工具" },
   { id: "agents", tab: "agents", label: "智能体团队 专家花名册" },
+  { id: "remoteHosts", tab: "remoteHosts", label: "远程主机 SSH 云电脑" },
   { id: "projects", tab: "projects", label: "项目 置顶引用" },
   { id: "skills", tab: "skills", label: "技能 目录 同步外部CLI" },
   { id: "mcp", tab: "mcp", label: "MCP 服务器 模板" },

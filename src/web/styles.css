@@ -1031,6 +1031,8 @@ textarea:disabled {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+.artifact-search-row > :only-child { grid-column:1 / -1; }
+.artifact-panel > .artifact-meta { padding:6px 12px;overflow-wrap:anywhere; }
 .artifact-search {
   width: 100%;
   background: var(--surface-subtle);
@@ -1623,7 +1625,7 @@ button.artifact-tree-row {
   display:flex;align-items:center;gap:8px;min-height:44px;
   justify-content:space-between;border-bottom:1px solid var(--border);padding:9px 0;
 }
-.settings-body:is([data-section=agents],[data-section=projects],[data-section=plugins],[data-section=skills],[data-section=mcp],[data-section=scheduler]) .setting-row {flex-wrap:wrap}
+.settings-body:is([data-section=agents],[data-section=projects],[data-section=remoteHosts],[data-section=plugins],[data-section=skills],[data-section=mcp],[data-section=scheduler]) .setting-row {flex-wrap:wrap}
 .settings-body textarea { resize:vertical; }
 .setting-group > textarea { display:block;width:100%;margin-top:12px; }
 .setting-row > textarea { width:50%; }
@@ -1727,7 +1729,7 @@ button.artifact-tree-row {
   text-overflow: ellipsis;
 }
 .workers-bar .session-run-dot, .board-card .session-run-dot { display: inline-block; }
-.session-worker-tag, .board-meta [data-priority] {
+.session-worker-tag, .session-remote-tag, .board-meta [data-priority] {
   display: inline-block;
   font-size: var(--text-xs);
   padding: 2px 6px;
@@ -1930,6 +1932,16 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .device span,.group-heading span,.session-title,.breadcrumb>*,.composer-actions span,.outline-panel button { min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
 .device span { flex:1;color:var(--muted);text-align:left; }
 .device i { width:6px;height:6px;flex:none;border-radius:50%;background:var(--text-tertiary); }
+#device-info button { display:flex;align-items:center;gap:8px;overflow-wrap:anywhere; }
+#device-info button[aria-pressed=true] { font-weight:600; }
+#device-info input { width:100%;min-width:0; }
+.remote-host-dot { display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;background:var(--text-tertiary); }
+.remote-host-dot[data-status=online] { background:var(--ok); }
+.remote-host-dot[data-status=offline] { background:var(--err); }
+[data-section=remoteHosts] .setting-row>div { flex:1;min-width:min(180px,100%);overflow-wrap:anywhere; }
+[data-section=remoteHosts] .row-title-btn { max-width:100%;gap:6px; }
+.setting-row .remote-host-tools { display:flex;align-items:center;flex-wrap:wrap;gap:5px;color:var(--text-secondary); }
+.remote-host-tools span { padding:1px 4px;background:var(--surface-active);border-radius:var(--radius-sm); }
 .device i.online { background:var(--ok); }
 .device svg:last-child { margin-left:auto; }
 .session-list { flex:1;overflow:auto;overflow-x:hidden;margin-right:-4px;padding-right:4px;scrollbar-width:thin; }
@@ -1944,7 +1956,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .session-item.active { --row-bg:var(--surface-active);background:var(--row-bg);font-weight:550; }
 .session-item svg { color:var(--muted);width:14px; }
 .session-item time { margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap;font-weight:400; }
-.session-item .session-worker-tag { max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.session-item :is(.session-worker-tag,.session-remote-tag) { max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .session-actions { position:absolute;right:1px;display:flex;background:linear-gradient(var(--row-bg, transparent),var(--row-bg, transparent)),var(--surface-sidebar);border-radius:var(--radius-sm); }
 .session-actions,.group-heading button+button,.msg-actions { opacity:0;pointer-events:none;transition:opacity var(--ease-ui); }
 .session-item:is(:hover,:focus-within) .session-actions,.group-heading:is(:hover,:focus-within) button+button,.msg:is(:hover,:focus-within) .msg-actions { opacity:1;pointer-events:auto; }
@@ -2087,7 +2099,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   &.device > span,
   &[data-composer-action] > span,
   & :where(svg, code, small, time, .artifact-size, .artifact-caret, .artifact-name,
-    .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .artifact-git-status, .search-highlight) {
+    .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .search-highlight) {
     transition-property: color, background-color;
     transition-duration: var(--hover-curtain-duration);
     transition-timing-function: var(--hover-curtain-ease);
@@ -2104,7 +2116,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
     &.device > span, & :is(small, time, .artifact-size, .artifact-caret), &.assistant {
       color: var(--hover-curtain-fg-muted);
     }
-    & :is(.badge, .artifact-count, .session-queue-badge, .session-worker-tag, .artifact-git-status, .search-highlight) {
+    & :is(.badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .search-highlight) {
       background: var(--hover-curtain-chip-bg);
       color: var(--hover-curtain-fg);
       border-color: transparent;
