@@ -209,7 +209,13 @@ export function CodeBlock({language, text,showLineNumbers,wordWrap}: {language: 
   }
   const diff = language === "diff" || language === "patch";
   return <div className="code-block" data-line-numbers={showLineNumbers===undefined?undefined:showLineNumbers?"on":"off"} data-word-wrap={wordWrap===undefined?undefined:wordWrap?"on":"off"}>
-    <div className="code-bar"><span>{language || "text"}</span><button className="btn" aria-live="polite" onClick={copy}>{copyLabel}</button></div>
+    <div className="code-bar">
+      <span className="code-bar-meta">
+        <span className="code-lang">{language || "text"}</span>
+        <span className="code-lines">{text.split("\n").length} 行</span>
+      </span>
+      <button className="btn" aria-live="polite" onClick={copy}>{copyLabel}</button>
+    </div>
     <pre><code>{diff||showLineNumbers ? text.split("\n").map((line, i) =>
       <Fragment key={i}>{i > 0 && "\n"}{showLineNumbers&&<span className="code-line-no" aria-hidden="true">{i+1}</span>}<span className={diff?diffClass(line):undefined}>{diff ? line : renderHighlightedCode(line, language)}</span></Fragment>
     ) : renderHighlightedCode(text, language)}</code></pre>

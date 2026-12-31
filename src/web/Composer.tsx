@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type ChangeEventHandler,
 } from "react";
-import type { FollowUpBehavior, SendShortcut, ImageAttachment, SessionRecord, SessionUpdatePatch, ToolMetadata } from "../core/types";
+import type { FollowUpBehavior, SendShortcut, ImageAttachment, RemoteHostRecord, SessionRecord, SessionUpdatePatch, ToolMetadata } from "../core/types";
 import { Icon } from "./icons";
 import { pathBasename } from "./Sidebar";
 
@@ -40,6 +40,8 @@ type Props = {
   model: string;
   modelPicker: ReactNode;
   directories: string[];
+  remoteHostStatus?: RemoteHostRecord["status"];
+  remoteTerminalBusy?: boolean;
   request: (url: string, init?: RequestInit) => Promise<Response>;
   reportError: (err: unknown) => void;
 };
@@ -100,7 +102,9 @@ export function Composer(p: Props) {
   function toggle(value: Menu) {
     setMenu(menu === value ? undefined : value);
   }
+  const cwdLocked = p.locked || p.remoteTerminalBusy;
   function saveCwd(cwd: string) {
+    if (cwdLocked) return;
     p.patch(s?.remoteHostId ? { remoteCwd:cwd } : { cwd }, () => setMenu(current => current === "cwd" ? undefined : current));
   }
   function expand() {
@@ -257,7 +261,7 @@ export function Composer(p: Props) {
                   aria-label={s?.remoteHostId?"远程工作目录":"工作目录"}
                   placeholder="工作目录"
                   value={cwdDraft}
-                  disabled={p.locked}
+                  disabled={cwdLocked}
                   onChange={e => setCwdDraft(e.target.value)}
                   onKeyDown={e => {
                     if (isImeEvent(e, composingRef)) return;
@@ -267,7 +271,7 @@ export function Composer(p: Props) {
                     }
                   }}
                 />
-                <button className="btn" type="button" disabled={p.locked} onClick={() => saveCwd(cwdDraft)}>
+                <button className="btn" type="button" disabled={cwdLocked} onClick={() => saveCwd(cwdDraft)}>
                   保存目录
                 </button>
                 <button className="btn" type="button" onClick={() => setMenu(undefined)}>取消编辑</button>
@@ -276,7 +280,7 @@ export function Composer(p: Props) {
                 <button
                   key={cwd}
                   title={cwd}
-                  disabled={p.locked}
+                  disabled={cwdLocked}
                   onClick={() => saveCwd(cwd)}
                 >
                   {cwd}
@@ -428,18 +432,21 @@ export function Composer(p: Props) {
           <Icon name="more" />
         </button>
         <button
+          className="composer-pill"
           data-composer-action="select-cwd"
           title={s?.remoteCwd ?? s?.cwd}
-          disabled={p.locked || !s}
+          disabled={cwdLocked || !s}
           onClick={() => {
             setCwdDraft(s!.remoteCwd ?? s!.cwd);
             toggle("cwd");
           }}
         >
+          {s?.remoteHostId && <i className="remote-host-dot" data-status={p.remoteHostStatus ?? "unknown"} />}
           <Icon name="files" />
           <span>{pathBasename(s?.remoteCwd ?? s?.cwd ?? "") || "目录"}</span>
         </button>
         <button
+          className="composer-pill"
           data-composer-action="reasoning-effort"
           disabled={p.locked || !s}
           title="推理强度"
@@ -449,6 +456,7 @@ export function Composer(p: Props) {
           <span>{effortSupported ? "推理 · " + efforts[s?.reasoningEffort ?? "default"] : "不支持"}</span>
         </button>
         <button
+          className="composer-pill"
           data-composer-action="select-model"
           disabled={!s}
           title={p.model}

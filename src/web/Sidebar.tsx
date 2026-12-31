@@ -4,6 +4,23 @@ import { Icon, type IconName } from "./icons";
 
 export const pathBasename = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop();
 export const projectName = (s: SessionRecord) => s.groupName?.trim() || pathBasename(s.remoteCwd || s.cwd) || "对话";
+export function collectRecentDirectories(
+  sessions: SessionRecord[], remoteHostId: string | undefined, excludeCwd?: string, fallbackCwd?: string, limit = 5,
+): string[] {
+  if (limit <= 0) return [];
+  const recent = new Set<string>();
+  for (const s of sessions.filter(s => s.remoteHostId === remoteHostId).sort((a,b) => b.updatedAt - a.updatedAt)) {
+    const cwd = remoteHostId ? s.remoteCwd : s.cwd;
+    if (cwd && cwd !== excludeCwd) recent.add(cwd);
+    if (recent.size >= limit) break;
+  }
+  const dirs = [...recent];
+  if (fallbackCwd && fallbackCwd !== excludeCwd && !recent.has(fallbackCwd)) {
+    if (dirs.length === limit) dirs.pop();
+    dirs.push(fallbackCwd);
+  }
+  return dirs;
+}
 const VISIBLE_LIMIT = 4;
 function relativeTime(time: number, now: number) {
   const minutes = Math.floor((now - time) / 60000);
@@ -32,6 +49,7 @@ type Props = {
   remoteHosts: RemoteHostRecord[];
   selectedRemoteHostId?: string;
   remoteCwdDraft: string;
+  recentRemoteCwds?: string[];
   setRemoteCwd: (value:string) => void;
   selectHost: (host?:RemoteHostRecord) => void;
   manageHosts: () => void;
@@ -147,7 +165,7 @@ export function Sidebar(p: Props) {
         <span className="session-title" title={s.title}>
           {s.title}
         </span>
-        {isUnread(s) && <small aria-label="未读">●</small>}
+        {isUnread(s) && <span className="session-unread-dot" aria-label="未读" />}
         {s.remoteHostId && <small className="session-remote-tag">{p.remoteHosts.find(h=>h.id===s.remoteHostId)?.name ?? "远程"}</small>}
         {s.workerRole && <small className="session-worker-tag">{s.workerRole}</small>}
         {!!run?.queue.length && <span className="session-queue-badge">+{run.queue.length}</span>}
@@ -254,6 +272,11 @@ export function Sidebar(p: Props) {
           <label>远程工作目录
             <input aria-label="远程工作目录" value={p.remoteCwdDraft} onChange={e=>p.setRemoteCwd(e.target.value)}/>
           </label>
+          {!!p.recentRemoteCwds?.length && <div className="device-recent-cwds">
+            {p.recentRemoteCwds.map(cwd =>
+              <button key={cwd} title={cwd} onClick={() => p.setRemoteCwd(cwd)}><Icon name="files" /><span>{cwd}</span></button>
+            )}
+          </div>}
           <button className="btn btn-primary device-create-btn" disabled={p.busy} onClick={()=>{closeDevices();p.create()}}>在此主机新建会话</button>
         </>}
         <div className="menu-divider" role="separator" />
@@ -275,6 +298,7 @@ export function Sidebar(p: Props) {
               >
                 <Icon name={collapsed[name] === true ? "forward" : "files"} />
                 <span>{name}</span>
+                <span className="group-count">{roots.length}</span>
               </button>
               <button title="在此项目中新建聊天" disabled={p.busy} onClick={() => p.create(roots[0])}>
                 <Icon name="plus" />

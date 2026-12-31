@@ -1,7 +1,8 @@
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Icon } from "./icons";
 import type { SessionSearchHit } from "../core/types";
 
-export type CommandPaletteGroup = "action" | "session" | "message" | "command" | "backend" | "preset";
+export type CommandPaletteGroup = "action" | "remote" | "session" | "message" | "command" | "backend" | "preset";
 
 export interface CommandPaletteItem {
   id: string;
@@ -27,7 +28,7 @@ export interface CommandPaletteProps {
 }
 
 const groups: Record<CommandPaletteGroup, string> = {
-  action:"快捷操作", session:"会话跳转", message:"历史消息", command:"斜杠命令", backend:"切换订阅", preset:"Agent 预设",
+  action:"快捷操作", remote:"远程主机", session:"会话跳转", message:"历史消息", command:"斜杠命令", backend:"切换订阅", preset:"Agent 预设",
 };
 
 const MAX_SEARCH_QUERY_LEN = 200;
@@ -153,10 +154,15 @@ function PaletteDialog({items, onClose, onSearchMessages, onSelectSearchHit, act
     <div className="command-palette" role="dialog" aria-modal="true" aria-label="命令面板"
       onKeyDown={e => {
         if (e.nativeEvent.isComposing) return;
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const ctrl = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+        const down = e.key === "ArrowDown" || (ctrl && e.key.toLowerCase() === "n");
+        if (!query && (e.key === "Home" || e.key === "End")) {
+          e.preventDefault();
+          setIndex(e.key === "Home" ? 0 : Math.max(0, filtered.length - 1));
+        } else if (down || e.key === "ArrowUp" || (ctrl && e.key.toLowerCase() === "p")) {
           e.preventDefault();
           const count = filtered.length;
-          if (count) setIndex((activeIndex + (e.key === "ArrowDown" ? 1 : -1) + count) % count);
+          if (count) setIndex((activeIndex + (down ? 1 : -1) + count) % count);
         } else if (e.key === "Enter") {
           e.preventDefault();
           select(selected);
@@ -168,10 +174,15 @@ function PaletteDialog({items, onClose, onSearchMessages, onSelectSearchHit, act
           input.current!.focus();
         }
       }}>
-      <input ref={input} className="command-palette-input" placeholder="搜索操作、会话、历史消息、命令、订阅或预设"
-        role="combobox" aria-label="搜索命令" aria-expanded="true" aria-controls="palette-options"
-        aria-activedescendant={selected && "palette-option-" + activeIndex} value={query}
-        onChange={e => { setQuery(e.target.value); setIndex(0); }} />
+      <div className="command-palette-search">
+        <Icon name="search" />
+        <input ref={input} className="command-palette-input" placeholder="搜索操作、主机、会话、历史消息、命令、订阅或预设"
+          role="combobox" aria-label="搜索命令" aria-expanded="true" aria-controls="palette-options"
+          aria-activedescendant={selected && "palette-option-" + activeIndex} value={query}
+          onChange={e => { setQuery(e.target.value); setIndex(0); }} />
+        {query && <button type="button" className="icon-btn" aria-label="清空搜索" data-action="clear-palette-query"
+          onClick={() => { setQuery(""); setIndex(0); input.current!.focus(); }}><Icon name="close" /></button>}
+      </div>
       <div className="command-palette-list" id="palette-options" role="listbox" aria-label="搜索结果">
         {searching && <div className="command-palette-status">正在检索历史消息…</div>}
         {queryTooLong && <div className="command-palette-status">跨会话搜索关键词最多支持 {MAX_SEARCH_QUERY_LEN} 个字符</div>}
@@ -196,7 +207,12 @@ function PaletteDialog({items, onClose, onSearchMessages, onSelectSearchHit, act
           </button>
         </Fragment>)}
       </div>
-      <div className="command-palette-hints">↑ ↓ 选择 · Enter 执行 · Esc 关闭 · ⌘⇧F 跨会话搜索</div>
+      <div className="command-palette-hints">
+        <span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span>
+        <span><kbd>Enter</kbd> 执行</span>
+        <span><kbd>Esc</kbd> 关闭</span>
+        <span><kbd>⌘⇧F</kbd> 跨会话搜索</span>
+      </div>
     </div>
   </div>;
 }

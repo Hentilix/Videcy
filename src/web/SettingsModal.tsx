@@ -4,7 +4,7 @@ import { createLazy, LazyPanelBoundary } from "./LazyPanel";
 const LazySettingsShell = createLazy(async () => ({ default: (await import("./settings/SettingsShell")).SettingsShell }));
 
 export interface SettingsModalProps {
-  onRemoteHostsChanged?: (saved?: RemoteHostRecord) => void;
+  onRemoteHostsChanged?: (saved?: RemoteHostRecord, deletedId?: string) => void;
   plugins: import("../core/types").PluginStatus[];
   refreshPlugins:()=>Promise<void>;
   initialTab?:import("../core/settings-schema").SettingsTab;

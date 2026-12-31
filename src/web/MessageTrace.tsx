@@ -1,3 +1,4 @@
+import { Icon } from "./icons";
 import {CodeBlock} from "./Markdown";
 import { mergeUsage } from "../core/context";
 import type { MessageTraceMeta, ToolCardExpandMode } from "../core/types";
@@ -29,13 +30,24 @@ export function MessageTrace({showEditDiffPreview=true,thinking, toolCalls, stre
   ) : [];
   return <>
     {typeof thinking === "string" && thinking && <details className="trace-thinking" open={!autoCollapseReasoning || (streaming && !hasOutputText)}>
-      <summary>思考</summary><pre>{thinking}</pre>
+      <summary>
+        <span className="trace-chevron"><Icon name="forward" /></span>思考
+        <span className="trace-summary-meta">{streaming && !hasOutputText ? "推理中…" : thinking.split("\n").length + " 行"}</span>
+      </summary>
+      <pre>{thinking}</pre>
     </details>}
     {tools.map(tool => (
       <details key={tool.id} className="trace-tool" data-status={tool.status}
         open={toolCardDefaultExpand==="always" || (toolCardDefaultExpand==="auto" && tool.status!=="ok")}>
-        <summary>{tool.name} · <span>{tool.status}</span></summary>
+        <summary>
+          <span className="trace-chevron"><Icon name="forward" /></span>
+          <span className="trace-status-dot" />
+          <code className="trace-tool-name">{tool.name}</code>
+          <span className="trace-status-pill">{{running:"运行中",ok:"完成",error:"失败"}[tool.status]}</span>
+        </summary>
+        <div className="trace-io-label">参数</div>
         <pre>{typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input, null, 2)}</pre>
+        {tool.output !== undefined && <div className="trace-io-label">结果</div>}
         {tool.output !== undefined && (["workspace_write_file","workspace_hashline_edit"].includes(tool.name)&&tool.output.includes("\n@@ ")?
         <div data-diff-preview={showEditDiffPreview?"on":"off"}><pre>{tool.output.split("\n",1)[0]}</pre>
         {showEditDiffPreview&&<CodeBlock language="diff" text={tool.output.slice(tool.output.indexOf("\n")+1)}/>}</div>:<pre>{tool.output}</pre>)}

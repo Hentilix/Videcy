@@ -964,3 +964,29 @@ test("Claude anonymous deltas belong to the next snapshot when only snapshot IDs
   ]);
   await checkAgentTranscript("claude", frames, chunks);
 });
+
+for (const interleaved of [true, false]) {
+  test("SSH redacts " + (interleaved ? "stdout across stderr noise" : "a split across stdout and stderr"), async () => {
+    await api("settings/secrets/SSH_TEST", "PUT", { value: "hidden-value" });
+    executable("emit", "printf hidden-; sleep .05; " +
+      (interleaved ? "echo noise >&2; sleep .05; echo value" : "echo value >&2"));
+    const { runId } = await run("emit");
+    const live = await (await stream(runId)).text();
+    const replay = await (await stream(runId)).text();
+    expect(replay).toBe(live);
+    for (const raw of [live, replay]) {
+      expect(raw).not.toContain("hidden-value");
+      expect(raw).toContain("[REDACTED]");
+      const chunks = events(raw);
+      expect(chunks.at(-1)).toMatchObject({type:"exit", exitCode:0});
+      const output = (channel?: string) =>
+        chunks.filter(e => !channel || e.type === channel).map(e => e.text).join("");
+      expect(output()).not.toContain("hidden-value");
+      expect(output()).toContain("[REDACTED]");
+      if (interleaved) {
+        expect(output("stderr")).toBe("noise\n");
+        expect(output("stdout")).toBe("[REDACTED]\n");
+      }
+    }
+  });
+}

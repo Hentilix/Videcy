@@ -57,14 +57,14 @@ export function RemoteHostsSection({
   ask,
   submit,
   onChanged,
-}: SectionProps & { onChanged?: (saved?: RemoteHostRecord) => void }) {
+}: SectionProps & { onChanged?: (saved?: RemoteHostRecord, deletedId?: string) => void }) {
   const { data, reload, error } = useResource<{ hosts: RemoteHostRecord[] }>(base + "hosts");
   const [draft, set] = useState<Partial<RemoteHostRecord>>({});
   const [importing, setImporting] = useState(false);
   function write(route: string, method: string, body?: object) {
     void submit(async () => {
-      const result = await resource<{ host?: RemoteHostRecord }>(base + route, { method, body: JSON.stringify(body) });
-      onChanged?.(method === "PUT" ? result.host : undefined);
+      const result = await resource<{ host?: RemoteHostRecord; id?: string }>(base + route, { method, body: JSON.stringify(body) });
+      onChanged?.(method === "PUT" ? result.host : undefined, method === "DELETE" ? result.id : undefined);
       reload();
       open();
     });

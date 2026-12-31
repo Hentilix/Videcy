@@ -5,7 +5,7 @@ import {playSound} from "./sound";
 import {SETTINGS_DEFAULTS} from "../core/settings-schema";
 import {Composer} from "./Composer";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Sidebar } from "./Sidebar";
+import { collectRecentDirectories, Sidebar } from "./Sidebar";
 import { TopBar, type RightPanel } from "./TopBar";
 import { OutlinePanel } from "./OutlinePanel";
 import { Icon } from "./icons";
@@ -134,6 +134,12 @@ async function api(path: string, init?: RequestInit) {
   const res = await fetch(path, init);
   if (!res.ok) throw new Error(await readApiError(res, `${init?.method ?? "GET"} ${path}`));
   return res;
+}
+
+async function remoteTerminalRunning(key: string, signal: AbortSignal) {
+  const res = await api("/api/ext/remote-hosts/runs?" + key, {signal});
+  const {runs}: {runs: {status:string}[]} = await res.json();
+  return runs.some(run => run.status === "running");
 }
 
 function errorText(error: unknown) {
@@ -341,9 +347,10 @@ export function App() {
   const [historyIndex,setHistoryIndex]=useState(-1);
   const [backends, setBackends] = useState<BackendInfo[] | null>(null);
   const [remoteHosts,setRemoteHosts] = useState<RemoteHostRecord[]>([]);
-  const [selectedRemoteHostId,setSelectedRemoteHostId] = useState<string>();
-  const [remoteCwdOverride,setRemoteCwdOverride] = useState<string>();
-  const remoteCwdDraft = remoteCwdOverride ?? remoteHosts.find(h=>h.id===selectedRemoteHostId)?.defaultCwd ?? "";
+  const [remoteSelection,setRemoteSelection] = useState<{id:string; cwd?:string}>();
+  const selectedRemoteHostId = remoteSelection?.id;
+  const selectedHost = remoteHosts.find(h=>h.id===selectedRemoteHostId);
+  const remoteCwdDraft = remoteSelection?.cwd ?? selectedHost?.defaultCwd ?? "";
   const [hostsRevision,reloadHosts] = useState(0);
   const [hostVersions,setHostVersions] = useState<Record<string,number>>({});
   const hostListRequest = useRef<AbortController | null>(null);
@@ -1260,10 +1267,13 @@ export function App() {
   }, [refreshSessions, selectSession]);
 
   const hostsEnabled = plugins.some(p=>p.name==="remote-hosts" && p.status==="loaded");
-  function onRemoteHostsChanged(saved?: RemoteHostRecord) {
-    if (saved) {
-      // A pending list may predate the PUT, and the next GET may fail.
-      hostListRequest.current?.abort();
+  function onRemoteHostsChanged(saved?: RemoteHostRecord, deletedId?: string) {
+    // A pending list may predate the mutation, and the next GET may fail.
+    if (saved || deletedId) hostListRequest.current?.abort();
+    if (deletedId) {
+      setRemoteHosts(hosts => hosts.filter(h => h.id !== deletedId));
+      setRemoteSelection(current => current?.id === deletedId ? undefined : current);
+    } else if (saved) {
       setRemoteHosts(hosts => hosts.some(h => h.id === saved.id)
         ? hosts.map(h => h.id === saved.id ? saved : h) : [...hosts, saved]);
       setHostVersions(versions => ({ ...versions, [saved.id]: (versions[saved.id] ?? 0) + 1 }));
@@ -1280,7 +1290,7 @@ export function App() {
     void api("/api/ext/remote-hosts/hosts",{signal:controller.signal}).then(r=>r.json()).then(({hosts}:{hosts:RemoteHostRecord[]})=>{
       if(controller.signal.aborted)return;
       setRemoteHosts(hosts);
-      setSelectedRemoteHostId(id=>hosts.some(h=>h.id===id)?id:undefined);
+      setRemoteSelection(current=>hosts.some(h=>h.id===current?.id)?current:undefined);
     }).catch(e=>{if(!controller.signal.aborted) reportError(e)});
     return ()=>controller.abort();
   },[hostsEnabled,hostsRevision,reportError]);
@@ -1417,12 +1427,28 @@ export function App() {
   const rowBusy = (id: string) => sessionBusy || runsBySession[id]?.running || sending.has(id) || reading === id;
 
   const patchPendingRef = useRef(false);
+  const [changingRemoteCwd, setChangingRemoteCwd] = useState<string>();
+  const cwdCheck = useRef<AbortController | null>(null);
   const patchSession = async (id: string, patch: SessionUpdatePatch, onSaved?: () => void) => {
     if (patchPendingRef.current || (rowBusy(id) && patch.keepWorking!==false)) return;
     patchPendingRef.current = true;
+    if (patch.remoteCwd !== undefined) setChangingRemoteCwd(id);
     setChangingSession(true);
     setChatError(null);
     try {
+      if (patch.remoteCwd !== undefined) {
+        if (!terminalKey || id !== activeSessionId) throw new Error("远程会话已变化，请重新选择工作目录");
+        const check = new AbortController();
+        cwdCheck.current = check;
+        const running = remoteSubmitting || await remoteTerminalRunning(terminalKey, check.signal);
+        if (check.signal.aborted) return;
+        cwdCheck.current = null;
+        if (running) {
+          refreshTerminal();
+          reportError("远程终端任务正在运行，请先停止任务再切换目录");
+          return;
+        }
+      }
       const res = await api(`/api/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -1442,9 +1468,11 @@ export function App() {
       }
       await refreshSessions();
     } catch (error) {
-      reportError(error);
+      if (!cwdCheck.current?.signal.aborted) reportError(error);
     } finally {
+      cwdCheck.current = null;
       patchPendingRef.current = false;
+      setChangingRemoteCwd(undefined);
       setChangingSession(false);
     }
   };
@@ -2068,6 +2096,71 @@ export function App() {
   const inspectorOpen = rightPanel === "inspector";
   const sideChatOpen = rightPanel === "sidechat";
   const artifactsOpen = typeof rightPanel === "object";
+  // Terminal scope matches /runs. Host edits invalidate file caches, not running tasks.
+  const terminalKey = activeSession?.remoteHostId
+    ? new URLSearchParams(workspace(activeSession, activeHost).query).toString() : undefined;
+  // Each activation starts locked until the panel or the background check confirms idle.
+  const [idleTerminalKey, setIdleTerminalKey] = useState<string>();
+  // A POST can outlive the panel. An empty /runs response before it settles is inconclusive.
+  const [submittingTerminals, setSubmittingTerminals] = useState(() => new Set<string>());
+  const remoteSubmitting = !!terminalKey && submittingTerminals.has(terminalKey);
+  const remoteTerminalBusy = remoteSubmitting || (!!terminalKey && idleTerminalKey !== terminalKey);
+  const setRemoteSubmitting = useCallback((pending: boolean) => {
+    if (!terminalKey) return;
+    if (pending) setIdleTerminalKey(undefined);
+    setSubmittingTerminals(current => {
+      const next = new Set(current);
+      if (pending) next.add(terminalKey);
+      else next.delete(terminalKey);
+      return next;
+    });
+  }, [terminalKey]);
+  const setRemoteTerminalBusy = useCallback((busy: boolean) => {
+    setIdleTerminalKey(busy ? undefined : terminalKey);
+  }, [terminalKey]);
+  const [terminalRefresh, setTerminalRefresh] = useState(0);
+  const refreshTerminal = useCallback(() => {
+    setIdleTerminalKey(undefined);
+    setTerminalRefresh(n => n + 1);
+  }, []);
+  useLayoutEffect(() => {
+    setIdleTerminalKey(undefined);
+    if (!terminalKey) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refreshTerminal();
+    };
+    window.addEventListener("focus", refreshTerminal);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cwdCheck.current?.abort();
+      window.removeEventListener("focus", refreshTerminal);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [terminalKey, refreshTerminal]);
+  useLayoutEffect(() => {
+    if (!terminalKey || remoteSubmitting || !remoteTerminalBusy || (tab === "chat" && artifactsOpen)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout>;
+    const checkRuns = async () => {
+      try {
+        const running = await remoteTerminalRunning(terminalKey, signal);
+        if (signal.aborted) return;
+        if (!running) return setRemoteTerminalBusy(false);
+      } catch (error) {
+        if (signal.aborted) return;
+        reportError(error);
+      }
+      timer = setTimeout(checkRuns, 1000);
+    };
+    void checkRuns();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [terminalKey, terminalRefresh, remoteSubmitting, remoteTerminalBusy, setRemoteTerminalBusy, tab, artifactsOpen, reportError]);
+  const [platform, setPlatform] = useState<string>();
+  useEffect(() => {
+    if (!artifactsOpen || activeSession?.remoteHostId || platform) return;
+    void api("/api/system/about").then(r => r.json()).then(info => setPlatform(info.platform)).catch(reportError);
+  }, [artifactsOpen, activeSession?.remoteHostId, platform, reportError]);
   const pluginVersion = plugins.map(p => `${p.name}:${p.status}:${p.loadedAt}`).join("|");
   useEffect(() => {
     workspaceFilesCacheRef.current.clear();
@@ -2564,6 +2657,7 @@ export function App() {
     const key=bindingLabel(id);
     return key ? label+" ("+key+")" : label;
   }
+  const currentModel = preset?.model || activeSession?.model || selectedBackend?.defaultModel;
   const paletteItems: CommandPaletteItem[] = paletteOpen ? [
     {id:"action:new",group:"action",label:"新建会话",keywords:"new session",disabled:sessionBusy,
       onSelect:() => createSession()},
@@ -2596,8 +2690,22 @@ export function App() {
       disabled:!activeSession || sessionBusy || exporting,onSelect:() => exportSession(activeSession!.id, "json")},
     {id:"action:import-json",group:"action",label:"导入会话 JSON",keywords:"import json restore",
       disabled:sessionBusy || importing,onSelect:() => importInputRef.current?.click()},
+    ...(hostsEnabled ? [{
+      id:"action:remote-hosts", group:"action" as const, label:"管理远程主机…", keywords:"ssh remote hosts 云电脑",
+      onSelect:() => setDialog("remoteHosts"),
+    }] : []),
+    ...(hostsEnabled ? remoteHosts : []).map((h): CommandPaletteItem => ({
+      id:"remote-host:"+h.id, group:"remote", label:h.name, description:h.defaultCwd, badge:"新建会话",
+      keywords:[h.host,h.sshConfigAlias,"ssh remote 云电脑"].join(" "), disabled:sessionBusy,
+      onSelect:() => {
+        setRemoteSelection({id:h.id});
+        return postSession(undefined,undefined,undefined,h.id,h.defaultCwd);
+      },
+    })),
     ...sessions.map((s): CommandPaletteItem => ({
-      id:"session:"+s.id,group:"session",label:s.title,description:[s.backendId,s.groupName].filter(Boolean).join(" · "),
+      id:"session:"+s.id,group:"session",label:s.title,
+      description:[s.backendId,s.groupName,remoteHosts.find(h=>h.id===s.remoteHostId)?.name,s.remoteCwd].filter(Boolean).join(" · "),
+      keywords:s.remoteHostId ? "ssh remote 远程 云电脑" : undefined,
       badge:runsBySession[s.id]?.running || reading === s.id ? "运行中" : undefined,
       active:s.id === activeSessionId,disabled:sessionBusy,onSelect:() => selectSession(s.id),
     })),
@@ -2652,7 +2760,9 @@ export function App() {
       <Sidebar collapseTitle={shortcutTitle("折叠侧栏","toggleSidebar")} ui={ui} onWidth={sidebarWidth=>void saveNamespace("ui",{sidebarWidth}).catch(reportError)} sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
         runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
         remoteHosts={remoteHosts} selectedRemoteHostId={selectedRemoteHostId} remoteCwdDraft={remoteCwdDraft}
-        setRemoteCwd={setRemoteCwdOverride} selectHost={h=>{setSelectedRemoteHostId(h?.id);setRemoteCwdOverride(undefined)}}
+        recentRemoteCwds={selectedHost && collectRecentDirectories(sessions,selectedHost.id,remoteCwdDraft,selectedHost.defaultCwd)}
+        setRemoteCwd={cwd=>setRemoteSelection(current=>current && {...current,cwd})}
+        selectHost={h=>setRemoteSelection(h && {id:h.id})}
         manageHosts={()=>setDialog("remoteHosts")}
         select={selectSession} create={project=>void createSession(undefined,project)} patch={patchSession}
         pendingDeleteId={pendingDeleteId} onConfirmDelete={handleDeleteSession} onCancelDelete={()=>setPendingDeleteId(null)}
@@ -2768,9 +2878,18 @@ export function App() {
             <div className="messages" ref={messagesRef}>
               {isLoadingMessages&&<div className="skeleton" aria-label="正在读取历史"/>}
               {!isLoadingMessages && !messagesFailed && messages.length === 0 && !streamingText && (
-                <div className="empty-state">{activeSession?"想聊点什么？":"选择会话或新建聊天"}
+                <div className="empty-state">
+                  <div className="empty-state-title">{activeSession ? "想聊点什么？" : "选择会话或新建聊天"}</div>
+                  {activeSession && <div className="empty-state-context">
+                    <i className="remote-host-dot" data-status={activeSession.remoteHostId ? activeHost?.status ?? "unknown" : kernelLive ? "online" : "offline"} />
+                    <span>{activeSession.remoteHostId ? activeHost?.name ?? "远程" : "本机"}</span>
+                    <code title={activeSession.remoteCwd ?? activeSession.cwd}>{activeSession.remoteCwd ?? activeSession.cwd}</code>
+                    <span>{[selectedBackend?.name ?? activeSession.backendId, currentModel].filter(Boolean).join(" · ")}</span>
+                  </div>}
                   {activeSession && settings?.chat.showSuggestionsOnEmpty && <div className="suggested-prompts">
-                    {["介绍这个项目的结构","检查当前改动","帮我制定测试计划"].map(text=>
+                    {(activeSession.remoteHostId
+                      ? ["梳理远程项目结构","检查远程开发环境","分析最近的构建日志"]
+                      : ["介绍这个项目的结构","检查当前改动","帮我制定测试计划"]).map(text=>
                       <button key={text} className="btn" disabled={composerDisabled} onClick={()=>handleInsertPrompt(text)}>{text}</button>)}
                   </div>}
                 </div>
@@ -2933,8 +3052,9 @@ export function App() {
                 repeat={lastUser?()=>void handleSend(lastUser.content,{repeat:lastUser}):undefined}
                 remove={()=>requestDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
                 request={api} reportError={reportError}
-                directories={[...new Set(sessions.filter(s=>s.remoteHostId===activeSession?.remoteHostId).map(s=>s.remoteHostId?s.remoteCwd:s.cwd))].filter((cwd):cwd is string=>!!cwd&&cwd!==(activeSession?.remoteCwd??activeSession?.cwd)).slice(0,5)}
-                model={preset?.model||activeSession?.model||selectedBackend?.defaultModel||selectedBackend?.name||activeSession?.backendId||"选择模型"}
+                directories={collectRecentDirectories(sessions,activeSession?.remoteHostId,activeSession?.remoteCwd ?? activeSession?.cwd,activeHost?.defaultCwd)}
+                remoteHostStatus={activeHost?.status} remoteTerminalBusy={remoteTerminalBusy}
+                model={currentModel||selectedBackend?.name||activeSession?.backendId||"选择模型"}
                 modelPicker={<>
           <div className="backend-picker">
             <label htmlFor="backend-select">后端</label>
@@ -3079,6 +3199,12 @@ export function App() {
                 ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
                 key={workspaceKey}
                 remoteHostId={activeSession.remoteHostId} remoteCwd={activeSession.remoteCwd} remoteHostName={activeHost?.name} remoteHostStatus={activeHost?.status}
+                platform={platform} system={settings?.system} sessionLocked={locked}
+                changingRemoteCwd={changingRemoteCwd === activeSession.id}
+                terminalRefresh={terminalRefresh} remoteSubmitting={remoteSubmitting} onRemoteSubmittingChange={setRemoteSubmitting}
+                remoteTerminalBusy={remoteTerminalBusy} onRemoteTerminalBusyChange={setRemoteTerminalBusy}
+                onChangeRemoteCwd={nextCwd => void patchSession(activeSession.id, {remoteCwd:nextCwd})}
+                onManageRemoteHosts={() => setDialog("remoteHosts")}
                 sessionId={activeSession.id}
                 cwd={activeSession.cwd}
                 pluginVersion={pluginVersion}

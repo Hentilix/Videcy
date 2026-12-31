@@ -306,7 +306,7 @@ body,
 
 .empty-state {
   margin: auto;
-  max-width: var(--measure-reading);
+  max-width: min(100%, var(--measure-reading));
   padding: 32px 12px;
   line-height: 1.6;
   text-wrap: balance;
@@ -314,6 +314,27 @@ body,
   color: var(--muted);
   font-size: var(--text-body);
 }
+
+.empty-state-title { color: var(--text); font-size: 23px; font-weight: 600; letter-spacing: -.025em; }
+.empty-state-context {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  margin-top: 12px;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--surface-code);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-xs);
+}
+.empty-state-context :is(span, code), .device-recent-cwds span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.empty-state-context code { font-family: var(--font-mono); color: var(--text); }
+.empty-state-context span:last-child { border-left: 1px solid var(--border-strong); padding-left: 8px; }
 
 .btn,
 input[type="file"]::file-selector-button {
@@ -893,20 +914,45 @@ textarea:disabled {
 }
 .md-table tbody tr:hover { background: var(--surface-hover); }
 .trace-thinking, .trace-tool {
-  border-left: 2px solid var(--border-strong);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-code);
   overflow: hidden;
   margin-bottom: 8px;
   font-size: var(--text-xs);
 }
+:is(.trace-thinking, .trace-tool) > summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  gap: 8px;
+  font-weight: 550;
+}
+:is(.trace-thinking, .trace-tool) > summary::-webkit-details-marker { display: none; }
+.trace-chevron { display: flex; transition: transform var(--hover-curtain-duration) var(--hover-curtain-ease); }
+details[open] > summary .trace-chevron { transform: rotate(90deg); }
+.trace-summary-meta, .trace-status-pill { margin-left: auto; flex: none; color: var(--muted); font-weight: 400; }
+.trace-status-pill { border-radius: 12px; background: var(--surface-active); padding: 1px 8px; }
+.trace-tool-name { font: 550 12px var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trace-status-dot, .session-unread-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.trace-tool[data-status="ok"] .trace-status-dot { background: var(--ok); }
+.trace-tool[data-status="error"] .trace-status-dot { background: var(--err); }
+.trace-io-label { border-top: 1px solid var(--border); padding: 8px 12px 0; color: var(--muted); }
+.msg .trace-io-label + pre { padding-top: 4px; border: 0; }
 .code-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: transparent;
+  background: var(--surface-hover);
+  border-bottom: 1px solid var(--border);
   color: var(--muted);
-  padding: 9px 12px 0 16px;
+  padding: 6px 10px 6px 16px;
   font-size: 12px;
 }
+.code-bar-meta { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.code-lang { font: 550 12px var(--font-mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-lines { flex: none; font-variant-numeric: tabular-nums; }
 .code-block pre, .msg details pre {
   margin: 0;
   padding: 12px;
@@ -920,11 +966,7 @@ textarea:disabled {
 .diff-add { color: var(--diff-add-fg); background: var(--diff-add-bg); }
 .diff-del { color: var(--diff-del-fg); background: var(--diff-del-bg); }
 .diff-hunk { color: var(--diff-hunk-fg); }
-.msg summary { cursor: pointer; color: var(--text-secondary); padding: 7px 10px; }
 .msg details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; border-top: 1px solid var(--border); }
-.trace-tool[data-status="ok"] span { color: var(--ok); }
-.trace-tool[data-status="error"] span { color: var(--err); }
-.trace-tool[data-status="running"] span { color: var(--accent); }
 
 .workbench {
   display: flex;
@@ -1044,6 +1086,8 @@ textarea:disabled {
   font-size: var(--text-xs);
 }
 .artifact-remote-bar span { font-weight: 550; max-width: 60%; }
+.artifact-remote-bar .btn, .artifact-preview-bar .btn { flex: none; font-size: var(--text-xs); padding: 4px 6px; }
+.artifact-remote-bar code, .artifact-preview-bar code { margin-right: auto; }
 .artifact-remote-bar code { color: var(--muted); font-family: var(--font-mono); }
 .artifact-remote-bar :is(span, code), .artifact-search-hit small {
   min-width: 0;
@@ -1107,17 +1151,13 @@ textarea:disabled {
 .artifact-search-hit .artifact-file-btn { display: grid; gap: 2px; padding-block: 6px; }
 .artifact-search-hit small { color: var(--muted); font: inherit; }
 .artifact-open-btn { flex: none; padding: 2px 6px; color: var(--text-secondary); }
-button.artifact-tree-row {
-  background: transparent;
-  border: none;
-  color: inherit;
-  text-align: left;
-  overflow-wrap: anywhere;
-  padding: 4px 6px;
-}
-
+.artifact-tree-dir-row .btn { flex: none; padding: 4px; color: var(--muted); }
 .artifact-tree-dir {
-  width: 100%;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   background: transparent;
   border: none;
   color: var(--text);
@@ -1542,11 +1582,15 @@ button.artifact-tree-row {
   box-shadow: var(--shadow-popover);
 }
 
+.command-palette-search { position: relative; flex: none; display: flex; align-items: center; }
+.command-palette-search > svg { position: absolute; left: 17px; width: 20px; height: 20px; color: var(--muted); pointer-events: none; }
+.command-palette-search .icon-btn { position: absolute; right: 12px; border-radius: 50%; }
 .command-palette-input {
-  flex: none;
-  padding: 14px 16px;
+  width: 100%;
+  min-width: 0;
+  padding: 17px 48px;
   background: transparent;
-  font-size: 15px;
+  font-size: 17px;
   border: 0;
   border-bottom: 1px solid var(--border);
   border-radius: 0;
@@ -1568,8 +1612,28 @@ button.artifact-tree-row {
   padding: 8px 12px;
   font-size: var(--text-xs);
 }
-.command-palette-group { font-weight: 600; }
-.command-palette-hints { border-top: 1px solid var(--border); text-align: right; }
+.command-palette-group { font-weight: 600; letter-spacing: .04em; padding-block: 10px 5px; }
+.command-palette-hints {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-code);
+  padding: 10px 16px;
+}
+.command-palette-hints kbd {
+  display: inline-block;
+  min-width: 20px;
+  text-align: center;
+  padding: 1px 4px;
+  font: 11px/16px var(--font-mono);
+  color: var(--text);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-shadow: 0 1px var(--border);
+}
 .command-palette-item {
   display: flex;
   align-items: center;
@@ -1992,6 +2056,9 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 #device-info label { display:grid;gap:4px;padding:4px 6px;color:var(--muted);font-size:var(--text-xs); }
 #device-info .device-create-btn { font-weight:550;background:var(--surface-subtle);justify-content:center!important; }
 .breadcrumb .remote-host-dot { margin-right:6px;vertical-align:middle; }
+#device-info .device-recent-cwds { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+#device-info .device-recent-cwds button { justify-content: flex-start; font: var(--text-xs) var(--font-mono); padding-inline: 10px; }
+.device-recent-cwds svg { flex: none; color: var(--muted); }
 #device-info input { width:100%;min-width:0; }
 .remote-host-dot { display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;background:var(--text-tertiary); }
 .remote-host-dot[data-status=online] { background:var(--ok); }
@@ -2007,6 +2074,9 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .session-tree { display:flex;flex-direction:column;gap:1px; }
 .group-heading,.session-item { display:flex;align-items:center;min-width:0;position:relative; }
 .group-heading button:first-child { width:100%;justify-content:start;gap:8px;font-weight:550;padding:6px 30px 6px 8px; }
+.group-heading .group-count { flex: none; color: var(--muted); font: 400 11px var(--font-mono); }
+.session-unread-dot { color: var(--text); }
+.session-remote-tag { border-radius: 10px; font-size: 11px; font-weight: 500; background: var(--surface-hover); }
 .group-heading svg { color:var(--muted); }
 .group-heading button+button { position:absolute;right:1px; }
 .session-item { margin-left:6px;min-height:31px;cursor:pointer;border-radius:var(--radius-sm);padding-right:9px;gap:6px;font-size:var(--text-sm); }
@@ -2068,7 +2138,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .msg-body :is(h1,h2,h3) { text-wrap:balance;letter-spacing:-.02em;line-height:1.4; }
 .msg-body :not(pre)>code { font-size:.875em;font-family:var(--font-mono); }
 .msg-body :is(.code-block,.md-table-wrap) { width:100cqw;max-width:var(--measure-wide);margin-inline:calc(50% - 50cqw); }
-.code-block { overflow:hidden;background:var(--surface-code);border-radius:var(--radius-md); }
+.code-block { box-sizing:border-box;border:1px solid var(--border);overflow:hidden;background:var(--surface-code);border-radius:var(--radius-md); }
 .code-block pre { padding:12px 16px 16px;font:13px/1.6 var(--font-mono); }
 .msg-head { display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:6px; }
 .msg-head span:not(.msg-meta-badge) { padding:0;background:transparent;font-family:inherit; }
@@ -2096,7 +2166,17 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   box-shadow:none;
 }
 .composer-actions,.composer-actions>div { display:flex;align-items:center;gap:4px;white-space:nowrap; }
-.composer-actions { margin-top:10px; }
+.composer-actions { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+.composer-actions button.composer-pill {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface-code);
+  color: var(--text);
+  padding: 4px 9px;
+  gap: 5px;
+  font-size: var(--text-xs);
+}
+.composer-pill svg { color: var(--muted); }
 .composer-actions button { flex-shrink:1; }
 .composer-actions [data-composer-action="select-cwd"] { max-width:27%; }
 .composer-actions [data-composer-action="select-model"] { max-width:36%; }
@@ -2132,8 +2212,8 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   .floating-menu > button, .quick-cmds .cmd-pill,
   .session-item:not(.disabled):not(:has(.session-edit, [data-confirm-delete])),
   .settings-nav [data-settings-tab], .settings-nav-more summary, button.setting-row,
-  .command-palette-item, .mention-item, .file-item, .artifact-subtab, button.artifact-tree-row,
-  .artifact-tree-dir, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row, .artifact-term-run-row
+  .command-palette-item, .mention-item, .file-item, .artifact-subtab, .trace-thinking > summary, .trace-tool > summary,
+  .artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row, .artifact-term-run-row
 ):where(:not([role="switch"], .msg-attachments button, .composer-attachments button, .composer-attachment-remove)) {
   position: relative;
   isolation: isolate;
@@ -2158,7 +2238,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   &.device > span,
   &[data-composer-action] > span,
   & :where(svg, code, small, time, .artifact-size, .artifact-caret, .artifact-name,
-    .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
+    .trace-summary-meta, .trace-status-pill, .group-count, .session-unread-dot, .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
     transition-property: color, background-color;
     transition-duration: var(--hover-curtain-duration);
     transition-timing-function: var(--hover-curtain-ease);
@@ -2169,19 +2249,19 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
     border-color: transparent;
     &::before { transform: scaleX(1); }
 
-    & :is(svg, code, .artifact-file-btn, .artifact-name, .artifact-mention-btn, .command-palette-current) {
+    & :is(svg, code, .trace-summary-meta, .group-count, .session-unread-dot, .artifact-file-btn, .artifact-name, .artifact-mention-btn, .command-palette-current) {
       color: var(--hover-curtain-fg);
     }
     &.device > span, & :is(small, time, .artifact-size, .artifact-caret), &.assistant {
       color: var(--hover-curtain-fg-muted);
     }
-    & :is(.badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
+    & :is(.trace-status-pill, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
       background: var(--hover-curtain-chip-bg);
       color: var(--hover-curtain-fg);
       border-color: transparent;
     }
     & .remote-host-dot, &.device i { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.45); }
-    &:is(.artifact-search-hit, .git-file-row, .artifact-change-row) :is(button, small) {
+    &:is(.artifact-tree-dir-row, .artifact-search-hit, .git-file-row, .artifact-change-row) :is(button, small) {
       color: var(--hover-curtain-fg);
       background: transparent;
       border-color: transparent;
@@ -2197,10 +2277,10 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   --hover-curtain-bg: var(--err);
 }
 .session-actions button::before,
-:is(.artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) button::before {
+:is(.artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) button::before {
   display: none;
 }
-.session-actions button, .artifact-mention-btn, .artifact-file-btn, .artifact-open-btn, .git-file-row button {
+.session-actions button, .artifact-tree-dir-row button, .artifact-mention-btn, .artifact-file-btn, .artifact-open-btn, .git-file-row button {
   transition-property: color, background-color;
   transition-duration: var(--hover-curtain-duration);
   transition-timing-function: var(--hover-curtain-ease);
@@ -2209,7 +2289,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   background: rgba(0, 0, 0, 0.16);
   color: var(--hover-curtain-fg);
 }
-:is(.artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) .btn:hover:enabled {
+:is(.artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) .btn:hover:enabled {
   background: var(--hover-curtain-chip-bg);
   color: var(--hover-curtain-fg);
 }
@@ -2272,7 +2352,7 @@ input[type="file"]:enabled::file-selector-button:hover {
   .command-palette-backdrop { padding: 5dvh 8px 8px; }
   .command-palette { max-height: 88dvh; }
   .command-palette-item { gap: 6px; padding: 10px 8px; }
-  .command-palette-input { padding: 12px; min-width: 0; }
+  .command-palette-input { padding-block: 12px; font-size: 15px; }
 }
 
 @media (width < 820px) {
@@ -2314,7 +2394,8 @@ input[type="file"]:enabled::file-selector-button:hover {
 
 @container (width < 560px) {
  .composer-actions span,.composer-actions [data-composer-action="select-model"] svg:last-child { display:none; }
- .composer-actions { gap:0; }
+ .composer-actions { gap: 2px; }
+ .composer-actions button.composer-pill { padding: 4px 5px; }
 }
 
 @container (width < 445px) {

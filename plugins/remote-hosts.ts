@@ -398,6 +398,8 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
         const timer = setTimeout(() => stop(false, "timed_out"), timeoutMs);
         let bytes = 0;
         const values = secrets?.getRedactionValues() ?? [];
+        // incoming 先拦截 stdout/stderr 按到达顺序拼出的密钥，channel(kind) 再拦截被另一通道噪声隔开的同流片段。
+        // createSshSanitizer 可能改变片段边界和输出顺序，output 在 SSE 与历史共用的归并序列上最后检查一次。
         const output = createStreamRedactor(values, (type: Channel, text) => {
           if (!text) return;
           const chunk = { type, text, ts: Date.now() };

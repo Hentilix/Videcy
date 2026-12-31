@@ -1,4 +1,6 @@
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { SystemSettings } from "../core/types";
+import { validateRemoteCwd } from "../core/context";
 import { Icon } from "./icons";
 import { CodeBlock } from "./Markdown";
 
@@ -118,6 +120,37 @@ export function validatePreviewUrl(
 const MAX_TERM_OUTPUT_CHARS = 128_000;
 const QUICK_COMMANDS = ["bun test", "bun run typecheck", "bun run build"] as const;
 
+function isRelativeDir(path: string) {
+  return validateRemoteCwd(path) && !/^(?:\/|[a-z]:\/)/i.test(path);
+}
+
+export function shellCdPrefix(relPath: string, local?: { platform?: string; system?: SystemSettings }): string | null {
+  if (!isRelativeDir(relPath)) return null;
+  if (local) {
+    const { platform, system } = local;
+    if (!platform || !system) return null;
+    // Match resolveShellCommand: an explicit interpreter takes precedence over the platform default.
+    if (system.terminalShell) {
+      if (!/(^|[\\/])(sh|bash|dash|ksh|zsh)(\.exe)?$/i.test(system.terminalShell)) return null;
+    } else if (platform === "win32" && system.windowsShell !== "gitbash") return null;
+  }
+  // A leading ./ avoids CDPATH lookups in the local shell and option parsing for "-..." names.
+  const path = local || relPath.startsWith("-") ? "./" + relPath : relPath;
+  return "cd '" + path.replace(/'/g, "'\\''") + "' && ";
+}
+
+export function joinRemoteSubdir(baseCwd: string, relDir: string): string | null {
+  if (!validateRemoteCwd(baseCwd) || !isRelativeDir(relDir)) return null;
+  return baseCwd.replace(/\/+$/, "") + "/" + relDir;
+}
+
+export function parentRemoteCwd(cwd: string): string | null {
+  if (!validateRemoteCwd(cwd)) return null;
+  const path = cwd.replace(/\/+$/, "");
+  const end = path.lastIndexOf("/");
+  return end < 0 ? null : path.slice(0, end) || "/";
+}
+
 export type ArtifactTab = "files" | "changes" | "commit" | "terminal" | "preview";
 
 export interface ArtifactPanelProps {
@@ -129,6 +162,17 @@ export interface ArtifactPanelProps {
   onTabChange: (tab:ArtifactTab)=>void;
   sessionId: string;
   cwd: string;
+  platform?: string;
+  system?: SystemSettings;
+  sessionLocked?: boolean;
+  changingRemoteCwd?: boolean;
+  terminalRefresh?: number;
+  remoteSubmitting?: boolean;
+  onRemoteSubmittingChange?: (pending: boolean) => void;
+  remoteTerminalBusy?: boolean;
+  onRemoteTerminalBusyChange?: (busy: boolean) => void;
+  onChangeRemoteCwd?: (cwd: string) => void;
+  onManageRemoteHosts?: () => void;
   remoteHostId?: string;
   remoteCwd?: string;
   remoteHostName?: string;
@@ -189,12 +233,15 @@ export function ArtifactPanel({
   sessionId,
   cwd,
   remoteHostId, remoteCwd, remoteHostName, remoteHostStatus,
+  platform, system, sessionLocked, changingRemoteCwd, terminalRefresh, remoteSubmitting, onRemoteSubmittingChange,
+  remoteTerminalBusy, onRemoteTerminalBusyChange, onChangeRemoteCwd, onManageRemoteHosts,
   pluginVersion,
   onMentionFile,
   onRefresh,
   onClose,
 }: ArtifactPanelProps) {
   const isRemote = Boolean(remoteHostId);
+  const parentCwd = remoteCwd && parentRemoteCwd(remoteCwd);
   const runnerBase = isRemote ? "/api/ext/remote-hosts" : "/api/ext/workspace-runner";
   const runnerListPath = isRemote ? "runs" : "list";
   const artifactBase = isRemote ? "/api/ext/remote-hosts" : "/api/ext/workspace-artifacts";
@@ -253,6 +300,32 @@ export function ArtifactPanel({
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
 
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [pathLabel, setPathLabel] = useState("复制路径");
+  const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const copyId = useRef(0);
+  useLayoutEffect(() => {
+    setPathLabel("复制路径");
+    return () => {
+      copyId.current++;
+      clearTimeout(copyTimer.current);
+    };
+  }, [sessionId, cwd, remoteHostId, remoteCwd, selectedFile]);
+
+  async function copyPath(path: string) {
+    const id = ++copyId.current;
+    clearTimeout(copyTimer.current);
+    let label = "已复制";
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch (error) {
+      label = "复制失败";
+      console.error("Clipboard write failed", error);
+    }
+    if (id !== copyId.current) return;
+    setPathLabel(label);
+    copyTimer.current = setTimeout(() => setPathLabel("复制路径"), 2000);
+  }
+
   const [fileData, setFileData] = useState<FileResponse | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -266,6 +339,10 @@ export function ArtifactPanel({
   // Terminal state
   const [termCommand, setTermCommand] = useState("");
   const [termRuns, setTermRuns] = useState<RunnerRunSummary[]>([]);
+  const visibleTermRuns = [
+    ...termRuns.filter(run => run.status === "running"),
+    ...termRuns.filter(run => run.status !== "running").slice(0, 6),
+  ];
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [termOutput, setTermOutput] = useState("");
   const [termStatus, setTermStatus] = useState<RunnerRunSummary["status"] | "idle">("idle");
@@ -273,7 +350,10 @@ export function ArtifactPanel({
   const [termDurationMs, setTermDurationMs] = useState<number | null>(null);
   const [termPreviewUrls, setTermPreviewUrls] = useState<string[]>([]);
   const [termError, setTermError] = useState<string | null>(null);
-  const [termSubmitting, setTermSubmitting] = useState(false);
+  const [termListError, setTermListError] = useState<string | null>(null);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const terminalStartLocked = localSubmitting || remoteSubmitting || changingRemoteCwd;
+  const remoteCwdLocked = sessionLocked || terminalStartLocked || remoteTerminalBusy;
 
   // Preview state
   const [previewInput, setPreviewInput] = useState("");
@@ -296,6 +376,9 @@ export function ArtifactPanel({
   }, []);
 
   const replayAbort = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    if (changingRemoteCwd) replayAbort.current?.abort();
+  }, [changingRemoteCwd]);
   const cancelAllTerminalAsync = useCallback(() => {
     replayAbort.current?.abort();
     ++workspaceEpoch.current;
@@ -328,7 +411,8 @@ export function ArtifactPanel({
     setTermDurationMs(null);
     setTermPreviewUrls([]);
     setTermError(null);
-    setTermSubmitting(false);
+    setTermListError(null);
+    setLocalSubmitting(false);
     setPreviewInput("");
     setPreviewActiveRaw("");
   }, [sessionId, cwd, remoteHostId, remoteCwd, cancelAllTerminalAsync]);
@@ -483,7 +567,9 @@ export function ArtifactPanel({
       .then((data) => {
         if (reqId !== termListReqId.current || epoch !== workspaceEpoch.current) return;
         setTermRuns(data.runs);
-        setTermError(null);
+        setTermListError(null);
+        if (isRemote && !termRunAbort.current)
+          onRemoteTerminalBusyChange?.(data.runs.some(run => run.status === "running"));
       })
       .catch((err) => {
         if (
@@ -493,18 +579,44 @@ export function ArtifactPanel({
         ) {
           return;
         }
-        setTermError(err instanceof Error ? err.message : String(err));
+        setTermListError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (termListAbort.current === controller) termListAbort.current = null;
       });
     return () => {
       ++termListReqId.current;
       controller.abort();
     };
-  }, [baseQuery, runnerBase, runnerListPath, isRemote]);
+  }, [baseQuery, runnerBase, runnerListPath, isRemote, onRemoteTerminalBusyChange]);
+
+  const needsRunList = isRemote ? !remoteSubmitting : mode === "terminal";
+  useEffect(() => {
+    if (!needsRunList) return;
+    return loadTermRuns();
+  }, [needsRunList, loadTermRuns, refreshTick, pluginVersion, terminalRefresh]);
+
+  // Only the selected task has a stream. Follow other tasks and disconnected
+  // streams until the server confirms that the entire workspace is idle.
+  useEffect(() => {
+    if (!remoteTerminalBusy || remoteSubmitting) return;
+    const timer = setInterval(() => {
+      if (termListAbort.current || termRunAbort.current) return;
+      const running = termRuns.filter(run => run.status === "running");
+      if (running.length === 1 && running[0].runId === activeRunId && termStreamAbort.current) return;
+      loadTermRuns();
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [remoteTerminalBusy, remoteSubmitting, termRuns, activeRunId, loadTermRuns]);
 
   useEffect(() => {
-    if (mode !== "terminal") return;
-    return loadTermRuns();
-  }, [mode, loadTermRuns, refreshTick, pluginVersion]);
+    if (!isRemote || termStatus !== "running") return;
+    const run = termRuns.find(r => r.runId === activeRunId);
+    if (!run || run.status === "running") return;
+    setTermStatus(run.status);
+    setTermExitCode(run.exitCode);
+    setTermDurationMs(run.durationMs ?? null);
+  }, [isRemote, termRuns, activeRunId, termStatus]);
 
   const connectTermStream = useCallback(
     (runId: string) => {
@@ -521,6 +633,7 @@ export function ArtifactPanel({
       setTermError(null);
 
       void (async () => {
+        let receivedExit = false;
         try {
           const res = await fetch(
             `${runnerBase}/stream?${baseQuery({ runId })}`,
@@ -563,6 +676,7 @@ export function ArtifactPanel({
                   } else if (ev.type === "preview_url") {
                     setTermPreviewUrls((prev) => (prev.includes(ev.url) ? prev : [...prev, ev.url]));
                   } else if (ev.type === "exit") {
+                    receivedExit = true;
                     setTermStatus(ev.status);
                     setTermExitCode(ev.exitCode);
                     setTermDurationMs(ev.durationMs);
@@ -580,29 +694,34 @@ export function ArtifactPanel({
         } catch (err) {
           if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
           setTermError(err instanceof Error ? err.message : String(err));
+        } finally {
+          if (termStreamAbort.current === controller) termStreamAbort.current = null;
+          if (isRemote && !receivedExit && !controller.signal.aborted && epoch === workspaceEpoch.current)
+            loadTermRuns();
         }
       })();
     },
-    [baseQuery, loadTermRuns, stopTermStream, runnerBase],
+    [baseQuery, loadTermRuns, stopTermStream, runnerBase, isRemote],
   );
 
   const runTerminalCommand = useCallback(
     async (rawCmd?: string) => {
       const command = (rawCmd ?? termCommand).trim();
-      if (!command || termSubmitting) return;
+      if (!command || terminalStartLocked || termRunAbort.current) return;
       if (rawCmd !== undefined) setTermCommand(command);
       const epoch = workspaceEpoch.current;
-      termRunAbort.current?.abort();
       const controller = new AbortController();
       termRunAbort.current = controller;
-      setTermSubmitting(true);
+      if (isRemote) onRemoteSubmittingChange?.(true);
+      else setLocalSubmitting(true);
       setTermError(null);
       try {
         const res = await fetch(runnerBase + "/run", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ command, sessionId, hostId: remoteHostId, cwd: isRemote ? remoteCwd : cwd }),
-          signal: controller.signal,
+          // Detaching the panel cancels local requests, but the remote POST must settle.
+          signal: isRemote ? undefined : controller.signal,
         });
         if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
         if (!res.ok) {
@@ -614,16 +733,17 @@ export function ArtifactPanel({
         const created = (await res.json()) as { runId: string };
         if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
         connectTermStream(created.runId);
-        loadTermRuns();
+        if (!isRemote) loadTermRuns();
       } catch (err) {
         if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
         setTermError(err instanceof Error ? err.message : String(err));
       } finally {
+        if (isRemote) onRemoteSubmittingChange?.(false);
+        else if (epoch === workspaceEpoch.current) setLocalSubmitting(false);
         if (termRunAbort.current === controller) termRunAbort.current = null;
-        if (epoch === workspaceEpoch.current) setTermSubmitting(false);
       }
     },
-    [termCommand, termSubmitting, sessionId, cwd, connectTermStream, loadTermRuns, runnerBase, remoteHostId, remoteCwd, isRemote],
+    [termCommand, terminalStartLocked, sessionId, cwd, connectTermStream, loadTermRuns, runnerBase, remoteHostId, remoteCwd, isRemote, onRemoteSubmittingChange],
   );
 
   const [fileFilter, setFileFilter] = useState("");
@@ -637,6 +757,27 @@ export function ArtifactPanel({
   const filterRef = useRef<HTMLInputElement>(null),
     searchRef = useRef<HTMLInputElement>(null),
     terminalRef = useRef<HTMLInputElement>(null);
+  const pendingTermFocusRef = useRef(false);
+  function openTerminal(prefix?: string) {
+    if (prefix) {
+      replayAbort.current?.abort();
+      setTermCommand(prefix);
+    }
+    if (mode === "terminal") {
+      terminalRef.current!.focus();
+      return;
+    }
+    pendingTermFocusRef.current = true;
+    setMode("terminal");
+  }
+  useLayoutEffect(() => {
+    if (mode !== "terminal" || !pendingTermFocusRef.current) return;
+    pendingTermFocusRef.current = false;
+    const input = terminalRef.current!;
+    input.focus();
+    input.selectionStart = input.selectionEnd = input.value.length;
+  }, [mode]);
+
   useEffect(() => {
     if (!request) return;
     // Consuming the request clears the parent prop. The workspace owns the pending lookup.
@@ -644,7 +785,7 @@ export function ArtifactPanel({
     replayAbort.current?.abort();
     if (request.type === "findFile") filterRef.current?.focus();
     if (request.type === "searchInProject") searchRef.current?.focus();
-    if (request.type !== "runLastAction") return;
+    if (request.type !== "runLastAction" || terminalStartLocked) return;
     const controller = new AbortController();
     const epoch = workspaceEpoch.current;
     replayAbort.current = controller;
@@ -689,6 +830,7 @@ export function ArtifactPanel({
   useLayoutEffect(() => setConfirmStop(undefined), [activeRunId, mode, termStatus, ui.confirmStopRunningTerminal]);
   const stopActiveRun = useCallback(async () => {
     if (!activeRunId) return;
+    const epoch = workspaceEpoch.current;
     try {
       const res = await fetch(runnerBase + "/stop", {
         method: "POST",
@@ -699,9 +841,11 @@ export function ArtifactPanel({
         throw new Error(await readExtError(res, "停止命令失败"));
       }
     } catch (err) {
-      setTermError(err instanceof Error ? err.message : String(err));
+      if (epoch === workspaceEpoch.current) setTermError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isRemote && epoch === workspaceEpoch.current) loadTermRuns();
     }
-  }, [activeRunId, sessionId, runnerBase, remoteHostId, remoteCwd]);
+  }, [activeRunId, sessionId, runnerBase, remoteHostId, remoteCwd, isRemote, loadTermRuns]);
 
   const openInPreview = useCallback((url: string) => {
     setPreviewInput(url);
@@ -773,18 +917,22 @@ export function ArtifactPanel({
     entries.filter(matchesFilter).map((entry) => {
       if (entry.kind === "dir") {
         const expanded = fileFilter ? !filteredCollapsed.has(entry.path) : expandedDirs.has(entry.path);
+        const prefix = shellCdPrefix(entry.path, isRemote ? undefined : { platform, system });
+        const nextCwd = isRemote && remoteCwd && joinRemoteSubdir(remoteCwd, entry.path);
         return (
           <div key={entry.path} className="artifact-tree-group">
-            <button
-              type="button"
-              className="artifact-tree-row artifact-tree-dir"
-              style={{ paddingLeft: 10 + depth * 14 }}
-              onClick={() => toggleDir(entry.path)}
-              aria-expanded={expanded}
-            >
-              <span className="artifact-caret">{expanded ? "▾" : "▸"}</span>
-              <span className="artifact-name">{entry.name}/</span>
-            </button>
+            <div className="artifact-tree-row artifact-tree-dir-row" style={{ paddingLeft: 10 + depth * 14 }}>
+              <button type="button" className="artifact-tree-dir" onClick={() => toggleDir(entry.path)} aria-expanded={expanded}>
+                <span className="artifact-caret">{expanded ? "▾" : "▸"}</span>
+                <span className="artifact-name">{entry.name}/</span>
+              </button>
+              {prefix && <button type="button" className="btn btn-ghost" data-action="dir-terminal"
+                title={`在终端打开 ${entry.path}`} aria-label={`在终端打开 ${entry.path}`}
+                onClick={() => openTerminal(prefix)}><Icon name="terminal" /></button>}
+              {nextCwd && onChangeRemoteCwd && <button type="button" className="btn btn-ghost" data-action="enter-remote-dir"
+                title={`切换工作目录至 ${nextCwd}`} aria-label={`切换工作目录至 ${nextCwd}`}
+                disabled={remoteCwdLocked} onClick={() => onChangeRemoteCwd(nextCwd)}><Icon name="forward" /></button>}
+            </div>
             {expanded && entry.children && entry.children.length > 0 && (
               <div>{renderTree(entry.children, depth + 1)}</div>
             )}
@@ -861,7 +1009,7 @@ export function ArtifactPanel({
             onClick={() => setMode("terminal")}
           >
             终端
-            {termStatus === "running" && <span className="artifact-count">●</span>}
+            {(isRemote ? remoteTerminalBusy && !remoteSubmitting : termStatus === "running") && <span className="artifact-count">●</span>}
           </button>
           <button
             type="button"
@@ -895,6 +1043,10 @@ export function ArtifactPanel({
           <i className="remote-host-dot" data-status={remoteHostStatus ?? "unknown"} />
           <span title={remoteHostName}>远程 · {remoteHostName ?? remoteHostId}</span>
           <code title={remoteCwd}>{remoteCwd}</code>
+          {parentCwd && onChangeRemoteCwd && <button className="btn btn-ghost" data-action="remote-cwd-up"
+            disabled={remoteCwdLocked} title={parentCwd} onClick={() => onChangeRemoteCwd(parentCwd)}>↑ 上级</button>}
+          <button className="btn btn-ghost" data-action="remote-open-terminal" onClick={() => openTerminal()}>终端</button>
+          {onManageRemoteHosts && <button className="btn btn-ghost" data-action="artifact-manage-hosts" onClick={onManageRemoteHosts}>主机</button>}
         </div>
       )}
       {isRemote && ["commit","preview"].includes(mode) && (
@@ -951,6 +1103,8 @@ export function ArtifactPanel({
             <div className="artifact-preview">
               <div className="artifact-preview-bar">
                 <code title={selectedFile}>{selectedFile}</code>
+                <button type="button" className="btn" data-action="copy-file-path" aria-live="polite"
+                  onClick={() => void copyPath(selectedFile)}>{pathLabel}</button>
                 <button
                   type="button"
                   className="btn"
@@ -1117,7 +1271,7 @@ export function ArtifactPanel({
               type="button"
               className="btn"
               data-action="terminal-run"
-              disabled={termSubmitting || !termCommand.trim()}
+              disabled={terminalStartLocked || !termCommand.trim()}
               onClick={() => void runTerminalCommand()}
             >
               运行
@@ -1142,7 +1296,7 @@ export function ArtifactPanel({
                 key={cmd}
                 type="button"
                 className="btn artifact-term-quick-btn"
-                disabled={termSubmitting}
+                disabled={terminalStartLocked}
                 onClick={() => void runTerminalCommand(cmd)}
               >
                 {cmd}
@@ -1150,9 +1304,9 @@ export function ArtifactPanel({
             ))}
           </div>
 
-          {termError && (
+          {(termError || termListError) && (
             <div className="artifact-error" role="alert">
-              {termError}
+              {termError || termListError}
             </div>
           )}
 
@@ -1190,7 +1344,7 @@ export function ArtifactPanel({
               <div className="artifact-meta">
                 <span>最近任务（{termRuns.length}）</span>
               </div>
-              {termRuns.slice(0, 6).map((r) => (
+              {visibleTermRuns.map((r) => (
                 <button
                   key={r.runId}
                   type="button"
