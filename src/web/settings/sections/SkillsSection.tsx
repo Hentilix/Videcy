@@ -86,16 +86,18 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
         </button>
         {info}
       </SettingGroup>
-      <input placeholder="搜索技能" value={q} onChange={(e) => search(e.target.value)} />
-      <button
-        className="btn"
-        onClick={() => {
-          reload();
-          configs.reload();
-        }}
-      >
-        刷新
-      </button>
+      <div className="settings-row">
+        <input placeholder="搜索技能" value={q} onChange={(e) => search(e.target.value)} />
+        <button
+          className="btn"
+          onClick={() => {
+            reload();
+            configs.reload();
+          }}
+        >
+          刷新
+        </button>
+      </div>
       {["workspace", "external"].map((source) => (
         <SettingGroup key={source} title={source === "workspace" ? "工作区" : "外部"}>
           {data?.skills
@@ -105,7 +107,7 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
             .map((s) => (
               <div className="setting-row" key={s.name}>
                 <button
-                  className="btn"
+                  className="btn btn-ghost row-title-btn"
                   onClick={() =>
                     submit(async () => {
                       set(await resource<Skill>(base + "detail" + suffix + "&name=" + encodeURIComponent(s.name)));

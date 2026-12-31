@@ -236,7 +236,7 @@ export function Sidebar(p: Props) {
         <strong>本机 · {p.online ? "在线" : "未连接"}</strong>
         <p>{p.hostname}</p>单机模式，暂未接入远程设备{p.widgets}
       </div>
-      {(onlyUnread||unread.length>0)&&<button className="btn" aria-pressed={onlyUnread} onClick={()=>filterUnread(!onlyUnread)}>
+      {(onlyUnread||unread.length>0)&&<button className="btn btn-ghost" aria-pressed={onlyUnread} onClick={()=>filterUnread(!onlyUnread)}>
         {onlyUnread?"返回全部":"未读"} · {unread.length}
       </button>}
       {(search || p.filtered) && p.filters}
@@ -258,7 +258,7 @@ export function Sidebar(p: Props) {
             </div>}
             {(simple||collapsed[name]!==true)&&<>
             {tree(!limit||more[name]||roots.length<=limit?roots:roots.filter((s,i)=>i<limit||s.id===current?.id))}
-            {limit>0&&roots.length>limit&&<button className="btn" data-project-more={name} onClick={()=>setMore(prev=>({...prev,[name]:!prev[name]}))}>{more[name]?"收起":"显示全部 "+roots.length}</button>}
+            {limit>0&&roots.length>limit&&<button className="btn btn-ghost" data-project-more={name} onClick={()=>setMore(prev=>({...prev,[name]:!prev[name]}))}>{more[name]?"收起":"显示全部 "+roots.length}</button>}
             </>}
           </section>
         ))}

@@ -13,7 +13,7 @@ export function OutlinePanel({ messages, close }: { messages: MessageRecord[]; c
   return (
     <aside className="outline-panel">
       <header>
-        对话目录
+        <strong>对话目录</strong>
         <button onClick={close} title="关闭目录">
           <Icon name="close" />
         </button>

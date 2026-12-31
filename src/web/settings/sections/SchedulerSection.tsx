@@ -138,22 +138,24 @@ export function SchedulerSection({
   return (
     <SettingGroup title="定时任务">
       {error}
-      <button
-        className="btn"
-        onClick={() => {
-          set({ sessionId: sessionId ?? "", intervalSeconds: 3600 });
-          open("新建任务");
-        }}
-      >
-        新建任务
-      </button>
-      <button className="btn" onClick={reload}>
-        刷新
-      </button>
+      <div className="settings-row">
+        <button
+          className="btn"
+          onClick={() => {
+            set({ sessionId: sessionId ?? "", intervalSeconds: 3600 });
+            open("新建任务");
+          }}
+        >
+          新建任务
+        </button>
+        <button className="btn" onClick={reload}>
+          刷新
+        </button>
+      </div>
       {data?.jobs.map((j) => (
         <div className="setting-row" key={j.id}>
           <button
-            className="btn"
+            className="btn btn-ghost row-title-btn"
             onClick={() => {
               set(j);
               open(j.name);

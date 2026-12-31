@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { SessionRecord, UnifiedEvent } from "../core/types";
+import { Icon } from "./icons";
 import { Markdown } from "./Markdown";
 
 export interface SideChatTurn {
@@ -97,8 +98,8 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
   return <aside className="sidechat-panel" aria-label="旁聊">
     <header>
       <strong>旁聊</strong>
-      <button className="btn" disabled={!!pending || !turns.length} onClick={() => { onTurnsChange([]); setError(undefined); }}>清空</button>
-      <button className="icon-btn" aria-label="关闭旁聊" onClick={onClose}>×</button>
+      <button className="btn btn-ghost" disabled={!!pending || !turns.length} onClick={() => { onTurnsChange([]); setError(undefined); }}>清空</button>
+      <button className="icon-btn" aria-label="关闭旁聊" onClick={onClose}><Icon name="close" /></button>
     </header>
     <select aria-label="侧边问答后端" value={backendId} disabled={!!pending} onChange={e => setSelected(e.target.value)}>
       {backends.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
@@ -110,7 +111,7 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
         <div className="sidechat-question">{turn.prompt}</div>
         <small>{turn.backendId}</small>
         <Markdown text={turn.answer} />
-        <button className="btn" data-action="sidechat-bring-back" disabled={composerDisabled}
+        <button className="btn btn-ghost" data-action="sidechat-bring-back" disabled={composerDisabled}
           onClick={() => onBringBack(turn)}>引用回主输入框</button>
       </article>)}
       {pending && <article>

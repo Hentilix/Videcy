@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { Icon } from "./icons";
 import type {
   BoardCardInput,
   BoardCardRecord,
@@ -196,7 +197,7 @@ function BoardDialog({
             + 新建卡片
           </button>
           <button className="icon-btn" aria-label="关闭看板" onClick={onClose}>
-            ×
+            <Icon name="close" />
           </button>
         </header>
         {error && <div role="alert">{error}</div>}
@@ -304,7 +305,7 @@ function BoardDialog({
                           {statusOptions}
                         </select>
                         <button
-                          className="btn"
+                          className="btn btn-ghost"
                           data-action="edit-card"
                           disabled={locked}
                           onClick={() => {
@@ -315,7 +316,7 @@ function BoardDialog({
                           编辑
                         </button>
                         <button
-                          className="btn"
+                          className="btn btn-ghost"
                           data-action="delete-card"
                           disabled={locked}
                           onClick={() => void write("DELETE", "/" + id)}

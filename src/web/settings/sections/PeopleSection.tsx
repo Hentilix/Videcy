@@ -78,13 +78,15 @@ export default function PeopleSection({ submit, ask }: SectionProps) {
   return (
     <SettingGroup title="本地联系人">
       {error}
-      <input placeholder="搜索姓名、角色或渠道身份" value={q} onChange={(e) => search(e.target.value)} />
-      <button className="btn" onClick={() => set({})}>
-        新建联系人
-      </button>
+      <div className="settings-row">
+        <input placeholder="搜索姓名、角色或渠道身份" value={q} onChange={(e) => search(e.target.value)} />
+        <button className="btn" onClick={() => set({})}>
+          新建联系人
+        </button>
+      </div>
       {data?.people.map((p) => (
         <div className="setting-row" key={p.id}>
-          <button className="btn" onClick={() => set(p)}>
+          <button className="btn btn-ghost row-title-btn" onClick={() => set(p)}>
             {p.name} · {p.role}
           </button>
           <span>{p.notes}</span>

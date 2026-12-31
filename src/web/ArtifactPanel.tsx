@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Icon } from "./icons";
 import { CodeBlock } from "./Markdown";
 
 export interface ArtifactTreeEntry {
@@ -741,7 +742,7 @@ export function ArtifactPanel({
           </button>
           <button
             type="button"
-            className="btn artifact-mention-btn"
+            className="btn btn-ghost artifact-mention-btn"
             data-action="mention-file"
             data-file-path={entry.path}
             title={`引用 @${entry.path}`}
@@ -807,7 +808,7 @@ export function ArtifactPanel({
         <div className="artifact-header-actions">
           <button
             type="button"
-            className="btn"
+            className="btn btn-ghost"
             title="刷新工作区"
             onClick={() => {
               onRefresh?.();
@@ -817,15 +818,15 @@ export function ArtifactPanel({
             刷新
           </button>
           <button type="button" className="icon-btn" aria-label="关闭 Artifacts" onClick={onClose}>
-            ×
+            <Icon name="close" />
           </button>
         </div>
       </div>
 
       {mode === "files" && (
         <div className="artifact-body">
-          <input ref={filterRef} data-action="find-file" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
-          <input ref={searchRef} data-action="search-in-project" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
+          <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
+          <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
           {searchError&&<p role="alert">{searchError}</p>}
           {hits&&<div className="artifact-tree">{hits.matches.map(m=><button key={m.path+":"+m.line} className="artifact-tree-row" onClick={()=>setSelectedFile(m.path)}>{m.path}:{m.line} · {m.snippet}</button>)}
           {!hits.matches.length&&"没有匹配结果"}{hits.truncated&&<small>结果已截断</small>}</div>}
@@ -967,7 +968,7 @@ export function ArtifactPanel({
                           </button>
                           <button
                             type="button"
-                            className="btn artifact-mention-btn"
+                            className="btn btn-ghost artifact-mention-btn"
                             title={`引用 @${item.path}`}
                             onClick={() => onMentionFile(item.path)}
                           >

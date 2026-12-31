@@ -110,12 +110,14 @@ export function PluginsSection({
   return (
     <SettingGroup title="本地插件">
       {error}
-      <button className="btn" onClick={studio}>
-        打开 Plugin Studio
-      </button>
-      <button className="btn" disabled={!forge} onClick={forge}>
-        /forge
-      </button>
+      <div className="settings-row">
+        <button className="btn" onClick={studio}>
+          打开 Plugin Studio
+        </button>
+        <button className="btn" disabled={!forge} onClick={forge}>
+          /forge
+        </button>
+      </div>
       <label className="setting-row">
         校验并导入可信 .ts 文件
         <input
@@ -127,21 +129,23 @@ export function PluginsSection({
           }}
         />
       </label>
-      <input placeholder="搜索插件" value={q} onChange={(e) => search(e.target.value)} />
-      <select value={filter} onChange={(e) => select(e.target.value)}>
-        {Object.entries({
-          all: "全部",
-          builtin: "内置",
-          user: "用户",
-          loaded: "已启用",
-          disabled: "已停用",
-          error: "错误",
-        }).map(([key, v]) => (
-          <option key={key} value={key}>
-            {v}
-          </option>
-        ))}
-      </select>
+      <div className="settings-row">
+        <input placeholder="搜索插件" value={q} onChange={(e) => search(e.target.value)} />
+        <select value={filter} onChange={(e) => select(e.target.value)}>
+          {Object.entries({
+            all: "全部",
+            builtin: "内置",
+            user: "用户",
+            loaded: "已启用",
+            disabled: "已停用",
+            error: "错误",
+          }).map(([key, v]) => (
+            <option key={key} value={key}>
+              {v}
+            </option>
+          ))}
+        </select>
+      </div>
       {data?.plugins
         .filter(
           (p) =>

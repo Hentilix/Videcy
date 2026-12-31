@@ -118,13 +118,15 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
       </SettingGroup>
       <SettingGroup title="本地项目">
         {error}
-        <input placeholder="搜索项目" value={query} onChange={(e) => search(e.target.value)} />
-        <button className="btn" onClick={reload}>
-          刷新
-        </button>
-        <button className="btn" onClick={() => edit()}>
-          注册项目
-        </button>
+        <div className="settings-row">
+          <input placeholder="搜索项目" value={query} onChange={(e) => search(e.target.value)} />
+          <button className="btn" onClick={reload}>
+            刷新
+          </button>
+          <button className="btn" onClick={() => edit()}>
+            注册项目
+          </button>
+        </div>
         <label className="setting-row">
           显示隐藏项目
           <input type="checkbox" checked={showHidden} onChange={(e) => toggleHidden(e.target.checked)} />
@@ -133,7 +135,7 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
           .filter((p) => p.visible || showHidden)
           .map((p) => (
             <div key={p.id}>
-              <button className="btn" onClick={() => edit(p)}>
+              <button className="btn btn-ghost row-title-btn" onClick={() => edit(p)}>
                 {p.name}
               </button>{" "}
               {p.path} {!p.exists && "目录不存在"}
@@ -167,7 +169,7 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
       {!!data?.temporaryWorkspaces.length && (
         <SettingGroup title="临时项目">
           {data.temporaryWorkspaces.map((p) => (
-            <button className="btn" key={p} onClick={() => edit({ path: p })}>
+            <button className="btn btn-ghost row-title-btn" key={p} onClick={() => edit({ path: p })}>
               {p}
             </button>
           ))}

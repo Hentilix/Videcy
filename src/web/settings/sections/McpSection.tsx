@@ -145,27 +145,29 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
   return (
     <SettingGroup title="MCP 服务器">
       {error || plugins.error}
-      <button className="btn" onClick={() => show(false)}>
-        已安装
-      </button>
-      <button className="btn" onClick={() => show(true)}>
-        常用模板
-      </button>
-      <button className="btn" onClick={() => edit()}>
-        添加服务器
-      </button>
-      <button
-        className="btn"
-        onClick={() => {
-          setRaw("");
-          open("JSON 导入");
-        }}
-      >
-        JSON 导入
-      </button>
+      <div className="settings-row">
+        <button className="btn" onClick={() => show(false)}>
+          已安装
+        </button>
+        <button className="btn" onClick={() => show(true)}>
+          常用模板
+        </button>
+        <button className="btn" onClick={() => edit()}>
+          添加服务器
+        </button>
+        <button
+          className="btn"
+          onClick={() => {
+            setRaw("");
+            open("JSON 导入");
+          }}
+        >
+          JSON 导入
+        </button>
+      </div>
       {templates
         ? Object.entries(data?.templates ?? {}).map(([k, v]) => (
-            <button key={k} className="btn" onClick={() => edit(k, v)}>
+            <button key={k} className="btn btn-ghost row-title-btn" onClick={() => edit(k, v)}>
               {k}
             </button>
           ))
@@ -173,7 +175,7 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
             const row = data?.servers.find((s) => s.name === k);
             return (
               <div className="setting-row" key={k}>
-                <button className="btn" onClick={() => edit(k, v, true)}>
+                <button className="btn btn-ghost row-title-btn" onClick={() => edit(k, v, true)}>
                   {k}
                 </button>
                 <small>{row?.lastError ?? (row?.connected ? "已连接" : "未连接")}</small>

@@ -45,24 +45,26 @@ export function KeybindingsSection() {
     <>
       <SendShortcutSelect />
       <p>⌘ 表示 Ctrl（macOS 为 Command），⌥ 表示 Alt，⇧ 表示 Shift。点击键位录制，Delete 清除，Esc 取消。</p>
-      <input
-        type="search"
-        placeholder="搜索动作或快捷键"
-        value={query}
-        onChange={(e) => {
-          start("");
-          setQuery(e.target.value);
-        }}
-      />
-      <button
-        className="btn"
-        onClick={() => {
-          start("");
-          reset({ namespace: "keybindings" });
-        }}
-      >
-        恢复全部快捷键
-      </button>
+      <div className="settings-row">
+        <input
+          type="search"
+          placeholder="搜索动作或快捷键"
+          value={query}
+          onChange={(e) => {
+            start("");
+            setQuery(e.target.value);
+          }}
+        />
+        <button
+          className="btn"
+          onClick={() => {
+            start("");
+            reset({ namespace: "keybindings" });
+          }}
+        >
+          恢复全部快捷键
+        </button>
+      </div>
       {warning && <p role="alert">{warning}</p>}
       <table data-setting="keybindings.overrides">
         {[...new Set(KeybindingRegistry.map((row) => row[2]))].map((group) => {
@@ -92,10 +94,10 @@ export function KeybindingsSection() {
                         </button>
                       </td>
                       <td>
-                        <button className="btn" onClick={() => save(id, "")}>
+                        <button className="btn btn-ghost" onClick={() => save(id, "")}>
                           清除
                         </button>
-                        <button className="btn" disabled={!Object.hasOwn(overrides, id)} onClick={() => save(id)}>
+                        <button className="btn btn-ghost" disabled={!Object.hasOwn(overrides, id)} onClick={() => save(id)}>
                           恢复默认
                         </button>
                       </td>

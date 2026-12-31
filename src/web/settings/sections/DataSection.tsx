@@ -163,7 +163,7 @@ export function DataSection() {
           </button>
         </SettingGroup>
         <SettingGroup title="选择备份和恢复范围">
-          <div className="settings-row" style={{ flexWrap: "wrap" }}>
+          <div className="settings-row">
             {Object.entries(labels).map(([id, name]) => (
               <label key={id}>
                 <input

@@ -1,6 +1,7 @@
 import {DataSection} from "./sections/DataSection";
 import {NetworkSection} from "./sections/NetworkSection";
 import {VoiceSection} from "./sections/VoiceSection";
+import {Icon} from "../icons";
 import {t} from "../i18n";
 import {ThemesSection} from "./sections/ThemesSection";
 import {TokenSavingsSection} from "./sections/TokenSavingsSection";
@@ -245,7 +246,7 @@ export function SettingsShell(props: SettingsModalProps) {
   );
   const close = (
     <button className="icon-btn" aria-label="关闭设置" onClick={onClose}>
-      ×
+      <Icon name="close" />
     </button>
   );
   return (
@@ -310,7 +311,7 @@ export function SettingsShell(props: SettingsModalProps) {
         <div className="settings-content">
           <header>
             <button
-              className="btn settings-back"
+              className="btn btn-ghost settings-back"
               onClick={() => {
                 if (path.length) open(...path.slice(0, -1));
                 else if (template) setTemplate(undefined);
@@ -327,13 +328,13 @@ export function SettingsShell(props: SettingsModalProps) {
                 "搜索结果"
               ) : path.length ? (
                 <span data-breadcrumb="">
-                  <button className="btn" onClick={() => open()}>
+                  <button className="btn btn-ghost" onClick={() => open()}>
                     {tabs[tab]}
                   </button>{" "}
                   ›{" "}
                   {path.length > 1 ? (
                     <>
-                      <button className="btn" onClick={() => open(path[0])}>
+                      <button className="btn btn-ghost" onClick={() => open(path[0])}>
                         {provider?.name}
                       </button>{" "}
                       › {path[1]}
@@ -346,7 +347,7 @@ export function SettingsShell(props: SettingsModalProps) {
                 </span>
               ) : template ? (
                 <>
-                  <button className="btn" onClick={() => setTemplate(undefined)}>
+                  <button className="btn btn-ghost" onClick={() => setTemplate(undefined)}>
                     {tabs[tab]}
                   </button>{" "}
                   › 填写变量
@@ -357,7 +358,7 @@ export function SettingsShell(props: SettingsModalProps) {
             </h2>
             {settings && !readOnly && !searching && targets.length > 0 && (
               <button
-                className="btn"
+                className="btn btn-ghost"
                 disabled={busy || !!confirm || !!danger}
                 data-action="reset-page"
                 onClick={() => setConfirm("page")}

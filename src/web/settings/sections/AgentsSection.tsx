@@ -111,15 +111,17 @@ export function AgentsSection({
       </SettingGroup>
       <SettingGroup title="专家花名册">
         {error}
-        <button className="btn" onClick={() => edit()}>
-          新建专家
-        </button>
-        <button className="btn" onClick={() => ask("重置内置专家？", () => write("POST", "/restore-builtins"))}>
-          恢复内置
-        </button>
+        <div className="settings-row">
+          <button className="btn" onClick={() => edit()}>
+            新建专家
+          </button>
+          <button className="btn" onClick={() => ask("重置内置专家？", () => write("POST", "/restore-builtins"))}>
+            恢复内置
+          </button>
+        </div>
         {data?.presets.map((p) => (
           <div className="setting-row" key={p.id}>
-            <button className="btn" onClick={() => edit(p)}>
+            <button className="btn btn-ghost row-title-btn" onClick={() => edit(p)}>
               {p.name}
             </button>
             <small>

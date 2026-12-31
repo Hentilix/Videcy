@@ -2516,7 +2516,8 @@ export function App() {
           {features.plugins&&<button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>}
           <button className="theme-toggle" data-theme={resolvedTheme} title="切换主题" onClick={toggleTheme}><Icon name={isDark?"sun":"moon"}/></button>
         </>}/>
-      <main className="main">
+      <div className="workbench">
+        <main className="main">
         <TopBar features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
           toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
           patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
@@ -2580,7 +2581,6 @@ export function App() {
         )}
 
         {tab === "chat" ? (
-          <div className="workbench">
           <div className="chat-pane">
             {branch && (
               <div className="branch-origin">
@@ -2866,6 +2866,16 @@ export function App() {
               />
             </div>
           </div>
+        ) : (
+          <LazyPanelBoundary variant="pane" label="正在加载插件工作室…" onRetry={LazyPluginStudio.reset}
+            onClose={() => setTab("chat")}>
+            <LazyPluginStudio.Component draftRef={studioDraftRef} plugins={plugins} pluginFiles={pluginFiles} commands={commands}
+              pluginRoutes={pluginRoutes} pluginTools={pluginTools} pluginWidgets={pluginWidgets}
+              presets={presets} configs={configs} refreshMetadata={refreshMetadata} request={api} />
+          </LazyPanelBoundary>
+        )}
+        </main>
+        {tab === "chat" && <>
           {rightPanel==="outline"&&<OutlinePanel messages={messages} close={()=>setRightPanel("none")}/>}
           {sideChatOpen && activeSession && (
             <LazyPanelBoundary variant="panel" label="正在加载侧聊…" onRetry={LazySideChatPanel.reset}
@@ -2881,7 +2891,7 @@ export function App() {
             isRunning={isActiveRunning} compacting={!!compactingId} onCompact={() => void handleCompact()}
             compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
             inspectorError={inspectorError} widgets={widgets.filter(w => w.slot === "inspector")} />}
-          {artifactsOpen && tab === "chat" && activeSession && (
+          {artifactsOpen && activeSession && (
             <LazyPanelBoundary variant="panel" label="正在加载工作区…" onRetry={LazyArtifactPanel.reset}
               onClose={() => setRightPanel("none")}>
               <LazyArtifactPanel.Component maximized={maximized} request={panelRequest} ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
@@ -2895,16 +2905,8 @@ export function App() {
               />
             </LazyPanelBoundary>
           )}
-          </div>
-        ) : (
-          <LazyPanelBoundary variant="pane" label="正在加载插件工作室…" onRetry={LazyPluginStudio.reset}
-            onClose={() => setTab("chat")}>
-            <LazyPluginStudio.Component draftRef={studioDraftRef} plugins={plugins} pluginFiles={pluginFiles} commands={commands}
-              pluginRoutes={pluginRoutes} pluginTools={pluginTools} pluginWidgets={pluginWidgets}
-              presets={presets} configs={configs} refreshMetadata={refreshMetadata} request={api} />
-          </LazyPanelBoundary>
-        )}
-      </main>
+        </>}
+      </div>
       <input
         ref={importInputRef}
         type="file"

@@ -103,10 +103,12 @@ export function ThemesSection({
         ))}
       </SettingGroup>
       <SettingGroup title="配色方案">
-        <input type="search" placeholder="搜索配色" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <button className="btn" onClick={() => edit({ id: crypto.randomUUID(), name: "", base: "light", colors: {} })}>
-          新建
-        </button>
+        <div className="settings-row">
+          <input type="search" placeholder="搜索配色" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <button className="btn" onClick={() => edit({ id: crypto.randomUUID(), name: "", base: "light", colors: {} })}>
+            新建
+          </button>
+        </div>
         {all
           .filter((t) => (t.name + " " + t.id).toLowerCase().includes(query.toLowerCase()))
           .map((t) => {
@@ -115,11 +117,11 @@ export function ThemesSection({
             return (
               <div className="setting-row" key={t.id} data-preset={t.id}>
                 <button
-                  className="btn"
+                  className="btn btn-ghost row-title-btn"
                   aria-pressed={themes[field] === t.id}
                   onClick={() => change("themes", { [field]: t.id })}
                 >
-                  <i className="swatch" style={{ backgroundColor: t.colors.accent }} /> {t.name}{" "}
+                  <i className="swatch" style={{ backgroundColor: t.colors.accent ?? (t.base === "dark" ? "#2997FF" : "#0066CC") }} /> {t.name}{" "}
                   {themes[field] === t.id ? "✓" : ""}
                 </button>
                 {custom && (

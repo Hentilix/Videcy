@@ -504,7 +504,7 @@ export function PluginStudio({
           );
         })}
 
-        <div className="section-label" style={{ marginTop: 16 }}>
+        <div className="section-label">
           Local Files (`plugins/`)
         </div>
         <div className="file-list">
