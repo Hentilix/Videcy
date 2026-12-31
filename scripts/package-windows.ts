@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs, { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
+import { BUILTIN_PLUGIN_FILES } from "../src/core/plugin-host";
 
 function isPackagePath(path: string) {
   return !(/^plugins\/[^/]+\//.test(path) || /[\\:\x00-\x1f]/.test(path) || path.split("/").some(part =>
@@ -82,8 +83,8 @@ function checkContents(files: Map<string, Buffer>) {
     if (!files.get(path)?.length) throw new Error(`Missing ${path}`);
   }
   const names = [...files.keys()];
-  if (names.filter(path => /^plugins\/[^/]+\.ts$/.test(path)).length !== 22) {
-    throw new Error("Expected 22 built-in plugins");
+  if (names.filter(path => /^plugins\/[^/]+\.ts$/.test(path)).length !== BUILTIN_PLUGIN_FILES.size) {
+    throw new Error(`Expected ${BUILTIN_PLUGIN_FILES.size} built-in plugins`);
   }
   const scripts = names.filter(path => path.startsWith("dist/web/") && path.endsWith(".js"));
   for (const path of scripts) {
