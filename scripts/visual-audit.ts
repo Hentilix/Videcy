@@ -285,7 +285,21 @@ try {
       }
     }
   }
-  async function checkHover(selector: string, mode: "blue" | "red" | "reduce" | "mid" | "danger" | "preset" = "blue") {
+  async function checkNoCurtain(selector: string) {
+    const inspect = () => evaluate(`(() => {
+      const el = ${q(selector)};
+      return [getComputedStyle(el, "::before").content, getComputedStyle(el).backgroundColor];
+    })()`);
+    assert.equal((await inspect())[0], "none", selector);
+    await hoverCenter(selector);
+    await wait(`!${q(selector)}.getAnimations().some(a => a instanceof CSSTransition)`);
+    const [content, fill] = await inspect();
+    assert.equal(content, "none", selector);
+    assert(!isBlue(parseCssColor(fill)), selector + " 悬停蓝底 " + fill);
+    console.log("NEUTRAL", selector, fill);
+    return fill;
+  }
+  async function checkHover(selector: string, mode: "blue" | "reduce" | "mid" | "danger" | "preset" = "blue") {
     const initial = await inspectCurtain(selector);
     assert.equal(initial.scaleX, 0, selector + " 初始应收起");
     const sampleMid = mode === "mid" || mode === "danger";
@@ -312,10 +326,13 @@ try {
       assert.notEqual(mid.color, initial.color, selector + " 文字反色滞后");
       assert.notEqual(mid.color, "rgb(255, 255, 255)", selector + " 文字提前反白");
       if (mode === "danger") {
-        assert.equal(initial.color, "rgb(217, 45, 32)");
+        const dark = await evaluate('document.documentElement.dataset.theme !== "light"');
+        assert.equal(initial.color, dark ? "rgb(255, 69, 58)" : "rgb(217, 45, 32)");
         assert.notEqual(mid.color, mid.beforeBg, "危险按钮文字与红色窗帘同色");
       } else {
-        assert(mid.details.length > 0 && mid.svg.length > 0, "缺少中间态文字或图标");
+        assert.equal(mid.svg.length, 1, "发送按钮应呈现纸飞机图标");
+        assert.notEqual(mid.svg[0], initial.svg[0], "图标反色滞后");
+        assert.notEqual(mid.svg[0], "rgb(255, 255, 255)", "图标提前反白");
         await shot("14-hover-curtain-mid");
       }
       console.log("MID", selector, mid.scaleX, mid.color, mid.timing[0]);
@@ -332,8 +349,8 @@ try {
     assert.equal(state.isolation, "isolate");
     assert.equal(state.overflow, "hidden");
     const bg = parseCssColor(state.beforeBg);
-    if (mode !== "preset")
-      assert(mode === "red" || mode === "danger" ? bg[0] > bg[2] + 45 && bg[0] > bg[1] + 45 : isBlue(bg), state.beforeBg);
+    if (mode === "danger") assert.deepEqual(bg, [217, 45, 32]);
+    else if (mode !== "preset") assert(isBlue(bg), state.beforeBg);
     const white = "rgb(255, 255, 255)";
     assert.equal(state.color, white, selector);
     for (const color of state.svg) assert.equal(color, white, selector + " SVG");
@@ -404,6 +421,7 @@ try {
   await app.kernel.mountPlugin({
     name: "audit:stream",
     setup(ctx) {
+      ctx.registerTool({ name: "mcp__approval", description: "Approval probe", parameters: { type: "object" }, execute: () => "approved" });
       ctx.registerBackend({
         kind: "local",
         id: "audit:stream",
@@ -429,15 +447,21 @@ try {
     await wait(q(".msg-streaming .msg-body") + '?.textContent.includes("正在检查")');
     assert.equal(await evaluate(messages + ".scrollTop"), 220);
     await wait(q(".composer .btn-danger:enabled") + " !== null");
-    await checkHover(".composer .btn-danger", "danger");
-    await moveMouseAway();
+    for (const next of ["dark", "light"]) {
+      await checkHover(".composer .btn-danger", "danger");
+      await moveMouseAway();
+      await click(".theme-toggle");
+      await wait(`document.documentElement.dataset.theme === "${next}" && !${q(".composer .btn-danger")}.getAnimations().length`);
+    }
   } finally {
     release.resolve();
   }
   await wait("!" + q(".msg-streaming") + " && document.querySelectorAll('.msg').length===34");
   assert.equal(await evaluate(messages + ".scrollTop"), 220);
   await type("@package");
-  await wait(q(".mention-popover") + "!==null");
+  await wait(q(".mention-popover .mention-item") + "!==null");
+  await checkNoCurtain(".mention-popover .mention-item");
+  await moveMouseAway();
   await evaluate(
     "(()=>{const el=" +
       area +
@@ -494,6 +518,8 @@ try {
   assert.equal(await evaluate(area + ".value"), before[0]);
   await composer("more-options");
   assert.equal(await evaluate("document.querySelectorAll('[data-menu=options]>button').length"), 6);
+  await checkNoCurtain("[data-menu=options]>button");
+  await moveMouseAway();
   await shot("06-options");
   await composer("more-options");
   await click("[data-action=scroll-to-bottom]");
@@ -557,19 +583,34 @@ try {
   }
   await moveMouseAway();
   await neutral(...mainControls);
-  const light = await checkHover(model, "mid");
-  assert(light.svg.length > 0);
+  const send = ".composer .btn-primary";
+  async function checkDisabledSend() {
+    await type("");
+    await hoverCenter(send + ":disabled");
+    await sleep(260);
+    assert.equal((await inspectCurtain(send)).scaleX, 0);
+    await moveMouseAway();
+    await type("核对主动作");
+  }
+  await checkDisabledSend();
+  assert.deepEqual(await evaluate(`(() => {
+    const button = ${q(send)}, svg = button.querySelector("svg").getBoundingClientRect();
+    const style = getComputedStyle(button);
+    return [button.offsetWidth, button.offsetHeight, style.borderRadius, style.borderTopWidth, svg.width, svg.height];
+  })()`), [30, 30, "50%", "1px", 15, 15]);
+  await checkHover(send, "mid");
   await shot("14-hover-curtain-done");
-  await checkHover(".sidebar .device");
+  for (const selector of [model, ".settings-toggle", ".sidebar .device", '[data-toolbar-item="files"]',
+    '[data-toolbar-item="window-controls"] button:disabled']) await checkNoCurtain(selector);
   async function checkSessionActions() {
-    const sidebar = await checkHover(session);
-    assert.equal(await evaluate(`getComputedStyle(${q(session + " .session-actions")}).backgroundColor`), sidebar.beforeBg);
+    const rowFill = await checkNoCurtain(session);
+    const sidebar = await evaluate(`getComputedStyle(${q(".sidebar")}).backgroundColor`);
+    const actions = `getComputedStyle(${q(session + " .session-actions")})`;
+    assert.equal(await evaluate(actions + ".backgroundColor"), sidebar);
+    assert((await evaluate(actions + ".backgroundImage")).includes(rowFill), "操作条应延续会话行底色");
     const favorite = session + " .session-actions [data-action=favorite]";
-    await hoverCenter(favorite);
-    assert.equal(await evaluate(`getComputedStyle(${q(favorite)}, "::before").display`), "none");
-    await wait(`${q(favorite)}.getAnimations({subtree:true}).length === 0`);
-    const fill = await evaluate(`getComputedStyle(${q(favorite)}).backgroundColor`);
-    const surface = parseCssColor(fill, parseCssColor(sidebar.beforeBg));
+    const fill = await checkNoCurtain(favorite);
+    const surface = parseCssColor(fill, parseCssColor(rowFill, parseCssColor(sidebar)));
     const icon = await evaluate(`getComputedStyle(${q(favorite + " svg")}).color`);
     const ratio = contrastRatio(parseCssColor(icon, surface), surface);
     assert(ratio >= 4.5, "嵌套收藏按钮对比度 " + ratio);
@@ -577,11 +618,6 @@ try {
   }
   await checkSessionActions();
   await shot("14-hover-session");
-  const disabled = '[data-toolbar-item="window-controls"] button:disabled';
-  await hoverCenter(disabled);
-  await sleep(260);
-  assert.equal((await inspectCurtain(disabled)).scaleX, 0);
-
   await moveMouseAway();
   await toolbar("files");
   await wait(q(".artifact-tree-file .artifact-mention-btn") + " !== null");
@@ -590,26 +626,48 @@ try {
     const b = ${q("[data-action=search-in-project]")}.getBoundingClientRect();
     return a.top === b.top && a.right <= b.left;
   })()`));
-  const fileRow = await checkHover(".artifact-tree-file");
+  await checkNoCurtain(".artifact-subtab");
+  const fileRow = await checkNoCurtain(".artifact-tree-file");
   const mention = ".artifact-tree-file .artifact-mention-btn";
-  await hoverCenter(mention);
-  assert.equal(await evaluate(`getComputedStyle(${q(mention)}, "::before").display`), "none");
+  const mentionFill = await checkNoCurtain(mention);
   await shot("14-hover-file", [".artifact-panel", ".artifact-search-row"]);
-  const mentionFill = await evaluate(`getComputedStyle(${q(mention)}).backgroundColor`);
-  const mentionBg = parseCssColor(mentionFill, parseCssColor(fileRow.beforeBg));
-  assert(contrastRatio(parseCssColor((await inspectCurtain(mention)).color), mentionBg) >= 4.5, "@ 对比度");
+  const panelBg = parseCssColor(await evaluate(`getComputedStyle(${q(".artifact-panel")}).backgroundColor`));
+  const mentionBg = parseCssColor(mentionFill, parseCssColor(fileRow, panelBg));
+  const mentionColor = await evaluate(`getComputedStyle(${q(mention)}).color`);
+  assert(contrastRatio(parseCssColor(mentionColor), mentionBg) >= 4.5, "@ 对比度");
   await moveMouseAway();
   await toolbar("files");
   await switchTheme("dark");
-  await checkHover(model);
+  await checkDisabledSend();
+  await checkNoCurtain(model);
+  await checkHover(send);
   await shot("15-dark-hover-curtain");
   await checkSessionActions();
   await moveMouseAway();
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-  await checkHover('[data-toolbar-item="files"]', "reduce");
+  await checkHover(send, "reduce");
   await moveMouseAway();
   await call("Emulation.setEmulatedMedia", { features: [] });
+  const soft = await fetch(new URL("/api/settings/general", server.url), {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ theme: "soft-dark" }),
+  });
+  assert(soft.ok, await soft.text());
+  await wait('document.documentElement.dataset.theme === "soft-dark"');
+  await checkHover(send);
   await switchTheme("light");
+
+  const policy = await fetch(new URL("/api/settings/security", server.url), {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ defaultToolMode: "ask" }),
+  });
+  assert(policy.ok, await policy.text());
+  const approval = app.kernel.callTool("mcp__approval", {}, { sessionId: id, cwd, signal: AbortSignal.timeout(15000) });
+  await wait(q("[data-tool-approval]") + " !== null");
+  await checkNoCurtain('[data-action="approve-tool"]');
+  await checkNoCurtain('[data-action="reject-tool"]');
+  await click('[data-action="reject-tool"]');
+  assert((await approval).isError);
+  await wait(q("[data-tool-approval]") + " === null");
+  await moveMouseAway();
 
   for (const [status, title, description] of [
     ["todo", "整理文件搜索", "核对文件名和项目文本搜索。"],
@@ -629,7 +687,7 @@ try {
     await neutral(active);
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".settings-modal")).outlineStyle'), "none");
     await shot(name, [".settings-modal", ".settings-nav", ".settings-content", ".settings-body"]);
-    await checkHover(active);
+    await checkNoCurtain(active);
     await moveMouseAway();
     await click('.settings-content [aria-label="关闭设置"]');
   }
@@ -644,13 +702,15 @@ try {
     await neutral('[data-action="dispatch-card"]');
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".board-modal")).outlineStyle'), "none");
     await shot(name, [".board-modal", ".board-columns", ".board-columns section"]);
-    await checkHover('[data-action="delete-card"]', "red");
+    await checkNoCurtain('.board-modal [data-action="delete-card"]');
     await moveMouseAway();
     await click('.board-modal [aria-label="关闭看板"]');
   }
   async function palette(name: string) {
     await toolbar("more-tabs");
+    await checkNoCurtain("#more-tabs .command-palette-trigger");
     await click("#more-tabs .command-palette-trigger");
+    await moveMouseAway();
     const active = '.command-palette-item[data-active="true"]';
     await wait(q(active) + " !== null");
     await neutral(active);
@@ -660,8 +720,8 @@ try {
       return input.outlineStyle === "none" && input.borderBottom === hints.borderTop;
     })()`), "命令面板搜索框分隔线");
     await shot(name, [".command-palette", ".command-palette-list"]);
-    await checkHover(active);
-    await checkHover('.command-palette-item[data-item-id="action:inspector"]');
+    await checkNoCurtain(active);
+    await checkNoCurtain('.command-palette-item[data-item-id="action:inspector"]');
     await moveMouseAway();
     await click(".command-palette-backdrop");
   }
@@ -677,22 +737,29 @@ try {
       return range.getClientRects().length === 1 && tool.scrollWidth <= tool.clientWidth + 1;
     })()`), "工作室工具名被挤压或截断");
     const enable = ".plugin-card.disabled [data-action=toggle-plugin]:enabled";
-    await checkHover(enable);
+    await checkNoCurtain(enable);
     assert(await evaluate(`(() => {
       for (let node = ${q(enable)}; node; node = node.parentElement)
         if (getComputedStyle(node).opacity !== "1") return false;
       return true;
     })()`), "禁用插件的启用按钮被淡化");
-    await checkHover(".file-item.active");
-    await checkHover(".editor-actions [data-action=verify-plugin]");
+    await checkNoCurtain(".file-item.active");
+    await checkNoCurtain(".editor-actions [data-action=verify-plugin]");
+    await checkNoCurtain(".editor-actions .toolbar-btn-danger");
     await moveMouseAway();
     await shot(name, [".plugins-pane", ".plugins-list", ".plugin-editor", ".editor-toolbar"]);
     if (testDraft) {
       // Built-in plugins are read-only. A new draft enables Save without writing any files.
       await click("[data-action=new-plugin-template]");
       await wait(q(save + ":enabled") + " !== null");
-      await checkHover(save);
+      await checkHover(save + ":enabled");
       await moveMouseAway();
+      await click(".theme-toggle");
+      await wait('document.documentElement.dataset.theme === "dark" && !' + q(save) + '.getAnimations({subtree:true}).length');
+      await checkHover(save + ":enabled");
+      await moveMouseAway();
+      await click(".theme-toggle");
+      await wait('document.documentElement.dataset.theme === "light"');
     }
     await click(".studio-toggle");
     await wait(q(".messages") + " !== null");
@@ -717,18 +784,20 @@ try {
   assert.equal(presets.length, 8);
   for (const base of ["light", "dark"] as const) {
     if (base === "dark") await switchTheme("dark");
-    await click(".settings-toggle");
-    await click('[data-settings-tab="themes"]');
     for (const preset of presets.filter(p => p.base === base)) {
+      await click(".settings-toggle");
+      await click('[data-settings-tab="themes"]');
       const button = `[data-preset="${preset.id}"] .row-title-btn`;
       await click(button);
       await wait(q(button) + '.ariaPressed === "true"');
       assert.equal(await evaluate('document.documentElement.style.getPropertyValue("--accent")'), preset.colors.accent ?? "");
       console.log("PRESET", preset.id);
-      await checkHover(button, "preset");
+      await checkNoCurtain(button);
+      await moveMouseAway();
+      await click('.settings-content [aria-label="关闭设置"]');
+      await checkHover(send + ":enabled", "preset");
       await moveMouseAway();
     }
-    await click('.settings-content [aria-label="关闭设置"]');
   }
   assert.deepEqual(exceptions, []);
   console.log("PASS · Chromium visual audit");

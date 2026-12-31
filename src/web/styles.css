@@ -30,8 +30,6 @@
 
   --hover-curtain-bg: var(--accent);
   --hover-curtain-fg: var(--accent-on);
-  --hover-curtain-fg-muted: var(--accent-on-muted);
-  --hover-curtain-chip-bg: rgba(255, 255, 255, 0.08);
   --hover-curtain-duration: 240ms;
   --hover-curtain-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -104,7 +102,6 @@
   --accent-hover: #47A6FF;
   --accent-tint: rgba(41, 151, 255, 0.16);
   --accent-on-muted: rgba(255, 255, 255, 0.96);
-  --hover-curtain-chip-bg: rgba(255, 255, 255, 0.04);
   --hover-curtain-bg: color-mix(in srgb, var(--accent) 60%, #000000);
 
   --ok: #30D158;
@@ -212,14 +209,13 @@ body,
 .session-filters .btn, .session-edit .btn { padding: 5px 7px; }
 .session-filters .session-filter-tab {
   background: transparent;
-  border: 1px solid transparent;
+  border: 0;
   color: var(--muted);
 }
 .session-filter-tab[aria-pressed="true"] {
-  background: var(--surface-elevated);
+  background: var(--surface-active);
   color: var(--text-primary);
   font-weight: 600;
-  border: 1px solid var(--border-subtle);
 }
 .session-empty { color: var(--muted); font-size: 12px; padding: 8px; }
 
@@ -481,7 +477,7 @@ input[type="file"]::file-selector-button {
   flex-shrink: 0;
   text-align: left;
   background: transparent;
-  border: 1px solid transparent;
+  border: 0;
   color: var(--text);
   padding: 7px 10px;
   border-radius: var(--radius-sm);
@@ -492,7 +488,6 @@ input[type="file"]::file-selector-button {
 
 .file-item.active {
   background: var(--surface-active);
-  border-color: transparent;
   font-weight: 550;
 }
 
@@ -774,7 +769,10 @@ textarea:disabled {
 }
 
 .msg-actions { margin-top: 4px; }
-.msg-actions .btn, .code-bar .btn {
+.msg-actions .btn, .code-bar .btn, .artifact-preview-bar .btn, .artifact-meta .btn,
+.artifact-preview-controls .btn, .artifact-term-quick-btn, .artifact-term-previews .btn,
+.git-editor .btn:not(.btn-primary), .branch-origin .btn, .history-retry .btn, .chat-error .btn,
+.inspector-compaction .btn, [data-action="close-lightbox"] {
   background: transparent;
   border: 0;
   color: var(--muted);
@@ -1211,7 +1209,7 @@ details[open] > summary .trace-chevron { transform: rotate(90deg); }
   flex: none;
 }
 
-:is(.artifact-tree-row,.artifact-change-row):focus-within .artifact-mention-btn { color: var(--text); }
+:is(.artifact-tree-row,.artifact-change-row):is(:hover, :focus-within) .artifact-mention-btn { color: var(--text); }
 .artifact-mention-btn {
   min-height: 22px;
   color: var(--text-tertiary);
@@ -2045,6 +2043,10 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .topbar :is(button,.toolbar,.floating-menu),.sidebar-tools button { --app-region:no-drag; }
 .sidebar-tools [data-action="search"],.sidebar footer .board-toggle { margin-left:auto; }
 .sidebar footer { height:48px; }
+.sidebar footer button:is([aria-pressed="true"], [aria-expanded="true"]) {
+  background: var(--surface-active);
+  color: var(--text-primary);
+}
 .sidebar .device { white-space:nowrap;min-height:30px;margin:4px 2px 12px;padding:4px 8px;gap:6px;background:transparent;color:var(--text); }
 .device span,.group-heading span,.session-title,.breadcrumb>*,.composer-actions span,.outline-panel button { min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
 .device span { flex:1;color:var(--muted);text-align:left; }
@@ -2080,7 +2082,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .group-heading svg { color:var(--muted); }
 .group-heading button+button { position:absolute;right:1px; }
 .session-item { margin-left:6px;min-height:31px;cursor:pointer;border-radius:var(--radius-sm);padding-right:9px;gap:6px;font-size:var(--text-sm); }
-.session-item:focus-within { --row-bg:var(--surface-hover);background:var(--row-bg); }
+.session-item:not(.disabled):not(.active):not(:has(.session-edit, [data-confirm-delete])):is(:hover, :focus-within) { --row-bg:var(--surface-hover);background:var(--row-bg); }
 .session-item.active { --row-bg:var(--surface-active);background:var(--row-bg);font-weight:550; }
 .session-item svg { color:var(--muted);width:14px; }
 .session-item time { margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap;font-weight:400; }
@@ -2151,7 +2153,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .chat-pane { position:relative;container-type:inline-size; }
 .composer-wrap { position:relative;width:min(var(--measure-reading),calc(100% - 36px));margin:12px auto 20px;flex:none; }
 .composer-wrap:has(> [data-action="scroll-to-bottom"]) { margin-top:44px; }
-[data-action="scroll-to-bottom"] { display:flex;align-items:center;gap:4px;position:absolute;left:50%;transform:translateX(-50%);bottom:calc(100% + 8px);border-radius:var(--radius-md);border:1px solid var(--border-subtle);padding:4px 12px;background:var(--surface-elevated);box-shadow:var(--shadow-subtle);z-index:1; }
+[data-action="scroll-to-bottom"] { display:flex;align-items:center;gap:4px;position:absolute;left:50%;transform:translateX(-50%);bottom:calc(100% + 8px);border-radius:var(--radius-md);padding:4px 12px;z-index:1; }
 .composer { position:relative;padding:var(--composer-pad-y) 10px 9px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface-elevated);color:var(--muted); }
 .composer:focus-within { border-color:var(--border-strong);box-shadow:var(--shadow-composer); }
 .composer textarea { display:block;width:100%;background:transparent;padding:3px 30px 3px 4px;resize:none;border:none;outline:none;max-height:220px;line-height:1.6;color:var(--text);font-size:14px; }
@@ -2182,8 +2184,15 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .composer-actions [data-composer-action="select-model"] { max-width:36%; }
 .composer-actions [data-composer-action="optimize-prompt"] { margin-left:auto; }
 .composer-actions .btn { padding:5px 8px;min-height:28px; }
-.composer-actions .btn-primary { display:grid;place-items:center;min-width:28px;height:28px;border:0;border-radius:var(--radius-md); }
-.composer-actions .btn-primary:has(svg) { padding:0;border-radius:50%; }
+.composer-actions .btn-primary {
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  height: 30px;
+  border-radius: var(--radius-md);
+}
+.composer-actions .btn-primary:has(svg) { width: 30px; padding: 0; border-radius: 50%; }
+.composer-actions .btn-primary svg { width: 15px; height: 15px; }
 .composer-menu,.mention-popover,.prompt-popover { position:absolute;inset:auto auto calc(100% + 8px) 0;max-width:100%;max-height:min(45vh,330px);z-index:2; }
 .composer-menu { width:max-content;min-width:min(250px,100%);padding:10px; }
 .composer-menu pre { white-space:pre-wrap; }
@@ -2205,16 +2214,66 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
  #model-picker { position-anchor:--model-trigger;bottom:calc(anchor(top) + 8px);left:clamp(185px,anchor(center),100vw - 185px); }
 }
 
-/* Keep positioning at zero specificity so absolute and sticky controls retain their anchors. */
+/* Neutral feedback for navigation, menus, inline actions and secondary forms. */
+:where(.btn, .icon-btn, .toolbar-btn, .editor-tab, .checkbox-label, .file-item,
+  .topbar button, .sidebar button, .composer button, .outline-panel button, .floating-menu button,
+  .artifact-subtab, .mention-item, .command-palette-item, .settings-nav button, button.setting-row, summary) {
+  transition: background-color var(--ease-ui), color var(--ease-ui);
+}
+.btn:where(:not(.btn-ghost, .btn-primary, .btn-danger, .btn-curtain, .btn-curtain-danger, .session-filter-tab)):hover:enabled,
+input[type="file"]:enabled::file-selector-button:hover {
+  background: var(--surface-active);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+.btn-primary:not(.btn-curtain):hover:enabled,
+#device-info .device-create-btn:hover:enabled {
+  background: color-mix(in srgb, var(--primary-bg) 72%, var(--text-primary) 8%);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
 :where(
-  .btn, .icon-btn, .toolbar-btn, .toolbar-btn-primary, .editor-tab, .checkbox-label,
-  :is(.topbar, .sidebar, .composer, .outline-panel, .git-editor) button:not(.btn),
-  .floating-menu > button, .quick-cmds .cmd-pill,
-  .session-item:not(.disabled):not(:has(.session-edit, [data-confirm-delete])),
-  .settings-nav [data-settings-tab], .settings-nav-more summary, button.setting-row,
-  .command-palette-item, .mention-item, .file-item, .artifact-subtab, .trace-thinking > summary, .trace-tool > summary,
-  .artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row, .artifact-term-run-row
-):where(:not([role="switch"], .msg-attachments button, .composer-attachments button, .composer-attachment-remove)) {
+  .btn-ghost, .icon-btn, .toolbar-btn:not(.toolbar-btn-primary, .toolbar-btn-danger),
+  .editor-tab:not(.active), .checkbox-label,
+  :is(.topbar, .sidebar, .composer, .outline-panel, .git-editor) button:not(
+    .btn, .composer-pill, .composer-attachments button, .sidebar footer [aria-pressed="true"], .sidebar footer [aria-expanded="true"]
+  ),
+  .floating-menu > button:not(.device-create-btn), .quick-cmds .cmd-pill,
+  .session-filter-tab:not([aria-pressed="true"]), .artifact-subtab:not(.active), .file-item:not(.active),
+  .mention-item:not(.active), .command-palette-item:not([data-active="true"]),
+  .settings-nav [data-settings-tab]:not([aria-pressed="true"]), .settings-nav-more summary,
+  button.setting-row, .settings-body details > summary, .trace-thinking > summary, .trace-tool > summary,
+  .msg-actions .btn, .code-bar .btn, .widget-action-btn, .plugin-controls .btn, .artifact-meta .btn,
+  .artifact-preview-controls .btn, .artifact-term-quick-btn, .artifact-term-previews .btn,
+  .git-editor .btn:not(.btn-primary), .branch-origin .btn, .history-retry .btn, .chat-error .btn,
+  .inspector-compaction .btn, [data-action="close-lightbox"]
+):hover:not(:disabled):not(.disabled):not([aria-disabled="true"]) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.composer-actions button.composer-pill:hover:enabled {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+:where(.artifact-tree-dir-row, .artifact-tree-file:not(.active), .artifact-change-row:not(.active),
+  .artifact-search-hit, .git-file-row, .artifact-term-run-row:not(.active)):hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+:is(.session-actions button, .artifact-tree-dir-row .btn, .artifact-tree-file .btn,
+  .artifact-change-row .btn, .artifact-search-hit .btn, .git-file-row .btn):hover:enabled {
+  background: var(--surface-active);
+  color: var(--text);
+}
+.session-actions button:hover:enabled svg, .sidebar .device:hover:enabled span { color: inherit; }
+.session-actions button[data-action="delete"]:hover:enabled,
+:is(.btn-danger:not(.btn-curtain-danger), .toolbar-btn-danger, .board-card [data-action="delete-card"]):hover:enabled {
+  background: var(--err-tint);
+  color: var(--err);
+}
+
+/* Only explicit primary actions with a solid surface may sweep. */
+:where(.btn-curtain, .btn-curtain-danger) {
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -2235,76 +2294,39 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
     transition: transform var(--hover-curtain-duration) var(--hover-curtain-ease);
   }
 
-  &.device > span,
-  &[data-composer-action] > span,
-  & :where(svg, code, small, time, .artifact-size, .artifact-caret, .artifact-name,
-    .trace-summary-meta, .trace-status-pill, .group-count, .session-unread-dot, .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
-    transition-property: color, background-color;
-    transition-duration: var(--hover-curtain-duration);
-    transition-timing-function: var(--hover-curtain-ease);
+  & svg {
+    transition: color var(--hover-curtain-duration) var(--hover-curtain-ease);
   }
 
   &:hover:not(:disabled):not(.disabled):not([aria-disabled="true"]) {
     color: var(--hover-curtain-fg);
     border-color: transparent;
     &::before { transform: scaleX(1); }
-
-    & :is(svg, code, .trace-summary-meta, .group-count, .session-unread-dot, .artifact-file-btn, .artifact-name, .artifact-mention-btn, .command-palette-current) {
-      color: var(--hover-curtain-fg);
-    }
-    &.device > span, & :is(small, time, .artifact-size, .artifact-caret), &.assistant {
-      color: var(--hover-curtain-fg-muted);
-    }
-    & :is(.trace-status-pill, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
-      background: var(--hover-curtain-chip-bg);
-      color: var(--hover-curtain-fg);
-      border-color: transparent;
-    }
-    & .remote-host-dot, &.device i { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.45); }
-    &:is(.artifact-tree-dir-row, .artifact-search-hit, .git-file-row, .artifact-change-row) :is(button, small) {
-      color: var(--hover-curtain-fg);
-      background: transparent;
-      border-color: transparent;
-    }
-    & .session-actions {
-      background: var(--hover-curtain-bg);
-      transition: opacity 120ms 70ms var(--hover-curtain-ease);
-    }
+    & svg { color: var(--hover-curtain-fg); }
   }
 }
 
-.btn-danger, .toolbar-btn-danger, .board-card [data-action="delete-card"] {
+.btn-curtain-danger {
+  background: var(--button-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--err);
+  font-weight: 600;
   --hover-curtain-bg: var(--err);
 }
-.session-actions button::before,
-:is(.artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) button::before {
-  display: none;
+/* The brighter dark-theme error text lacks contrast behind white labels. */
+:is([data-theme="dark"], [data-theme="soft-dark"]) .btn-curtain-danger {
+  --hover-curtain-bg: #D92D20;
 }
-.session-actions button, .artifact-tree-dir-row button, .artifact-mention-btn, .artifact-file-btn, .artifact-open-btn, .git-file-row button {
-  transition-property: color, background-color;
-  transition-duration: var(--hover-curtain-duration);
-  transition-timing-function: var(--hover-curtain-ease);
-}
-.session-item .session-actions button:hover:enabled {
-  background: rgba(0, 0, 0, 0.16);
-  color: var(--hover-curtain-fg);
-}
-:is(.artifact-tree-dir-row, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) .btn:hover:enabled {
-  background: var(--hover-curtain-chip-bg);
-  color: var(--hover-curtain-fg);
-}
-.session-actions button[data-action="delete"]:hover:enabled {
-  background: var(--err);
-  color: var(--hover-curtain-fg);
-}
-input[type="file"]:enabled::file-selector-button:hover {
-  background: var(--hover-curtain-bg);
-  color: var(--hover-curtain-fg);
-}
-/* Dark error text is too bright to use behind white labels. */
-:is([data-theme="dark"], [data-theme="soft-dark"]) :is(.btn-danger, .toolbar-btn-danger,
-  .board-card [data-action="delete-card"], .session-actions [data-action="delete"]):hover {
-  --err: #D92D20;
+
+/* Keep labels readable even if a primary action is reused inside an overlay. */
+:is(
+  [role="dialog"], [popover], .floating-menu, .composer-menu, .mention-popover, .prompt-popover,
+  .inline-confirm, [data-confirm-delete], [data-confirm-stop-terminal], [data-tool-approval],
+  .suggested-prompts, .quick-reply-suggestions, .selection-action-bar
+) :is(.btn-curtain, .btn-curtain-danger) {
+  --hover-curtain-fg: var(--text-primary);
+  &::before { content: none; display: none; }
+  &:hover:enabled { background: var(--surface-active); }
 }
 
 /* Responsive overrides */

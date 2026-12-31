@@ -101,6 +101,13 @@ function mount(strict = false) {
   return root;
 }
 const all = (s: string) => Array.from(document.querySelectorAll<HTMLElement>(s));
+function assertNoCurtain(...selectors: string[]) {
+  for (const selector of selectors) {
+    const nodes = all(selector);
+    assert.ok(nodes.length, "Missing hover fixture " + selector);
+    for (const node of nodes) assert.ok(!node.matches(".btn-curtain, .btn-curtain-danger"), selector);
+  }
+}
 function get<T extends HTMLElement = HTMLElement>(s: string): T {
   const element = document.querySelector<T>(s);
   assert.ok(element, s);
@@ -160,6 +167,7 @@ function assertHistory(id: string) {
 }
 async function confirmDelete() {
   await wait(() => document.querySelector("[data-confirm-delete]"), "inline deletion request");
+  assertNoCurtain("[data-confirm-delete] button");
   get('[data-confirm-delete] [data-action="confirm-delete"]').click();
 }
 const deleteButton = (id: string) => row(id).querySelector<HTMLButtonElement>('[data-action="delete"]')!;
@@ -183,6 +191,9 @@ async function stopBeforeSave() {
   await type("hold");
   get(".composer .btn-primary").click();
   await wait(() => document.querySelector(".msg-streaming .msg-body")?.textContent === "response hold", "hold");
+  get(".composer .btn-danger.btn-curtain-danger");
+  get(".composer .btn-steer.btn-curtain");
+  get(".composer .btn-primary.btn-curtain");
   get(".composer .btn-danger").click();
   await wait(() => cancelPaths.length === count + 1 && heldSignal?.aborted, "Stop sends explicit cancel");
 }
@@ -324,6 +335,8 @@ let root = mount();
 try {
   const scratchReady = () => document.querySelector(`.session-item.active[data-session-id="${scratch.id}"]`) && !area().disabled;
   await wait(scratchReady, "R18 bootstrap");
+  get(".composer .btn-primary.btn-curtain");
+  assertNoCurtain(".settings-toggle", ".session-item", ".composer-pill", ".floating-menu button");
   assert.equal(app.store.getSession(a.id)?.unread, true);
   let receipts = 0;
   let failHistory = true;
@@ -530,6 +543,7 @@ try {
   await wait(() => scratchReady() && app.store.getSession(scratch.id)?.favorite, "two favorites");
   get("[data-action=search]").click();
   await wait(()=>document.querySelector(".session-search"),"expand filters");
+  assertNoCurtain(".session-filter-tab");
   const favorites = () => get('[data-filter="favorite"]');
   favorites().click();
   await wait(() => all(".session-item").length === 2 && scratchReady(), "favorites only");
@@ -617,6 +631,8 @@ try {
 
   buttons("从这里分支").at(-1)!.click();
   await wait(() => all(".branch-panel").length, "branch preview");
+  get(".branch-panel .btn-primary.btn-curtain");
+  get(".branch-panel .btn-ghost");
   assert.equal(get<HTMLSelectElement>(".branch-panel select").value, "local:harness");
   assert.match(get(".branch-panel").textContent!, /复制 12 条/);
   for (const backend of ["cli:codex", "cli:agy", "api:deepseek", "local:harness"]) {
@@ -1767,6 +1783,7 @@ try {
   async function openPalette() {
     get(trigger).click();
     await wait(() => document.querySelector(dialog), "open palette");
+    assertNoCurtain(".command-palette button");
     assert.equal(get<HTMLInputElement>(search).value,"");
     assert.equal(selected(),all(".command-palette-item")[0]);
   }
@@ -1840,6 +1857,7 @@ try {
   }
   assert.ok(press(trigger,"k",{...ctrl,shiftKey:true}).defaultPrevented);
   await wait(()=>document.querySelector(".board-modal"),"Shift+K targets Board");
+  assertNoCurtain(".board-modal button");
   assert.equal(document.querySelector(dialog),null);
   press(".board-modal","Escape");
   await wait(()=>!document.querySelector(".board-modal"),"close Board");
@@ -2130,6 +2148,7 @@ try {
     get(".artifacts-toggle").click();
     await wait(() => document.querySelector(".artifact-panel") &&
       document.querySelector('[data-file-path="package.json"]'), "open Artifacts & load tree");
+    assertNoCurtain(".artifact-subtab", ".artifact-tree-file", ".artifact-mention-btn");
     assert.equal(document.querySelector(".inspector-panel"), null);
     assert.equal(get(".artifacts-toggle").getAttribute("aria-expanded"), "true");
     assert.equal(get(".artifacts-toggle").getAttribute("data-active"), "false");
@@ -2139,6 +2158,8 @@ try {
     get<HTMLButtonElement>('.artifact-file-btn[data-file-path="package.json"]').click();
     await wait(() => document.querySelector(".artifact-preview .code-block")?.textContent?.includes('"videcy"'),
       "preview package.json");
+    get('button[type="button"].btn-ghost[data-action="copy-file-path"]');
+    get('.btn-ghost[data-action="mention-preview"]');
 
     // Click mention button inserts @package.json into composer
     get<HTMLButtonElement>('.artifact-mention-btn[data-file-path="package.json"]').click();
@@ -2166,6 +2187,7 @@ try {
       message.dispatchEvent(new window.Event("input", { bubbles: true }));
       await Bun.sleep(15);
       assert.equal(buttons("提交已暂存的变更")[0].disabled, filesTruncated);
+      get('.git-editor [data-action="git-commit"].btn-primary.btn-curtain');
       if (filesTruncated) assert.match(get('.git-editor [role="alert"]').textContent!, /文件列表.*截断/);
       get('[data-artifact-tab="changes"]').click();
       await wait(() => document.querySelector(".artifact-changes-list"), "return to changes");
@@ -2260,6 +2282,8 @@ try {
 
     setInputValue(".artifact-term-input", 'echo "Live ready http://127.0.0.1:4173/demo"');
     await wait(() => !get<HTMLButtonElement>('[data-action="terminal-run"]').disabled, "terminal run enabled");
+    get('[data-action="terminal-run"].btn-primary.btn-curtain');
+    get('[data-action="terminal-stop"].btn-danger.btn-curtain-danger');
     get<HTMLButtonElement>('[data-action="terminal-run"]').click();
     await wait(
       () =>
@@ -2523,6 +2547,9 @@ try {
   console.log("PASS · core protected · local plugin disables and remounts with dependency metadata");
 
   const saveConfig = () => get<HTMLButtonElement>('[data-action="save-config"]');
+  get(".editor-actions .btn-primary.btn-curtain");
+  assertNoCurtain(".toolbar-btn-danger", ".editor-tab", ".file-item");
+  get('.editor-actions [data-action="save-config"].btn-curtain');
   for (const invalid of ["{bad","[]","null","123"]) {
     await editStudio(".config-editor",invalid);
     saveConfig().click();
@@ -3735,6 +3762,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     buttons(temporary.name).find(b=>b.closest(".settings-body"))!.closest(".setting-row")!
       .querySelector<HTMLButtonElement>('[data-action="delete-remote-host"]')!.click();
     await wait(()=>document.querySelector(".inline-confirm"),"confirm delayed deletion");
+    assertNoCurtain(".settings-modal button", ".inline-confirm button");
     get('.inline-confirm [data-action="confirm-reset"]').click();
     await wait(()=>deletePending,"DELETE completed on server");
     device("Updated cloud")!.click();
@@ -5126,6 +5154,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     for (const approved of [false,true]) {
       const result = server.kernel.callTool("mcp__approval",{},{sessionId:trace,cwd:process.cwd(),signal:new AbortController().signal});
       await wait(()=>document.querySelector("[data-tool-approval]"),"approval bar");
+      assertNoCurtain("[data-tool-approval] button");
       action(approved?"approve-tool":"reject-tool");
       assert.equal((await result).isError,!approved);
       await wait(()=>!document.querySelector("[data-tool-approval]"),"approval resolved");
@@ -5326,6 +5355,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     await wait(()=>!document.querySelector(side),"physical S");
     await pick("action:sidechat");
     await wait(()=>document.querySelector(side),"palette Side Chat");
+    get(".sidechat-panel .btn-primary.btn-curtain");
     const before = history(), writes = patches;
     await type("draft");
     choose(".sidechat-panel select","local:harness");
@@ -5347,6 +5377,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     choose(".sidechat-panel select","test:b");
     await ask("hold side");
     await wait(()=>sideSignals.length===1 && document.querySelector(".sidechat-panel .btn-danger"),"side running");
+    get(".sidechat-panel .btn-danger.btn-curtain-danger");
     get(".sidechat-panel .btn-danger").click();
     await wait(()=>sideSignals[0]!.aborted && !document.querySelector(".sidechat-panel .btn-danger"),"side stopped");
     assert.ok(server.runManager.isRunning(id));
@@ -6079,6 +6110,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     await wait(() => !get<HTMLButtonElement>(stop).disabled, "command started");
     get(stop).click();
     await wait(() => document.querySelector("[data-confirm-stop-terminal]"), "inline stop");
+    assertNoCurtain("[data-confirm-stop-terminal] button");
     get("[data-confirm-stop-terminal] button").click();
     await wait(() => !document.querySelector("[data-confirm-stop-terminal]"), "cancel stop");
     assert.equal(get<HTMLButtonElement>(stop).disabled, false);

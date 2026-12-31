@@ -1103,11 +1103,11 @@ export function ArtifactPanel({
             <div className="artifact-preview">
               <div className="artifact-preview-bar">
                 <code title={selectedFile}>{selectedFile}</code>
-                <button type="button" className="btn" data-action="copy-file-path" aria-live="polite"
+                <button type="button" className="btn btn-ghost" data-action="copy-file-path" aria-live="polite"
                   onClick={() => void copyPath(selectedFile)}>{pathLabel}</button>
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-ghost"
                   data-action="mention-preview"
                   onClick={() => onMentionFile(selectedFile)}
                 >
@@ -1155,7 +1155,7 @@ export function ArtifactPanel({
           </div>
           <button className="btn" disabled={gitBusy||!changesData.files.some(f=>f.staged)} onClick={()=>void generateMessage()}>AI 生成提交信息</button>
           <textarea value={commitMessage} disabled={gitBusy} maxLength={4000} placeholder="提交信息" onChange={e=>setCommitMessage(e.target.value)}/>
-          <button className="btn" disabled={gitBusy || changesData.filesTruncated || !commitMessage.trim() || !changesData.files.some(f=>f.staged)} onClick={()=>void writeGit()}>提交已暂存的变更</button>
+          <button className="btn btn-primary btn-curtain" data-action="git-commit" disabled={gitBusy || changesData.filesTruncated || !commitMessage.trim() || !changesData.files.some(f=>f.staged)} onClick={()=>void writeGit()}>提交已暂存的变更</button>
         </>}
       </div>}
       {mode === "changes" && (
@@ -1269,7 +1269,7 @@ export function ArtifactPanel({
             />
             <button
               type="button"
-              className="btn"
+              className="btn btn-primary btn-curtain"
               data-action="terminal-run"
               disabled={terminalStartLocked || !termCommand.trim()}
               onClick={() => void runTerminalCommand()}
@@ -1278,7 +1278,7 @@ export function ArtifactPanel({
             </button>
             <button
               type="button"
-              className="btn"
+              className="btn btn-danger btn-curtain-danger"
               data-action="terminal-stop"
               disabled={!activeRunId || termStatus !== "running"}
               onClick={() => ui.confirmStopRunningTerminal?setConfirmStop(activeRunId!):void stopActiveRun()}

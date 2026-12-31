@@ -2949,10 +2949,10 @@ export function App() {
                           {sessionBackends.map(b => <option key={b.id} value={b.id}>{b.name} · {b.id}</option>)}
                         </select>
                         <span>复制 {prefix.length} 条消息 · 下一轮历史 {contextHistory(branchDraft.backendId, prefix).length} / {prefix.length}</span>
-                        <button className="btn btn-primary" disabled={locked} onClick={() => void createBranch()}>
+                        <button className="btn btn-primary btn-curtain" disabled={locked} onClick={() => void createBranch()}>
                           创建分支
                         </button>
-                        <button className="btn" disabled={locked} onClick={() => setBranchDraft(null)}>取消</button>
+                        <button className="btn btn-ghost" disabled={locked} onClick={() => setBranchDraft(null)}>取消</button>
                       </div>
                     )}
                   </div>
@@ -2976,7 +2976,7 @@ export function App() {
             </div>
 
             <div className="composer-wrap">
-              {showBottom&&<button className="btn" data-action="scroll-to-bottom" onClick={()=>scrollBottom(true)}><Icon name="down"/>回到底部</button>}
+              {showBottom&&<button className="btn btn-ghost" data-action="scroll-to-bottom" onClick={()=>scrollBottom(true)}><Icon name="down"/>回到底部</button>}
               {messagesFailed && activeSession && <div className="history-retry">历史加载失败，发送已暂停
                 <button className="btn" disabled={sessionBusy} onClick={()=>{setChatError(null);void loadMessages(activeSession.id)}}>重试</button>
               </div>}

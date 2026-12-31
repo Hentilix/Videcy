@@ -129,7 +129,7 @@ export function SideChatPanel({ session, backends, turns, onTurnsChange, compose
         }
       }} />
     {pending
-      ? <button className="btn btn-danger" onClick={() => current.current?.abort()}>停止</button>
-      : <button className="btn" disabled={!draft.trim()} onClick={() => void send()}>发送</button>}
+      ? <button className="btn btn-danger btn-curtain-danger" onClick={() => current.current?.abort()}>停止</button>
+      : <button className="btn btn-primary btn-curtain" disabled={!draft.trim()} onClick={() => void send()}>发送</button>}
   </aside>;
 }

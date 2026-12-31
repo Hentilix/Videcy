@@ -596,7 +596,7 @@ export function PluginStudio({
               <span>{verifyingPlugin ? "Verifying..." : "Verify"}</span>
             </button>
             <button
-              className="toolbar-btn toolbar-btn-primary btn-primary"
+              className="toolbar-btn toolbar-btn-primary btn-primary btn-curtain"
               hidden={activeTab !== "code"}
               title="Save & Hot-Reload"
               disabled={!selectedFile || protectedFile}
@@ -607,7 +607,7 @@ export function PluginStudio({
             </button>
             {hasConfig && selectedPlugin && (
               <button
-                className="toolbar-btn toolbar-btn-primary"
+                className="toolbar-btn toolbar-btn-primary btn-curtain"
                 data-action="save-config"
                 hidden={activeTab !== "config"}
                 title="保存 JSON 配置"

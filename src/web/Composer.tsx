@@ -481,11 +481,11 @@ export function Composer(p: Props) {
         <div data-composer-action="send">
           {p.running && (
             <>
-              <button className="btn btn-danger" disabled={p.cancelling} onClick={p.stop}>
+              <button className="btn btn-danger btn-curtain-danger" disabled={p.cancelling} onClick={p.stop}>
                 中止
               </button>
               <button
-                className="btn btn-steer"
+                className="btn btn-steer btn-curtain"
                 data-action={steer?"enqueue":"steer"}
                 title={steer?"加入队列":"立即插队 (⌘⇧Enter)"}
                 disabled={noSend}
@@ -496,7 +496,7 @@ export function Composer(p: Props) {
             </>
           )}
           <button
-            className="btn btn-primary"
+            className="btn btn-primary btn-curtain"
             data-action={steer?"steer":undefined}
             title={primary}
             disabled={noSend}
