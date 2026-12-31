@@ -31,6 +31,12 @@
 - **Independent review**: Read-only `research` subagent reviewed full diff; both P2 notes (`startsWith("plugins/")` in `checkContents` and backslash normalization in `isBuiltinPluginFile`) addressed and re-verified.
 - **Verified**: `tests/package-windows.test.ts`, `tests/plugins-settings.test.ts`, `tests/plugin-forge.test.ts`, `tests/core-boundaries.test.ts` (16/16 pass) + `bun run typecheck` (0 errors).
 
-### Batch 2 (pending commit) — Settings Namespace Authority & Fallback Isolation (`GOV-02`)
+### Batch 2 (`21859b2`) — Settings Namespace Authority & Fallback Isolation (`GOV-02`)
 - **Authoritative location**: `SETTINGS_DEFAULTS` in `src/core/settings-schema.ts`.
 - **Removed duplication & mutation hazard**: Replaced 23-item hardcoded namespace list in `src/server/app.ts` (`PUT /api/settings/:section`) with `Object.hasOwn(SETTINGS_DEFAULTS, section)`; cloned fallback defaults via `structuredClone` in `SettingsManager` (`getModels`, `getPersonalAgent`, `getChannels`, `getImageGen`, `getSkills`, `getMemory`); removed duplicate `memory` secret scan in `updateNamespace`.
+- **Independent review**: Read-only `research` subagent reviewed full diff; P2 test-ordering finding (exercising the missing-row fallback path before `PUT` persists rows) fixed and re-verified.
+- **Verified**: `tests/settings-schema.test.ts`, `tests/settings.test.ts`, `tests/settings-phase4-schema.test.ts`, `tests/data-backup.test.ts`, `tests/core-boundaries.test.ts` (89/89 pass) + `bun run typecheck` (0 errors).
+
+### Batch 3 (pending commit) — Unified `PluginHost` Isolated Verification Lifecycle (`GOV-08`)
+- **Authoritative location**: `PluginHost.runIsolatedVerification` in `src/core/plugin-host.ts`.
+- **Bug fixed & duplication removed**: Eliminated ~65 lines of duplicated sandbox verification/disposal code between `verifyPluginSource` and `verifyDirectoryPlugin`, fixing missing self-dependency rejection, live transitive cycle detection, `missingDependencies` reporting, and metadata validation in `verifyDirectoryPlugin`.

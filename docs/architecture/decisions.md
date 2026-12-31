@@ -15,7 +15,7 @@
 ## ADR-002: Unified Isolated Verification Lifecycle in `PluginHost`
 
 - **Date**: 2026-12-31
-- **Status**: Proposed (Batch 3)
+- **Status**: Accepted (Batch 3)
 - **Context**: `PluginHost.verifyPluginSource` and `PluginHost.verifyDirectoryPlugin` duplicated ~45 lines of sandbox verification, capability extraction, and `PluginScope`/`tempKernel` cleanup, and `verifyDirectoryPlugin` drifted by omitting self-dependency rejection, transitive cycle detection against live plugins, `missingDependencies` reporting, and metadata validation.
 - **Decision**: Extract a single private `runIsolatedVerification` method inside `PluginHost` used by both `verifyPluginSource` and `verifyDirectoryPlugin`, ensuring identical dependency validation, cycle detection, capability reporting, and LIFO disposal guarantees.
 - **Consequences**: Single authoritative dry-run verification lifecycle in `src/core/plugin-host.ts`; both single-file and directory plugins get identical safety guarantees.
