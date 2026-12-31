@@ -324,7 +324,7 @@ function BoardDialog({
                           删除卡片
                         </button>
                         <button
-                          className="btn btn-primary"
+                          className="btn"
                           data-action="dispatch-card"
                           disabled={locked || run?.running}
                           onClick={() =>

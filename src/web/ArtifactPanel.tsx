@@ -825,8 +825,10 @@ export function ArtifactPanel({
 
       {mode === "files" && (
         <div className="artifact-body">
-          <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
-          <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
+          <div className="artifact-search-row">
+            <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
+            <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
+          </div>
           {searchError&&<p role="alert">{searchError}</p>}
           {hits&&<div className="artifact-tree">{hits.matches.map(m=><button key={m.path+":"+m.line} className="artifact-tree-row" onClick={()=>setSelectedFile(m.path)}>{m.path}:{m.line} · {m.snippet}</button>)}
           {!hits.matches.length&&"没有匹配结果"}{hits.truncated&&<small>结果已截断</small>}</div>}
