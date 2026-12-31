@@ -6,7 +6,7 @@ import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
 import {parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
-import {validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
+import {parseSshBackendId,validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
 import {fetchProviderModels} from "../backends/api-openai";
 import {createAcpBackend} from "../backends/acp-backend";
@@ -402,6 +402,11 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   });
 
   const hasBackend = (id: string) => Boolean(kernel.getBackend(id));
+  const globalBackend = (id: string) => !id.startsWith("ssh:") && hasBackend(id);
+  function mismatchedHost(id: string, hostId?: string | null) {
+    return id.startsWith("ssh:") && (!hostId || parseSshBackendId(id)?.hostId !== hostId);
+  }
+  const wrongHost = () => json({error:"远端 Coding Agent 后端仅适用于绑定对应远程主机的会话"},400);
   function publicSession(session: SessionRecord, values = getRedactionValues()) {
     const first = values.length && session.title.endsWith("...") ? store.firstUserPrompt(session.id) : undefined;
     const view = redactSession(session, values, first);
@@ -562,7 +567,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           listChannelSessions:(prefix="")=>store.listSessions({archived:"all"}).filter(s=>s.channelSource?.startsWith(prefix)),
           memoryArchives: store.memoryArchives, memoryEmbeddings: store.memoryEmbeddings,
           people: store.people,
-          remoteHosts: store.remoteHosts,
+          remoteHosts: {
+            ...store.remoteHosts,
+            delete: id => store.remoteHosts.delete(id, settings.resolveDefaultBackendId(globalBackend)),
+          },
           listMessages: store.listMessages.bind(store),
           kv: {
             get: key => store.getSetting("plugin-private:" + key),
@@ -851,7 +859,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const session=store.latestNonWorkerSession()??{cwd:options.cwd,backendId:settings.resolveDefaultBackendId(hasBackend),model:undefined};
       const {backendId,model}=spec&&spec!=="auto"?parseNewChatModelSpec(spec):session;
       const start=Date.now();
-      if(!backendId||!hasBackend(backendId)||publicModelSpec(backendId+(model?"::"+model:""),getRedactionValues(),hasBackend)!==backendId+(model?"::"+model:""))return json({error:"无效的工具模型"},400);
+      if(!backendId||!globalBackend(backendId)||publicModelSpec(backendId+(model?"::"+model:""),getRedactionValues(),hasBackend)!==backendId+(model?"::"+model:""))return json({error:"无效的工具模型"},400);
       try{
         const sample = await trackTask(runUtilityTurn(spec, session, "仅回复 OK", "测试", req.signal, undefined, effort));
         if (closing) return unavailable();
@@ -1415,7 +1423,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
         if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","channels","personalAgent","imageGen"].includes(section)) {
-          const result=settings.updateNamespace(section,body,hasBackend);
+          const result=settings.updateNamespace(section,body,["general","chat","models","memory"].includes(section)?globalBackend:hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
           return updated({ [section]: result });
@@ -1711,7 +1719,9 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           (body.reasoningEffort !== undefined && (!body.reasoningEffort || !["low","medium","high"].includes(body.reasoningEffort))))
         return json({error:"无效的隔离或推理设置"},400);
       const defaults = settings.resolveNewSessionDefaults(hasBackend, store.latestNonWorkerSession());
-      const backendId = body.backendId || defaults.backendId;
+      const backendId = body.backendId || (mismatchedHost(defaults.backendId, binding.remoteHostId)
+        ? settings.resolveDefaultBackendId(globalBackend) : defaults.backendId);
+      if (typeof backendId === "string" && mismatchedHost(backendId, binding.remoteHostId)) return wrongHost();
       const model = body.model ?? (backendId === defaults.backendId ? defaults.model : undefined);
       if (typeof backendId !== "string" || publicBackendId(backendId, values, hasBackend) !== backendId)
         return json({error:"无效的 backendId 或包含密钥"},400);
@@ -1809,6 +1819,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           typeof body.backendId !== "string" || !kernel.getBackend(body.backendId)) {
         return json({ error: "需要有效的消息和已注册的后端" }, 400);
       }
+      if (mismatchedHost(body.backendId, store.getSession(parentId)?.remoteHostId)) return wrongHost();
       const session = store.branchSession(parentId, body.messageId, body.backendId);
       if (session === "missing") return json({error: "未找到原会话或指定消息"}, 404);
       if (session === "invalid") return json({error: "只能从已完成的回复创建分支"}, 400);
@@ -1878,12 +1889,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if (closing) return unavailable();
         if ((busy || runManager.isRunning(sessionId)) &&
             !(body?.keepWorking === false && Object.keys(body).length === 1)) return conflict();
-        if (!store.getSession(sessionId)) return json({error: "Session not found"}, 404);
+        const current = store.getSession(sessionId);
+        if (!current) return json({error: "Session not found"}, 404);
         if (!body) return json({error:"Invalid session patch"}, 400);
         const values = getRedactionValues();
         const patch: SessionUpdatePatch = {};
         if (body.remoteHostId !== undefined || body.remoteCwd !== undefined) {
-          const binding = remoteBinding(body,store.getSession(sessionId)!);
+          const binding = remoteBinding(body,current);
           if (binding instanceof Response) return binding;
           patch.remoteHostId = binding.remoteHostId ?? null;
           patch.remoteCwd = body.remoteCwd === null ? null : binding.remoteCwd;
@@ -1930,8 +1942,14 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         }
         if (body.model !== undefined) {
           if (typeof body.model !== "string") return json({error:"Invalid model"},400);
-          patch.model = redactText(body.model,values);
+          patch.model = body.model === "" && parseSshBackendId(patch.backendId ?? current.backendId)
+            ? undefined : redactText(body.model,values);
         }
+        if (body.remoteHostId === null && body.backendId === undefined && parseSshBackendId(current.backendId)) {
+          patch.backendId = settings.resolveDefaultBackendId(globalBackend);
+        }
+        if (mismatchedHost(patch.backendId ?? current.backendId,
+          patch.remoteHostId === undefined ? current.remoteHostId : patch.remoteHostId)) return wrongHost();
         const updated = store.updateSession(sessionId, patch);
         if(updated&&patch.archived&&settings.getProjects().autoCleanWorktrees)cleanupTrees(sessionId);
         if (updated && patch.title !== undefined) versionsForTitle(sessionId).manualTitleVersion++;

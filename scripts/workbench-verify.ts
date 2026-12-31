@@ -75,6 +75,7 @@ Object.assign(globalThis, {
 const runs: Array<{ model?: string; backendId: string; prompt: string; presetId?: string; enqueue?: boolean; steer?: boolean }> = [];
 const cancelPaths: string[] = [];
 const streamPaths: string[] = [];
+let offlineSshBackend: string | undefined;
 let patches = 0;
 let inspections = 0;
 let intercept: ((url: string, init?: RequestInit) => Promise<Response> | undefined) | undefined;
@@ -83,7 +84,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (url.startsWith("/api/sessions/") && url.endsWith("/run")) {
     const body = JSON.parse(String(init?.body));
     runs.push(body);
-    assert.ok(["local:harness", "test:b"].includes(body.backendId), "offline runs only");
+    assert.ok(["local:harness", "test:b"].includes(body.backendId) || (offlineSshBackend && body.backendId===offlineSshBackend), "offline runs only");
   }
   if (url.endsWith("/cancel") && init?.method === "POST") cancelPaths.push(url);
   if (url.endsWith("/stream")) streamPaths.push(url);
@@ -2847,7 +2848,19 @@ try {
 {
   const dir = await mkdtemp(resolve(tmpdir(), "videcy-remote-ui-"));
   const sshBin = resolve(dir, "ssh");
-  await Bun.write(sshBin, "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexport HOME=\"$(dirname \"$0\")/$2\"\nprintf '%s\\n' \"$3\" | /bin/sh\n");
+  await Bun.write(sshBin, `#!/bin/sh
+set -eu
+while [ "$1" != -- ]; do shift; done
+root="$(dirname "$0")"
+export HOME="$root/$2" PATH="$root:$PATH"
+printf '%s\\n' "$3" > "$root/script-$$"
+exec /bin/sh "$root/script-$$"
+`);
+  await Bun.write(resolve(dir,"codex"),`#!/bin/sh
+grep -q 'offline remote question' || exit 9
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote reply"}}'
+`);
+  await chmod(resolve(dir,"codex"),0o700);
   await chmod(sshBin, 0o700);
   await mkdir(resolve(dir,"dev"));
   await mkdir(resolve(dir,"next"));
@@ -2856,8 +2869,11 @@ try {
   await Bun.write(resolve(dir, "next/updated.txt"), "updated-host-content");
   const server = await createVidecyApp({cwd: process.cwd(), pluginsDir: resolve("plugins"),dbPath:":memory:",watchPlugins:false});
   const {createRemoteHostsPlugin}=await import("../plugins/remote-hosts");
-  await server.kernel.mountPlugin(createRemoteHostsPlugin({sshBin}));
   const host=server.store.remoteHosts.create({name:"UI cloud",host:"dev",defaultCwd:"~"});
+  await server.kernel.mountPlugin(createRemoteHostsPlugin({sshBin}));
+  offlineSshBackend="ssh:"+host.id+":codex";
+  const releaseRuns=Promise.withResolvers<void>();
+  let remoteStarts=0, holdReplay=false, staleReplay:AbortSignal|undefined;
   server.store.createSession({cwd:process.cwd(),backendId:"local:harness"});
   const local:string[]=[];
   const reads:AbortSignal[]=[];
@@ -2865,6 +2881,13 @@ try {
   let lateFile:AbortSignal | undefined;
   let failHostList=false;
   intercept=async(url,init)=>{
+    if(url==="/api/ext/remote-hosts/run")remoteStarts++;
+    if(holdReplay && url.startsWith("/api/ext/remote-hosts/runs?")){
+      const response=await server.fetch(new Request("http://localhost"+url,init));
+      staleReplay=init?.signal??undefined;
+      await releaseRuns.promise;
+      return response;
+    }
     if(failHostList && url==="/api/ext/remote-hosts/hosts" && (init?.method??"GET")==="GET")
       return Response.json({error:"host list unavailable"},{status:503});
     if (url.startsWith("/api/ext/remote-hosts/tree?") && init?.signal) reads.push(init.signal);
@@ -2934,9 +2957,28 @@ try {
     console.log("PASS · host PUT cancels stale preview and reloads Files and @file despite a 503 list refresh");
     get('[data-artifact-tab="changes"]').click();
     await wait(()=>document.querySelector(".artifact-panel .artifact-empty")?.textContent?.includes("Git"),"remote changes");
-    for(const mode of ["commit","terminal","preview"]) {
+    const rerun=()=>document.dispatchEvent(new window.KeyboardEvent("keydown",{key:"R",ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+    get('[data-artifact-tab="terminal"]').click();
+    await wait(()=>document.querySelector(".artifact-term-input"),"remote terminal");
+    fill(".artifact-term-input","printf remote-output");
+    await wait(()=>!get<HTMLButtonElement>('[data-action="terminal-run"]').disabled,"remote command ready");
+    get('[data-action="terminal-run"]').click();
+    const finished=()=>document.querySelector(".artifact-term-output")?.textContent?.includes("remote-output") && get<HTMLButtonElement>('[data-action="terminal-stop"]').disabled;
+    await wait(()=>remoteStarts===1 && finished(),"remote terminal SSE");
+    rerun();
+    await wait(()=>remoteStarts===2 && finished() && all(".artifact-term-run-row").length===2,"remote runLastAction");
+    assert.equal(all('#backend-select optgroup[label="远程主机 Agent"] option').length,3);
+    choose("#backend-select",offlineSshBackend);
+    await wait(()=>server.store.getSession(session.id)?.backendId===offlineSshBackend && !area().disabled,"remote backend");
+    await send("offline remote question");
+    assert.equal(runs.at(-1)?.backendId,offlineSshBackend);
+    assert.equal(lastReply().querySelector(".msg-body")?.textContent,"remote reply");
+    choose("#backend-select","local:harness");
+    await wait(()=>server.store.getSession(session.id)?.backendId==="local:harness" && !area().disabled,"return to local backend");
+    console.log("PASS · SSH terminal SSE, runLastAction and remote Codex conversation");
+    for(const mode of ["commit","preview"]) {
       get('[data-artifact-tab="'+mode+'"]').click();
-      await wait(()=>document.querySelector('[data-artifact-tab="'+mode+'"][aria-selected="true"]') && get(".artifact-panel").textContent?.includes("P1-B"),mode);
+      await wait(()=>document.querySelector('[data-artifact-tab="'+mode+'"][aria-selected="true"]') && get(".artifact-panel").textContent?.includes("远程工作区暂不支持"),mode);
     }
     const cwdInput='#device-info input[aria-label="远程工作目录"]';
     const changeDefault=async(cwd:string)=>{
@@ -2976,8 +3018,13 @@ try {
     row(session.id).click();
     await wait(()=>row(session.id).classList.contains("active") && !area().disabled,"restore original remote session");
     console.log("PASS · new sessions follow edited host defaults, preserve manual directories and reset on device switch");
-    const rerun=()=>document.dispatchEvent(new window.KeyboardEvent("keydown",{key:"R",ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+    get('[data-artifact-tab="terminal"]').click();
+    await wait(()=>all(".artifact-term-run-row").length===2,"restore remote history");
+    holdReplay=true;
     rerun();
+    await wait(()=>staleReplay,"hold remote replay");
+    get('[data-artifact-tab="preview"]').click();
+    await wait(()=>get('[data-artifact-tab="preview"]').getAttribute("aria-selected")==="true","preview before unbind");
     await manage();
     get('[data-action="delete-remote-host"]').click();
     await wait(()=>document.querySelector(".inline-confirm"),"remove host");
@@ -2985,6 +3032,10 @@ try {
     await wait(()=>!document.querySelector(".session-remote-tag") && !server.store.getSession(session.id)?.remoteHostId,"remote to local");
     get('[aria-label="关闭设置"]').click();
     await wait(()=>!document.querySelector(".settings-modal"),"close host manager");
+    assert.ok(staleReplay?.aborted,"workspace change cancels remote history lookup");
+    releaseRuns.resolve();
+    await Bun.sleep(25);
+    assert.equal(remoteStarts,2);
     assert.deepEqual(local,[]);
     assert.equal(get('[data-artifact-tab="preview"]').getAttribute("aria-selected"),"true");
     get('[data-artifact-tab="terminal"]').click();
@@ -3013,6 +3064,8 @@ try {
     assert.equal(starts(),2);
     console.log("PASS · remote device, session binding, Files, @file, Changes and local execution guards");
   } finally {
+    offlineSshBackend=undefined;
+    releaseRuns.resolve();
     releaseFile.resolve();
     root.unmount();
     intercept=undefined;

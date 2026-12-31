@@ -423,7 +423,7 @@ export function SettingsShell(props: SettingsModalProps) {
                   }}
                 >
                   <datalist id="utility-models">
-                    {backends.map((b) => (
+                    {backends.filter(b => !b.id.startsWith("ssh:")).map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.name}
                       </option>

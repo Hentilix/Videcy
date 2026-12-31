@@ -22,7 +22,7 @@ export function ChatSection({ backends }: Pick<SettingsModalProps, "backends">) 
           <ModelInput />
           <datalist id="chat-models">
             <option value="lastUsed">沿用上次</option>
-            {backends.map((b) => (
+            {backends.filter(b => !b.id.startsWith("ssh:")).map((b) => (
               <option key={b.id} value={b.id}>
                 {b.name}
               </option>

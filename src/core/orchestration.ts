@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { boundedRedactedText, initialSessionTitle, redactHistoryText, redactMessage, redactSession } from "./context";
+import { parseSshBackendId, boundedRedactedText, initialSessionTitle, redactHistoryText, redactMessage, redactSession } from "./context";
 import type { HookRunner } from "./hooks";
 import type { VidecyKernel } from "./kernel";
 import { redactText } from "./redaction";
@@ -147,6 +147,8 @@ export function createOrchestrationServices({
 
   function turn(input: Pick<SpawnWorkerInput, "prompt" | "model" | "presetId" | "backendId">, fallback: string) {
     const { backendId = fallback, model, presetId } = input;
+    const ssh = typeof backendId === "string" && parseSshBackendId(backendId);
+    if (ssh && !store.remoteHosts.get(ssh.hostId)) throw new OrchestrationError("远程主机不存在", 404);
     if (typeof backendId !== "string" || !kernel.getBackend(backendId)) throw new OrchestrationError("后端未注册");
     if (safe(backendId) !== backendId) throw new OrchestrationError("backendId 含有密钥");
     if (model !== undefined && typeof model !== "string") throw new OrchestrationError("无效的 model");
@@ -187,14 +189,19 @@ export function createOrchestrationServices({
     const role = input.role === undefined ? undefined : checkedText(input.role, "role", 64, true);
     if (input.isolated !== undefined && typeof input.isolated !== "boolean")
       throw new OrchestrationError("无效的 isolated");
+    const parent = parentSessionId ? session(parentSessionId) : undefined;
+    const ssh = parseSshBackendId(request.backendId);
+    const host = ssh && store.remoteHosts.get(ssh.hostId);
     const worker = store.createSession({
+      remoteHostId: host?.id ?? parent?.remoteHostId,
+      remoteCwd: host ? (parent?.remoteHostId === host.id ? parent.remoteCwd : undefined) ?? host.defaultCwd : parent?.remoteCwd,
       title: safe(title),
       workerRole: role && boundedRedactedText(safe(role),64),
       parentSessionId,
       isolated: preset?.isolated || input.isolated,
       reasoningEffort:
         preset?.reasoningEffort ??
-        (effort === "inherit" ? (parentSessionId ? session(parentSessionId).reasoningEffort : undefined) : effort),
+        (effort === "inherit" ? parent?.reasoningEffort : effort),
       cwd,
       backendId: request.backendId,
       model: request.model,

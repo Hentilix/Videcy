@@ -1,10 +1,23 @@
+import {
+  createRemoteSshAgentBackend,
+  type SshTask,
+  posixQuote,
+  remoteRootExpr as rootExpr,
+  sanitizeSshText as sanitize,
+  remoteRoot,
+  createSshSanitizer,
+} from "../src/backends/remote-ssh";
+import { createStreamRedactor } from "../src/core/redaction";
+import type { RunnerRunSummary, RunnerStreamEvent } from "./workspace-runner";
 import { readFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
-import { validateRemoteCwd } from "../src/core/context";
+import { REMOTE_AGENT_KINDS, validateRemoteCwd } from "../src/core/context";
 import { isWindows, terminateProcessTree } from "../src/core/process";
 import type {
+  Disposable,
+  SecretsService,
   RemoteHostInput,
   RemoteHostRecord,
   RemoteHostProbeResult,
@@ -12,7 +25,7 @@ import type {
   RuntimeService,
   VidecyPlugin,
 } from "../src/core/types";
-export { validateRemoteCwd };
+export { posixQuote, validateRemoteCwd };
 
 const MAX_DIFF_BYTES = 200_000;
 const aliasPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -53,22 +66,21 @@ export function validateRemoteHostPayload(v: unknown): v is RemoteHostInput {
   );
 }
 export function validateRemoteRelPath(path: string) {
-  return !!path && !/[\x00-\x1f\x7f\\]/.test(path) && !posix.isAbsolute(path) && !path.split("/").includes("..");
+  return (
+    !!path && !/[\x00-\x1f\x7f\\]/.test(path) && !posix.isAbsolute(path) && !path.split("/").includes("..")
+  );
 }
-export function posixQuote(s: string) {
-  return "'" + s.replace(/'/g, "'\\''") + "'";
-}
-function rootExpr(path: string) {
-  if (path === "~") return '"$HOME"';
-  if (path.startsWith("~/")) return '"$HOME/"' + posixQuote(path.slice(2));
-  return posixQuote(path.startsWith("/") ? path : "./" + path);
-}
-export function buildSshArgs(host: RemoteHostInput, script: string, connectTimeoutSec = 8) {
+export function buildSshArgs(
+  host: RemoteHostInput,
+  script: string,
+  connectTimeoutSec = 8,
+  options: { stdinPipe?: boolean } = {},
+) {
   if (!validateRemoteHostPayload(inputOf(host)) || !integer(connectTimeoutSec, 120))
     throw Error("无效的 SSH 参数");
   const args = [
     "-T",
-    "-n",
+    ...(options.stdinPipe ? [] : ["-n"]),
     "-o",
     "BatchMode=yes",
     "-o",
@@ -205,19 +217,48 @@ for tool in git codex claude agy; do
   if command -v "$tool" >/dev/null; then printf 1; else printf 0; fi
 done`;
 
-const sanitize = (text: string) =>
-  text
-    .replace(/-----BEGIN [^\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
-    .replace(/\b(password|passphrase|privateKey(?:Content)?)\s*[:=]\s*[^\n]*/gi, "$1=[REDACTED]");
-
-type Options = { sshBin?: string; sshConfigPath?: string; connectTimeoutSec?: number; commandTimeoutMs?: number };
+type Options = {
+  sshBin?: string;
+  sshConfigPath?: string;
+  connectTimeoutSec?: number;
+  commandTimeoutMs?: number;
+  minTimeoutMs?: number;
+  maxTimeoutMs?: number;
+  terminalMaxConcurrent?: number;
+  terminalMaxHistory?: number;
+  terminalMaxOutputBytes?: number;
+};
 export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
   return {
     name: "remote-hosts",
-    description: "通过系统 SSH 探测远程主机并只读浏览文件与 Git 变更",
+    description: "通过系统 SSH 浏览工作区、运行远端终端与 Coding Agent",
     configSchema: [
       { key: "connectTimeoutSec", type: "number", label: "连接超时（秒）", min: 1, max: 120, default: 8 },
-      { key: "commandTimeoutMs", type: "number", label: "命令超时（毫秒）", min: 1, max: 120000, default: 15000 },
+      {
+        key: "commandTimeoutMs",
+        type: "number",
+        label: "命令超时（毫秒）",
+        min: 1,
+        max: 120000,
+        default: 15000,
+      },
+      {
+        key: "terminalMaxConcurrent",
+        type: "number",
+        label: "远端终端并发上限",
+        min: 1,
+        max: 10,
+        default: 3,
+      },
+      { key: "terminalMaxHistory", type: "number", label: "远端终端历史条数", min: 1, max: 100, default: 30 },
+      {
+        key: "terminalMaxOutputBytes",
+        type: "number",
+        label: "远端终端缓存字节数",
+        min: 1,
+        max: 4194304,
+        default: 262144,
+      },
     ],
     setup(ctx) {
       const runtime = ctx.getService<RuntimeService>("runtime")!;
@@ -229,12 +270,261 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
       const connect = opts.connectTimeoutSec ?? config.connectTimeoutSec ?? 8;
       const timeout = opts.commandTimeoutMs ?? config.commandTimeoutMs ?? 15000;
       if (!integer(connect, 120) || !integer(timeout, 120000)) throw Error("SSH 超时设置无效");
-      const active = new Set<number>();
+      const maxConcurrent = opts.terminalMaxConcurrent ?? config.terminalMaxConcurrent ?? 3;
+      const maxHistory = opts.terminalMaxHistory ?? config.terminalMaxHistory ?? 30;
+      const maxOutput = opts.terminalMaxOutputBytes ?? config.terminalMaxOutputBytes ?? 262144;
+      const minTimeout = opts.minTimeoutMs ?? 1000,
+        maxTimeout = opts.maxTimeoutMs ?? 300000;
+      if (
+        !integer(maxConcurrent, 10) ||
+        !integer(maxHistory, 100) ||
+        !integer(maxOutput, 4194304) ||
+        !integer(maxTimeout, 300000) ||
+        !integer(minTimeout, maxTimeout)
+      )
+        throw Error("远端终端设置无效");
+
+      const secrets = ctx.getService<SecretsService>("secrets");
+      function sanitizedEnv() {
+        const env = { ...process.env };
+        const keys = new Set(secrets?.listKeys().map(({ key }) => key.toUpperCase()));
+        for (const name of Object.keys(env))
+          if (keys.has(name.toUpperCase()) || /(?:^|_)(?:API_KEY|TOKEN|PASSWORD|SECRET)$/i.test(name))
+            delete env[name];
+        return env;
+      }
+      const active = new Map<number, SshTask>();
+      async function shutdown(hostId?: string) {
+        const tasks = [...active.values()].filter((t) => !hostId || t.hostId === hostId);
+        for (const task of tasks) task.stop(false);
+        const done = Promise.allSettled(tasks.map((t) => t.done));
+        const timer = setTimeout(() => {
+          for (const task of active.values()) if (tasks.includes(task)) task.stop(true);
+        }, 2000);
+        try {
+          await done;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      const normRemoteCwd = (cwd: string) => posix.normalize(cwd).replace(/\/$/, "");
+      function resolveRemoteRunScope({ sessionId, hostId, cwd }: Record<string, unknown>) {
+        if (typeof sessionId !== "string" || !sessionId.trim()) return invalid("缺少 sessionId");
+        const session = runtime.getSession(sessionId);
+        if (!session) throw new RequestError(404, "会话不存在");
+        if (!session.remoteHostId) return invalid("当前会话未绑定远程主机");
+        const host = lookup(session.remoteHostId);
+        if (hostId !== undefined && hostId !== host.id) denied();
+        const bound = session.remoteCwd ?? host.defaultCwd;
+        if (
+          (session.remoteCwd !== undefined && !validateRemoteCwd(session.remoteCwd)) ||
+          !validateRemoteCwd(bound) ||
+          runtime.redact(sanitize(bound)) !== bound
+        )
+          return invalid("远程目录无效");
+        if (cwd !== undefined && (!validateRemoteCwd(cwd) || normRemoteCwd(cwd) !== normRemoteCwd(bound)))
+          denied();
+        return { sessionId, host, cwd: bound };
+      }
+      type Channel = "stdout" | "stderr";
+      type Chunk = Extract<RunnerStreamEvent, { type: Channel }>;
+      type Subscriber = (event: RunnerStreamEvent) => void;
+      interface Terminal {
+        summary: RunnerRunSummary & { hostId: string };
+        chunks: Chunk[];
+        subscribers: Set<Subscriber>;
+        stop: (force: boolean, status?: "stopped" | "timed_out") => boolean;
+        exit?: Extract<RunnerStreamEvent, { type: "exit" }>;
+      }
+      const runs = new Map<string, Terminal>();
+      function prune() {
+        // Map iteration follows start order, even when an older command finishes last.
+        const completed = [...runs.values()].filter((run) => run.exit);
+        for (const run of completed.slice(0, -Number(maxHistory))) runs.delete(run.summary.runId);
+      }
+      function startTerminal(scope: ReturnType<typeof resolveRemoteRunScope>, body: Record<string, unknown>) {
+        if (disposed) throw new RequestError(503, "SSH 插件已卸载");
+        if (
+          Object.keys(body).some((k) => !["sessionId", "hostId", "cwd", "command", "timeoutMs"].includes(k))
+        )
+          return invalid();
+        const command = typeof body.command === "string" ? body.command.trim() : "";
+        if (!command || command.includes("\0") || command.length > 4096) return invalid("无效的命令");
+        const timeoutMs = body.timeoutMs === undefined ? Math.min(60000, maxTimeout) : body.timeoutMs;
+        if (!integer(timeoutMs, maxTimeout) || timeoutMs < minTimeout) return invalid("无效的超时设置");
+        if ([...runs.values()].filter((r) => !r.exit).length >= Number(maxConcurrent))
+          throw new RequestError(429, "远端终端已达并发上限");
+        const { host, cwd, sessionId } = scope;
+        const args = buildSshArgs(
+          clean(inputOf(host)),
+          remoteRoot(cwd) + "exec sh -c " + posixQuote(command),
+          Number(connect),
+        );
+        const proc = spawnSsh(args);
+        const runId = crypto.randomUUID(),
+          startedAt = Date.now();
+        const initial = {
+          runId,
+          sessionId,
+          hostId: host.id,
+          cwd,
+          command: runtime.redact(sanitize(command)),
+          status: "running" as const,
+          startedAt,
+          timeoutMs,
+        };
+        let pending: "stopped" | "timed_out" | undefined, killing: Promise<void> | undefined;
+        function stop(force: boolean, status: "stopped" | "timed_out" = "stopped") {
+          if (run.exit) return false;
+          pending ??= status;
+          const sent = terminateProcessTree(proc.pid, force);
+          if (!force)
+            killing ??= Bun.sleep(300).then(() => {
+              terminateProcessTree(proc.pid, true);
+            });
+          return sent;
+        }
+        const run: Terminal = {
+          summary: { ...initial, exitCode: null, previewUrls: [], truncated: false },
+          chunks: [],
+          subscribers: new Set(),
+          stop,
+        };
+        runs.set(runId, run);
+        const timer = setTimeout(() => stop(false, "timed_out"), timeoutMs);
+        let bytes = 0;
+        const values = secrets?.getRedactionValues() ?? [];
+        const output = createStreamRedactor(values, (type: Channel, text) => {
+          if (!text) return;
+          const chunk = { type, text, ts: Date.now() };
+          for (const send of run.subscribers) send(chunk);
+          run.chunks.push(chunk);
+          bytes += Buffer.byteLength(text);
+          while (bytes > Number(maxOutput)) {
+            run.summary.truncated = true;
+            const head = run.chunks[0],
+              data = Buffer.from(head.text);
+            let cut = Math.min(data.length, bytes - Number(maxOutput));
+            while ((data[cut] & 192) === 128) cut++;
+            bytes -= cut;
+            if (cut === data.length) run.chunks.shift();
+            else head.text = data.toString("utf8", cut);
+          }
+        });
+        function channel(kind: Channel) {
+          const filter = createSshSanitizer((text) => output.write(kind, text));
+          const redactor = createStreamRedactor(values, (_: Channel, text) => filter.write(text));
+          return {
+            write: redactor.write,
+            flush() {
+              redactor.flush();
+              filter.flush();
+            },
+          };
+        }
+        const channels = { stdout: channel("stdout"), stderr: channel("stderr") };
+        const incoming = createStreamRedactor(values, (kind: Channel, text) =>
+          channels[kind].write(kind, text),
+        );
+        async function pump(kind: Channel) {
+          const decoder = new TextDecoder();
+          for await (const data of proc[kind]) incoming.write(kind, decoder.decode(data, { stream: true }));
+          incoming.write(kind, decoder.decode());
+        }
+        async function finish() {
+          const results = await Promise.allSettled([proc.exited, pump("stdout"), pump("stderr")]);
+          clearTimeout(timer);
+          await killing;
+          const failed = results.find((r) => r.status === "rejected");
+          if (failed) incoming.write("stderr", runtime.redact(sanitize(String(failed.reason))));
+          incoming.flush();
+          channels.stdout.flush();
+          channels.stderr.flush();
+          output.flush();
+          const finishedAt = Date.now(),
+            durationMs = finishedAt - startedAt;
+          const status = pending ?? (failed ? "error" : "exited");
+          const exitCode = results[0].status === "fulfilled" ? results[0].value : null;
+          Object.assign(run.summary, { status, exitCode, finishedAt, durationMs });
+          run.exit = { type: "exit", runId, status, exitCode, durationMs, previewUrls: [] };
+          for (const send of run.subscribers) send(run.exit);
+          active.delete(proc.pid);
+          prune();
+        }
+        active.set(proc.pid, { hostId: host.id, stop, done: finish() });
+        return json(initial, 201);
+      }
+      function terminal(path: string, input: Record<string, unknown>, signal: AbortSignal) {
+        const scope = resolveRemoteRunScope(input);
+        const { sessionId, host, cwd } = scope;
+        const matches = ({ summary: r }: Terminal) =>
+          r.sessionId === sessionId && r.hostId === host.id && normRemoteCwd(r.cwd) === normRemoteCwd(cwd);
+        if (path === "/run") return startTerminal(scope, input);
+        if (path === "/runs")
+          return json({
+            hostId: host.id,
+            cwd,
+            runs: [...runs.values()]
+              .filter(matches)
+              .reverse()
+              .map((r) => r.summary),
+          });
+        const { runId } = input;
+        if (typeof runId !== "string" || !runId.trim()) return invalid("缺少 runId");
+        const run = runs.get(runId);
+        if (!run) throw new RequestError(404, "命令不存在");
+        if (!matches(run)) denied();
+        if (path === "/stop") {
+          if (input.force !== undefined && typeof input.force !== "boolean") return invalid();
+          return json({
+            ok: true,
+            runId,
+            stopped: run.stop(input.force === true),
+            status: run.summary.status,
+          });
+        }
+        let cleanup: () => void;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const close = () => {
+              cleanup();
+              controller.close();
+            };
+            const send: Subscriber = (event) => {
+              controller.enqueue(Buffer.from("data: " + JSON.stringify(event) + "\n\n"));
+              if (event.type === "exit") close();
+            };
+            cleanup = () => {
+              run.subscribers.delete(send);
+              signal.removeEventListener("abort", close);
+            };
+            if (signal.aborted) return close();
+            const { command, startedAt, cwd } = run.summary;
+            send({ type: "start", runId, command, cwd, startedAt });
+            for (const chunk of run.chunks) send(chunk);
+            if (run.exit) return send(run.exit);
+            run.subscribers.add(send);
+            signal.addEventListener("abort", close, { once: true });
+          },
+          cancel() {
+            cleanup();
+          },
+        });
+        return new Response(stream, {
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          },
+        });
+      }
+
       const latestProbe = new Map<string, symbol>();
       let disposed = false;
-      ctx.effect(() => () => {
+      ctx.effect(() => async () => {
         disposed = true;
-        for (const pid of active) terminateProcessTree(pid, true);
+        await shutdown();
+        runs.clear();
       });
       const respond = (data: unknown, status = 200) =>
         Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -253,18 +543,39 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           return invalid();
         return input;
       }
-      async function execute(
-        host: RemoteHostRecord,
-        script: string,
-        maxBytes: number,
-        timeoutMs = Number(timeout),
-        allowTruncate = false,
-      ) {
-        if (disposed) throw new RequestError(503, "SSH 插件已卸载");
-        const args = buildSshArgs(clean(inputOf(host)), script, Number(connect));
-        let proc;
+      const registered = new Map<string, { name: string; dispose: Disposable[] }>();
+      const sshBinExists = Bun.which(sshBin) !== null;
+      function syncBackends() {
+        if (disposed) return;
+        const current = new Map(hosts.list().map((h) => [h.id, h]));
+        for (const [id, record] of registered) {
+          if (current.get(id)?.name === record.name) continue;
+          for (const dispose of record.dispose) dispose();
+          registered.delete(id);
+        }
+        for (const host of current.values()) {
+          if (registered.has(host.id)) continue;
+          const dispose = REMOTE_AGENT_KINDS.map((agent) =>
+            ctx.registerBackend(
+              createRemoteSshAgentBackend(host, agent, {
+                runtime,
+                sshBin,
+                sshBinExists,
+                active,
+                env: sanitizedEnv,
+                disposed: () => disposed,
+                args: (target, script) =>
+                  buildSshArgs(clean(inputOf(target)), script, Number(connect), { stdinPipe: true }),
+              }),
+            ),
+          );
+          registered.set(host.id, { name: host.name, dispose });
+        }
+      }
+      function spawnSsh(args: string[]) {
         try {
-          proc = Bun.spawn([sshBin, ...args], {
+          return Bun.spawn([sshBin, ...args], {
+            env: sanitizedEnv(),
             detached: !isWindows,
             stdin: "ignore",
             stdout: "pipe",
@@ -275,8 +586,24 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
             throw new RequestError(502, "系统 SSH 客户端不可用");
           throw e;
         }
+      }
+      async function execute(
+        host: RemoteHostRecord,
+        script: string,
+        maxBytes: number,
+        timeoutMs = Number(timeout),
+        allowTruncate = false,
+      ) {
+        if (disposed) throw new RequestError(503, "SSH 插件已卸载");
+        const args = buildSshArgs(clean(inputOf(host)), script, Number(connect));
+        const proc = spawnSsh(args);
         const pid = proc.pid;
-        active.add(pid);
+        let killing: Promise<void> | undefined;
+        function stop(force: boolean) {
+          terminateProcessTree(pid, force);
+          // The SSH parent can exit and close both pipes before its descendants.
+          if (!force) killing ??= Bun.sleep(300).then(() => { terminateProcessTree(pid, true); });
+        }
         let timedOut = false,
           overflow = false,
           truncated = false;
@@ -299,29 +626,30 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           }
           return Buffer.concat(chunks);
         }
-        try {
-          const [code, out, err] = await Promise.all([
-            proc.exited,
-            read(proc.stdout, maxBytes, true),
-            read(proc.stderr, 8192, false),
-          ]);
-          if (timedOut) throw new RequestError(504, "SSH 连接超时");
-          if (disposed) throw new RequestError(503, "SSH 插件已卸载");
-          if (overflow) throw new RequestError(502, "SSH 输出超限");
-          if (!truncated && code !== 0) {
-            if (code === 43) denied();
-            if (code === 44) throw new RequestError(404, "远程文件不存在");
-            if (code === 45) invalid("远程目录或文件类型无效");
-            throw new RequestError(
-              502,
-              runtime.redact(sanitize(err.toString())).trim().slice(0, 500) || "SSH 命令执行失败",
-            );
-          }
-          return { out, truncated };
-        } finally {
+        const done = Promise.all([
+          proc.exited,
+          read(proc.stdout, maxBytes, true),
+          read(proc.stderr, 8192, false),
+        ]).finally(async () => {
           clearTimeout(timer);
+          await killing;
           active.delete(pid);
+        });
+        active.set(pid, { hostId: host.id, done, stop });
+        const [code, out, err] = await done;
+        if (timedOut) throw new RequestError(504, "SSH 连接超时");
+        if (disposed) throw new RequestError(503, "SSH 插件已卸载");
+        if (overflow) throw new RequestError(502, "SSH 输出超限");
+        if (!truncated && code !== 0) {
+          if (code === 43) denied();
+          if (code === 44) throw new RequestError(404, "远程文件不存在");
+          if (code === 45) invalid("远程目录或文件类型无效");
+          throw new RequestError(
+            502,
+            runtime.redact(sanitize(err.toString())).trim().slice(0, 500) || "SSH 命令执行失败",
+          );
         }
+        return { out, truncated };
       }
 
       async function probe(host: RemoteHostRecord, ms: number) {
@@ -424,6 +752,8 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
         if (method === "DELETE") {
           const { id } = lookup(body.id);
           hosts.delete(id);
+          syncBackends();
+          await shutdown(id);
           return json({ ok: true, id });
         }
         const { id, ...patch } = body;
@@ -451,12 +781,8 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
         const bound = session?.remoteCwd ?? host.defaultCwd;
         const cwd = q.get("cwd") ?? bound;
         if (!validateRemoteCwd(cwd) || runtime.redact(sanitize(cwd)) !== cwd) return invalid("远程目录无效");
-        if (session && posix.normalize(cwd).replace(/\/$/, "") !== posix.normalize(bound).replace(/\/$/, ""))
-          denied();
-        const root = `unset CDPATH
-REAL_ROOT=$(cd -P -- ${rootExpr(cwd)} && pwd -P) || exit 45
-cd -P -- "$REAL_ROOT" || exit 45
-`;
+        if (session && normRemoteCwd(cwd) !== normRemoteCwd(bound)) denied();
+        const root = remoteRoot(cwd);
         function limit(key: string, def: number, min: number, max: number) {
           const raw = q.get(key);
           if (raw === null) return def;
@@ -580,6 +906,10 @@ fi`;
         return respond(changes);
       }
       for (const [method, path] of [
+        ["POST", "/run"],
+        ["GET", "/runs"],
+        ["GET", "/stream"],
+        ["POST", "/stop"],
         ["GET", "/hosts"],
         ["POST", "/hosts"],
         ["PUT", "/hosts"],
@@ -610,17 +940,28 @@ fi`;
               }
               if (
                 !object(body) ||
-                Object.keys(body).some((key) => /^(password|passphrase|privateKey|privateKeyContent)$/i.test(key))
+                Object.keys(body).some((key) =>
+                  /^(password|passphrase|privateKey|privateKeyContent)$/i.test(key),
+                )
               )
                 return invalid();
               if (method === "DELETE" && url.searchParams.has("id")) body.id = url.searchParams.get("id");
-              return await manage(path, method, body);
+              if (["/run", "/runs", "/stream", "/stop"].includes(path))
+                return terminal(
+                  path,
+                  method === "GET" ? Object.fromEntries(url.searchParams) : body,
+                  req.signal,
+                );
+              const response = await manage(path, method, body);
+              if ((path === "/hosts" && method !== "DELETE") || path === "/import-ssh-config") syncBackends();
+              return response;
             } catch (e) {
               if (e instanceof RequestError) return json({ error: e.message }, e.status);
               throw e;
             }
           },
         });
+      syncBackends();
     },
   };
 }

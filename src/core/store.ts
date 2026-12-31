@@ -1,4 +1,5 @@
 import type {RemoteHostInput, RemoteHostPatch, RemoteHostRecord, RemoteHostStatus, RemoteHostProbeResult, CommandSavingRecord} from "./types";
+import { DEFAULT_GENERAL_SETTINGS } from "./settings-schema";
 import {isPathInside} from "./process";
 import type {AgentPreset,ProjectRecord,ManagedWorktreeRecord} from "./types";
 import type { PersonNote, UsageStatsFilter, DetailedUsageStats, ModelPricing, MemoryScope,BoardCardRecord, BoardCardStatus, HookEvent, HookLogRecord, LifecycleHookRecord, MemoryRecord } from "./types";
@@ -827,7 +828,9 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         [status,probe.checkedAt,JSON.stringify(probe),Date.now(),id]);
       return this.remoteHosts.get(id);
     },
-    delete: (id:string) => this.transaction(() => {
+    delete: (id:string, defaultBackendId = DEFAULT_GENERAL_SETTINGS.defaultBackendId) => this.transaction(() => {
+      this.db.run("UPDATE sessions SET backend_id=?, model=NULL WHERE remote_host_id=? AND backend_id GLOB 'ssh:*'",
+        [defaultBackendId, id]);
       this.db.run("UPDATE sessions SET remote_host_id=NULL,remote_cwd=NULL WHERE remote_host_id=?", [id]);
       return this.db.run("DELETE FROM remote_hosts WHERE id=?", [id]).changes > 0;
     }),

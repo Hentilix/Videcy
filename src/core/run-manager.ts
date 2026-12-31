@@ -3,7 +3,7 @@ import {realpathSync,statSync,readFileSync} from "node:fs";
 import {resolve} from "node:path";
 import {publicBackendId} from "./settings";
 import {parseNewChatModelSpec} from "./settings-schema";
-import {buildSessionContext,estimateTokens} from "./context";
+import {parseSshBackendId,buildSessionContext,estimateTokens} from "./context";
 import type {BackgroundRun, BackgroundGuardService, AgentSource, SessionRecord,CompactSessionOptions,UnifiedEvent} from "./types";
 import type {SettingsManager} from "./settings";
 import { createDeltaRedactor, omitImageData, redactText, redactToolFields, snapshotToolInput } from "./redaction";
@@ -306,6 +306,9 @@ export class RunManager {
     const backendId = input.backendId === undefined ? session.backendId : input.backendId;
     if (typeof backendId !== "string" || publicBackendId(backendId,values,this.hasBackend) !== backendId)
       return {status:400,error:"无效的 backendId 或包含密钥"} as const;
+    const ssh = parseSshBackendId(backendId);
+    if (ssh && session.remoteHostId !== ssh.hostId)
+      return { status: 400, error: "远端 Coding Agent 后端仅适用于绑定对应远程主机的会话" } as const;
     if (!this.kernel.getBackend(backendId)) return { status: 400, error: "后端已卸载" } as const;
     const preset = this.kernel.listPresets().find(p => p.id === input.presetId);
     if (input.presetId !== undefined && (!preset || (preset.backendId && preset.backendId !== backendId))) {
@@ -618,6 +621,14 @@ export class RunManager {
         const injected = extra && redactText(extra.injectedPrompt, values);
         let sawError = false;
         let doneReason: string | undefined;
+        const forward = (event: UnifiedEvent) => {
+          if (event.type === "error") sawError = true;
+          if (event.type === "done") {
+            doneReason = event.finishReason;
+            if (session.keepWorking) return;
+          }
+          broadcast(run, event);
+        };
         const backups = [...(chat?.fallbackModels ?? [])];
         let target = backendId,
           chosen = effectiveModel;
@@ -690,12 +701,7 @@ export class RunManager {
                 pending.push(event);
                 return;
               }
-              if (event.type === "error") sawError = true;
-              if (event.type === "done") {
-                doneReason = event.finishReason;
-                if (session.keepWorking) return;
-              }
-              broadcast(run, event);
+              forward(event);
             },
             message && /^\/compact(?:\s|$)/i.test(prompt)
               ? async (invoke) => {
@@ -717,16 +723,8 @@ export class RunManager {
                 result.error,
               );
           if (!backups.length || visible || !retry || signal.aborted || result.finishReason === "aborted") {
-            if (signal.aborted && pending.length) broadcast(run, { type: "done", finishReason: limitReason??"aborted" });
-            else
-              for (const event of pending) {
-                if (event.type === "error") sawError = true;
-                if (event.type === "done") {
-                  doneReason = event.finishReason;
-                  if (session.keepWorking) continue;
-                }
-                broadcast(run, event);
-              }
+            if (signal.aborted && pending.length) forward({ type: "done", finishReason: limitReason ?? "aborted" });
+            else pending.forEach(forward);
             break;
           }
           switchBackend();

@@ -183,7 +183,8 @@ type SettingsResource = "memories" | "hooks";
 type SettingsSection = "custom-themes" | "prompts" | "secrets" | "providers";
 type SettingsWrite = keyof GeneralSettings | SettingsSection | SettingsResource | Exclude<SettingsNamespace,"general"> | "reset";
 
-function WorkersBar({session, runs, revision, onSelect, onCreated}: {
+function WorkersBar({session, backends, runs, revision, onSelect, onCreated}: {
+  backends: BackendInfo[];
   revision: number;
   session: SessionRecord;
   runs: Record<string,SessionRunState>;
@@ -194,6 +195,7 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
   const [expanded,setExpanded] = useState(false);
   const [prompt,setPrompt] = useState("");
   const [role,setRole] = useState("");
+  const [backendId,setBackendId] = useState("");
   const [isolated,setIsolated] = useState(false);
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
@@ -218,10 +220,11 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
     setError("");
     try {
       await api(path,{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({prompt,role:role.trim() || undefined,isolated})});
+        body:JSON.stringify({prompt,role:role.trim() || undefined,isolated,backendId:backendId || undefined})});
       setExpanded(false);
       setPrompt("");
       setRole("");
+      setBackendId("");
       setIsolated(false);
       onCreated();
     } catch (error) {
@@ -258,6 +261,10 @@ function WorkersBar({session, runs, revision, onSelect, onCreated}: {
         onChange={e=>setPrompt(e.target.value)} />
       <input name="role" aria-label="Worker 角色" maxLength={64} placeholder="角色（可选）" value={role}
         onChange={e=>setRole(e.target.value)} />
+      <select name="backendId" aria-label="Worker 后端" value={backendId} onChange={e=>setBackendId(e.target.value)}>
+        <option value="">默认后端</option>
+        {backends.map(b=><option key={b.id} value={b.id} disabled={!b.available}>{b.name}</option>)}
+      </select>
       <label><input type="checkbox" name="isolated" checked={isolated} onChange={e=>setIsolated(e.target.checked)} /> 隔离盲审</label>
       <button className="btn btn-primary" data-action="spawn-worker" disabled={busy || !prompt.trim() || !summary?.canSpawn}
         onClick={()=>void spawn()}>创建 Worker</button>
@@ -833,7 +840,12 @@ export function App() {
   const locked = sessionBusy || isActiveRunning || (!!activeSessionId && sending.has(activeSessionId));
   const composerDisabled = sessionBusy || isLoadingMessages || messagesFailed || !activeSession;
   const stashDisabled = composerDisabled || (!!activeSessionId && sending.has(activeSessionId));
-  const backendMissing = !!activeSession && !!backends && !backends.some(b => b.id === activeSession.backendId);
+  const sharedBackends = (backends ?? []).filter(b => !b.id.startsWith("ssh:"));
+  const remoteBackends = activeSession?.remoteHostId
+    ? (backends ?? []).filter(b => b.id.startsWith("ssh:"+activeSession.remoteHostId+":")) : [];
+  const sessionBackends = [...sharedBackends, ...remoteBackends];
+  const selectedBackend = sessionBackends.find(b => b.id === activeSession?.backendId);
+  const backendMissing = !!activeSession && !!backends && !selectedBackend;
   const sendDisabled = readingImages || composerDisabled || !backends || backendMissing || (!!activeSessionId && sending.has(activeSessionId));
 
   const preset = presets.find(p => p.id === selectedPresetId &&
@@ -1219,6 +1231,7 @@ export function App() {
     }
     workspaceFilesCacheRef.current.clear();
     reloadHosts(n=>n+1);
+    void refreshMetadata();
     void refreshSessions();
   }
   useEffect(()=>{
@@ -2124,7 +2137,6 @@ export function App() {
       }
       function panel(tab: import("./ArtifactPanel").ArtifactTab, request?: PanelRequest) {
         if (!s || !workspaceKey || !features.artifacts) return;
-        if (request?.type === "runLastAction" && s.remoteHostId) return;
         setTab("chat");
         setPanelRequest(request && {...request,workspaceKey});
         setRightPanel(
@@ -2508,7 +2520,7 @@ export function App() {
       id:"command:"+c.name,group:"command",label:"/"+c.name,description:c.description,
       disabled:!!runningAction,onSelect:() => runAction({label:c.name,command:c.name}),
     })),
-    ...(backends ?? []).map((b): CommandPaletteItem => ({
+    ...sessionBackends.map((b): CommandPaletteItem => ({
       id:"backend:"+b.id,group:"backend",label:b.name,description:b.id,active:b.id === activeSession?.backendId,
       disabled:locked || !activeSession,disabledReason:"运行中不可切换",
       onSelect:() => {
@@ -2623,7 +2635,7 @@ export function App() {
           </>}
           actions={<>
             {renderWidgets("header")}
-            {activeSession && <WorkersBar key={activeSession.id} session={activeSession} runs={runsBySession} revision={workerRevision}
+            {activeSession && <WorkersBar backends={backends ?? []} key={activeSession.id} session={activeSession} runs={runsBySession} revision={workerRevision}
               onSelect={openLinkedSession} onCreated={()=>{void refreshRuns(); void refreshSessions();}} />}
               {commands.length > 0 && (
                 <div className="quick-cmds">
@@ -2730,7 +2742,7 @@ export function App() {
                         <label htmlFor="branch-backend">目标订阅</label>
                         <select id="branch-backend" value={branchDraft.backendId} disabled={locked}
                           onChange={e => setBranchDraft({ messageId: m.id, backendId: e.target.value })}>
-                          {backends?.map(b => <option key={b.id} value={b.id}>{b.name} · {b.id}</option>)}
+                          {sessionBackends.map(b => <option key={b.id} value={b.id}>{b.name} · {b.id}</option>)}
                         </select>
                         <span>复制 {prefix.length} 条消息 · 下一轮历史 {contextHistory(branchDraft.backendId, prefix).length} / {prefix.length}</span>
                         <button className="btn btn-primary" disabled={locked} onClick={() => void createBranch()}>
@@ -2835,7 +2847,7 @@ export function App() {
                 remove={()=>requestDeleteSession(activeSession!.id)} patch={(patch,onSaved)=>void patchSession(activeSession!.id,patch,onSaved)}
                 request={api} reportError={reportError}
                 directories={[...new Set(sessions.filter(s=>s.remoteHostId===activeSession?.remoteHostId).map(s=>s.remoteHostId?s.remoteCwd:s.cwd))].filter((cwd):cwd is string=>!!cwd&&cwd!==(activeSession?.remoteCwd??activeSession?.cwd)).slice(0,5)}
-                model={preset?.model||activeSession?.model||backends?.find(b=>b.id===activeSession?.backendId)?.defaultModel||activeSession?.backendId||"选择模型"}
+                model={preset?.model||activeSession?.model||selectedBackend?.defaultModel||selectedBackend?.name||activeSession?.backendId||"选择模型"}
                 modelPicker={<>
           <div className="backend-picker">
             <label htmlFor="backend-select">后端</label>
@@ -2848,12 +2860,15 @@ export function App() {
               {backendMissing && (
                 <option value={activeSession.backendId} disabled>✗ {activeSession.backendId} (已卸载)</option>
               )}
-              {backends?.map((b) => (
+              {sharedBackends.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.available ? "● " : "○ "}
                   {b.name} [{b.kind}]
                 </option>
               ))}
+              {remoteBackends.length > 0 && <optgroup label="远程主机 Agent">
+                {remoteBackends.map(b=><option key={b.id} value={b.id} disabled={!b.available}>{b.name}</option>)}
+              </optgroup>}
             </select>
           </div>
 
@@ -2958,7 +2973,7 @@ export function App() {
             <LazyPanelBoundary variant="panel" label="正在加载侧聊…" onRetry={LazySideChatPanel.reset}
               onClose={() => setRightPanel("none")}>
               <LazySideChatPanel.Component key={activeSession.id} session={activeSession}
-                backends={backends ?? []} turns={sideChatsBySession[activeSession.id] ?? []}
+                backends={sharedBackends} turns={sideChatsBySession[activeSession.id] ?? []}
                 onTurnsChange={turns => setSideChats(prev => ({ ...prev, [activeSession.id]: turns }))}
                 composerDisabled={composerDisabled} onBringBack={bringBackSideChat} onClose={() => setRightPanel("none")} />
             </LazyPanelBoundary>

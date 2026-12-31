@@ -162,7 +162,7 @@ export function Composer(p: Props) {
       reportError(err);
     }
   }
-  const effortSupported = s && ["api:openai", "api:deepseek", "cli:codex", "local:harness"].includes(s.backendId);
+  const effortSupported = s && (["api:openai", "api:deepseek", "cli:codex", "local:harness"].includes(s.backendId) || /^ssh:[^:]+:(?:codex|agy)$/.test(s.backendId));
   const hasFiles = p.attachments.length > 0;
   const noSend = p.sendDisabled || (!prompt.trim() && !hasFiles);
   return (

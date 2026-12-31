@@ -194,6 +194,8 @@ export function ArtifactPanel({
   onClose,
 }: ArtifactPanelProps) {
   const isRemote = Boolean(remoteHostId);
+  const runnerBase = isRemote ? "/api/ext/remote-hosts" : "/api/ext/workspace-runner";
+  const runnerListPath = isRemote ? "runs" : "list";
   const artifactBase = isRemote ? "/api/ext/remote-hosts" : "/api/ext/workspace-artifacts";
   const [commitMessage,setCommitMessage] = useState("");
   const [gitBusy,setGitBusy] = useState(false);
@@ -334,7 +336,8 @@ export function ArtifactPanel({
 
   const baseQuery = useCallback(
     (extra?: Record<string, string | undefined>) => {
-      const params = new URLSearchParams({ sessionId, cwd:remoteCwd ?? cwd });
+      const params = new URLSearchParams({ sessionId });
+      if (!remoteHostId || remoteCwd) params.set("cwd", remoteCwd ?? cwd);
       if (remoteHostId) params.set("hostId",remoteHostId);
       if (extra) {
         for (const [k, v] of Object.entries(extra)) {
@@ -465,10 +468,10 @@ export function ArtifactPanel({
     const epoch = workspaceEpoch.current;
     const controller = new AbortController();
     termListAbort.current = controller;
-    fetch(`/api/ext/workspace-runner/list?${baseQuery()}`, { signal: controller.signal })
+    fetch(`${runnerBase}/${runnerListPath}?${baseQuery()}`, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
-          if (res.status === 404) {
+          if (!isRemote && res.status === 404) {
             throw new Error("workspace-runner 插件未启用或未加载 (404)");
           }
           throw new Error(await readExtError(res, "无法加载命令列表"));
@@ -494,10 +497,10 @@ export function ArtifactPanel({
       ++termListReqId.current;
       controller.abort();
     };
-  }, [baseQuery]);
+  }, [baseQuery, runnerBase, runnerListPath, isRemote]);
 
   useEffect(() => {
-    if (isRemote || mode !== "terminal") return;
+    if (mode !== "terminal") return;
     return loadTermRuns();
   }, [mode, loadTermRuns, refreshTick, pluginVersion]);
 
@@ -518,7 +521,7 @@ export function ArtifactPanel({
       void (async () => {
         try {
           const res = await fetch(
-            `/api/ext/workspace-runner/stream?${baseQuery({ runId })}`,
+            `${runnerBase}/stream?${baseQuery({ runId })}`,
             { signal: controller.signal },
           );
           if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
@@ -578,13 +581,13 @@ export function ArtifactPanel({
         }
       })();
     },
-    [baseQuery, loadTermRuns, stopTermStream],
+    [baseQuery, loadTermRuns, stopTermStream, runnerBase],
   );
 
   const runTerminalCommand = useCallback(
     async (rawCmd?: string) => {
       const command = (rawCmd ?? termCommand).trim();
-      if (isRemote || !command || termSubmitting) return;
+      if (!command || termSubmitting) return;
       if (rawCmd !== undefined) setTermCommand(command);
       const epoch = workspaceEpoch.current;
       termRunAbort.current?.abort();
@@ -593,15 +596,15 @@ export function ArtifactPanel({
       setTermSubmitting(true);
       setTermError(null);
       try {
-        const res = await fetch("/api/ext/workspace-runner/run", {
+        const res = await fetch(runnerBase + "/run", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ command, sessionId, cwd }),
+          body: JSON.stringify({ command, sessionId, hostId: remoteHostId, cwd: isRemote ? remoteCwd : cwd }),
           signal: controller.signal,
         });
         if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
         if (!res.ok) {
-          if (res.status === 404) {
+          if (!isRemote && res.status === 404) {
             throw new Error("workspace-runner 插件未启用或未加载 (404)");
           }
           throw new Error(await readExtError(res, "启动命令失败"));
@@ -618,7 +621,7 @@ export function ArtifactPanel({
         if (epoch === workspaceEpoch.current) setTermSubmitting(false);
       }
     },
-    [termCommand, termSubmitting, sessionId, cwd, connectTermStream, loadTermRuns],
+    [termCommand, termSubmitting, sessionId, cwd, connectTermStream, loadTermRuns, runnerBase, remoteHostId, remoteCwd, isRemote],
   );
 
   const [fileFilter, setFileFilter] = useState("");
@@ -638,14 +641,15 @@ export function ArtifactPanel({
     replayAbort.current?.abort();
     if (request.type === "findFile") filterRef.current?.focus();
     if (request.type === "searchInProject") searchRef.current?.focus();
-    if (isRemote || request.type !== "runLastAction") return;
+    if (request.type !== "runLastAction") return;
     const controller = new AbortController();
+    const epoch = workspaceEpoch.current;
     replayAbort.current = controller;
-    void fetch("/api/ext/workspace-runner/list?" + baseQuery(), { signal: controller.signal })
+    void fetch(`${runnerBase}/${runnerListPath}?${baseQuery()}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw Error(await readExtError(r, "无法读取命令历史"));
         const { runs } = await r.json();
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== workspaceEpoch.current) return;
         if (runs.length) void runTerminalCommand(runs[0].command);
         else terminalRef.current?.focus();
       })
@@ -681,10 +685,10 @@ export function ArtifactPanel({
   const stopActiveRun = useCallback(async () => {
     if (!activeRunId) return;
     try {
-      const res = await fetch("/api/ext/workspace-runner/stop", {
+      const res = await fetch(runnerBase + "/stop", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runId: activeRunId, sessionId }),
+        body: JSON.stringify({ runId: activeRunId, sessionId, hostId: remoteHostId, cwd: remoteCwd }),
       });
       if (!res.ok) {
         throw new Error(await readExtError(res, "停止命令失败"));
@@ -692,7 +696,7 @@ export function ArtifactPanel({
     } catch (err) {
       setTermError(err instanceof Error ? err.message : String(err));
     }
-  }, [activeRunId, sessionId]);
+  }, [activeRunId, sessionId, runnerBase, remoteHostId, remoteCwd]);
 
   const openInPreview = useCallback((url: string) => {
     setPreviewInput(url);
@@ -840,8 +844,8 @@ export function ArtifactPanel({
       </div>
 
       {isRemote && <div className="artifact-meta"><span>远程 · {remoteHostName ?? remoteHostId} · {remoteCwd}</span></div>}
-      {isRemote && ["commit","terminal","preview"].includes(mode) && (
-        <div className="artifact-empty">远程工作区仅支持只读文件和 Git 变更。提交、终端和浏览器预览将在 P1-B 开放。</div>
+      {isRemote && ["commit","preview"].includes(mode) && (
+        <div className="artifact-empty">远程工作区暂不支持提交和浏览器预览。</div>
       )}
       {mode === "files" && (
         <div className="artifact-body">
@@ -1020,7 +1024,7 @@ export function ArtifactPanel({
           ) : null}
         </div>
       )}
-      {!isRemote && mode === "terminal" && (
+      {mode === "terminal" && (
         <div className="artifact-body artifact-term-body">
           <small>命令运行器（非交互式 TTY）</small>
           <form
@@ -1080,7 +1084,7 @@ export function ArtifactPanel({
             </div>
           )}
 
-          {termPreviewUrls.length > 0 && (
+          {!isRemote && termPreviewUrls.length > 0 && (
             <div className="artifact-term-previews">
               {termPreviewUrls.map((url) => (
                 <button

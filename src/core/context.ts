@@ -125,7 +125,7 @@ export function resolveCompactedHistory(messages: MessageRecord[]): MessageRecor
 
 export function contextHistory(backendId: string, messages: MessageRecord[]): MessageRecord[] {
   const effective = resolveCompactedHistory(messages);
-  if ((backendId === "cli:codex" || backendId === "cli:agy") && effective.length > 10) {
+  if ((backendId === "cli:codex" || backendId === "cli:agy" || backendId.startsWith("ssh:")) && effective.length > 10) {
     return isCompactionMessage(effective[0]) ? [effective[0], ...effective.slice(-9)] : effective.slice(-10);
   }
   return effective;
@@ -221,6 +221,13 @@ export function redactSessionTitle(title: string, values: readonly string[], fir
   // A late secret can straddle the auto-title cutoff. Redact the source before deriving the preview.
   return first && title === initialSessionTitle(first)
     ? initialSessionTitle(redactHistoryText(first,values)) : redactText(title,values);
+}
+
+export const REMOTE_AGENT_KINDS = ["codex", "claude", "agy"] as const;
+export type RemoteAgentKind = typeof REMOTE_AGENT_KINDS[number];
+export function parseSshBackendId(id: string) {
+  const match = /^ssh:([A-Za-z0-9-]+):(codex|claude|agy)$/.exec(id);
+  return match ? { hostId: match[1], agent: match[2] as RemoteAgentKind } : undefined;
 }
 
 export function validateRemoteCwd(value: unknown): value is string {

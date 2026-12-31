@@ -41,7 +41,7 @@ export function GeneralSection({
           {["local", "api", "cli", "acp"].map((kind) => (
             <optgroup key={kind} label={kind}>
               {backends
-                .filter((b) => b.kind === kind)
+                .filter((b) => b.kind === kind && !b.id.startsWith("ssh:"))
                 .map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.available ? "● " : "○ "}
