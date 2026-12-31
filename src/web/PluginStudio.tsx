@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "re
 import type {
   AgentPreset, PluginStatus, PluginVerifyResult, PluginWidgetSummary, RegisteredPluginRoute, ToolMetadata,
 } from "../core/types";
+import { Icon } from "./icons";
+import { HighlightedEditor, inferLanguageFromFilename } from "./syntaxHighlight";
 
 export interface PluginFile {
   filename: string;
@@ -183,6 +185,9 @@ export function PluginStudio({
     : JSON.stringify(selectedPlugin && Object.hasOwn(configs, selectedPlugin) ? configs[selectedPlugin] : {}, null, 2);
   const [rollbackOnError, setRollbackOnError] = useState(() => draftRef.current?.rollbackOnError ?? true);
   const [pluginNotice, setPluginNotice] = useState(() => draftRef.current?.pluginNotice ?? null);
+  const [editorTab, setEditorTab] = useState<"code" | "config">("code");
+  const hasConfig = Boolean(selectedPlugin && !selectedPlugin.startsWith("core:"));
+  const activeTab = hasConfig ? editorTab : "code";
 
   useLayoutEffect(() => () => { verifyReqId.current++; }, []);
 
@@ -534,32 +539,93 @@ export function PluginStudio({
 
       <div className="plugin-editor">
         <div className="editor-toolbar">
-          <strong>{selectedFile || "Select or draft a plugin"}</strong>
+          <div className="editor-title-group">
+            <strong className="editor-filename" title={selectedFile || undefined}>
+              {selectedFile || "Select or draft a plugin"}
+            </strong>
+            {hasConfig && (
+              <div className="editor-tabs" role="tablist" aria-label="编辑器视图">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "code"}
+                  className={`editor-tab${activeTab === "code" ? " active" : ""}`}
+                  onClick={() => setEditorTab("code")}
+                >
+                  源码
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "config"}
+                  className={`editor-tab${activeTab === "config" ? " active" : ""}`}
+                  onClick={() => setEditorTab("config")}
+                >
+                  JSON 配置
+                </button>
+              </div>
+            )}
+          </div>
           <div className="editor-actions">
-            <button className="btn" data-action="new-plugin-template" onClick={handleNewPluginTemplate}>
-              新建插件模板
+            <button
+              className="toolbar-btn"
+              data-action="new-plugin-template"
+              title="新建插件模板"
+              onClick={handleNewPluginTemplate}
+            >
+              <Icon name="plus" />
+              <span>模板</span>
             </button>
-            <label className="checkbox-label">
+            <label className="checkbox-label" title="出错时自动回滚 (Rollback on error)">
               <input
                 type="checkbox"
                 checked={rollbackOnError}
                 onChange={(e) => setRollbackOnError(e.target.checked)}
               />
-              Rollback on error
+              <span>Rollback</span>
             </label>
-            <button className="btn" data-action="verify-plugin" disabled={!selectedFile || verifyingPlugin}
-              onClick={() => void handleVerifyPlugin()}>
-              {verifyingPlugin ? "Verifying..." : "Verify"}
+            <span className="toolbar-sep" aria-hidden="true" />
+            <button
+              className="toolbar-btn"
+              data-action="verify-plugin"
+              title="Verify plugin"
+              disabled={!selectedFile || verifyingPlugin}
+              onClick={() => void handleVerifyPlugin()}
+            >
+              <Icon name="verify" />
+              <span>{verifyingPlugin ? "Verifying..." : "Verify"}</span>
             </button>
             <button
-              className="btn btn-primary"
+              className="toolbar-btn toolbar-btn-primary btn-primary"
+              hidden={activeTab !== "code"}
+              title="Save & Hot-Reload"
               disabled={!selectedFile || protectedFile}
               onClick={() => void handleSavePlugin()}
             >
-              Save & Hot-Reload
+              <Icon name="reload" />
+              <span>Save &amp; Hot-Reload</span>
             </button>
-            <button className="btn btn-danger" disabled={!selectedFile} onClick={() => void handleDeletePlugin()}>
-              Delete
+            {hasConfig && selectedPlugin && (
+              <button
+                className="toolbar-btn toolbar-btn-primary"
+                data-action="save-config"
+                hidden={activeTab !== "config"}
+                title="保存 JSON 配置"
+                disabled={updatingPlugin}
+                onClick={() => saveConfig(selectedPlugin)}
+              >
+                <Icon name="save" />
+                <span>保存配置</span>
+              </button>
+            )}
+            <button
+              className="toolbar-btn toolbar-btn-danger btn-danger"
+              title="Delete plugin"
+              aria-label="Delete"
+              disabled={!selectedFile}
+              onClick={() => void handleDeletePlugin()}
+            >
+              <Icon name="delete" />
             </button>
           </div>
         </div>
@@ -570,17 +636,25 @@ export function PluginStudio({
           </div>
         )}
 
-        {selectedPlugin && !selectedPlugin.startsWith("core:") && (
-          <div className="plugin-config-box">
+        {hasConfig && selectedPlugin && (
+          <div className={`plugin-config-box${activeTab !== "config" ? " is-hidden" : ""}`}>
             <label htmlFor="plugin-config">JSON 配置 · {selectedPlugin}</label>
-            <button className="btn" data-action="save-config" disabled={updatingPlugin}
-              onClick={() => saveConfig(selectedPlugin)}>保存配置</button>
-            <textarea id="plugin-config" className="config-editor" spellCheck={false} rows={4}
-              value={configText} onChange={e => { beginEdit(); setConfigDraft({name: selectedPlugin, text: e.target.value}); }} />
+            <HighlightedEditor
+              id="plugin-config"
+              className="config-editor"
+              wrapClassName="config-editor-wrap"
+              language="json"
+              spellCheck={false}
+              rows={8}
+              value={configText}
+              onChange={e => { beginEdit(); setConfigDraft({name: selectedPlugin, text: e.target.value}); }}
+            />
           </div>
         )}
-        <textarea
+        <HighlightedEditor
           className="code-editor"
+          wrapClassName={`code-editor-wrap${activeTab !== "code" ? " is-hidden" : ""}`}
+          language={inferLanguageFromFilename(selectedFile)}
           readOnly={protectedFile}
           value={editorSource}
           onChange={(e) => { beginEdit(); setEditor({ selectedFile, editorSource: e.target.value, dirty: true }); }}

@@ -37,6 +37,9 @@ const paths = {
   send: "M12 20V4m-7 7 7-7 7 7",
   expand: "M14 4h6v6m0-6-6 6M4 14v6h6m-6 0 6-6",
   shrink: "M20 4l-6 6m0-6v6h6M4 20l6-6m-6 0h6v6",
+  verify: "M20 6L9 17l-5-5",
+  reload: "M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5",
+  save: "M5 4h11l3 3v13H5z M8 4v5h7V4 M8 20v-6h8v6",
 };
 export type IconName = keyof typeof paths;
 export function Icon({ name }: { name: IconName }) {
