@@ -183,6 +183,7 @@ export const DEFAULT_WEBSEARCH_SETTINGS: WebSearchSettings = {
   mcpTool: "",
 };
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
+  remoteAccessEnabled: false, bindHost: "",
   proxy: {enabled:false,type:"system",host:"",port:null,username:"",passwordSecret:"",noProxy:"localhost,127.0.0.1,::1"},
   timeoutMs:30000, retryAttempts:2, llmTimeoutMs:300000, streamIdleTimeoutMs:0, toolModelTimeoutMs:15000,
   requestLog:false, customUserAgent:"", preferIpv4:false, caCertPath:"",
@@ -743,6 +744,8 @@ export const SETTINGS_ITEM_REGISTRY: readonly SettingItemMeta[] = [
   { id: "skills.extractionEnabled", tab: "skills", label: "自动提炼技能草稿" },
   { id: "skills.minToolCalls", tab: "skills", label: "最少工具调用次数" },
   { id: "skills.autoSave", tab: "skills", label: "自动保存提炼的技能" },
+  { id: "network.remoteAccessEnabled", tab: "network", label: "局域网远程访问" },
+  { id: "network.bindHost", tab: "network", label: "监听地址" },
   { id: "network.proxy", tab: "network", label: "代理设置" },
   { id: "network.timeoutMs", tab: "network", label: "请求超时" },
   { id: "network.retryAttempts", tab: "network", label: "退避重试" },
@@ -952,6 +955,10 @@ export const validateProxyPatch = validator<NetworkProxySettings>({
   noProxy: (v) => typeof v === "string" && bounded(2000)(v) && !/[@?#\\]|:\/\//.test(v),
 });
 export const validateNetworkPatch = validator<NetworkSettings>({
+  remoteAccessEnabled: bool,
+  bindHost: (v) => typeof v === "string" && (v === "" || (v.includes(":")
+    ? /^[a-fA-F0-9:.]+$/.test(v) && URL.canParse("http://[" + v + "]")
+    : v.split(".").length === 4 && v.split(".").every(n => /^(0|[1-9][0-9]{0,2})$/.test(n) && Number(n) <= 255))),
   proxy: (v) => !!validateProxyPatch(v),
   timeoutMs: integer(5000, 120000),
   retryAttempts: integer(0, 5),

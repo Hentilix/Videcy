@@ -152,7 +152,7 @@ export function TopBar({
     else await document.documentElement.requestFullscreen();
   }
   const windowControls = (
-    <div data-toolbar-item="window-controls">
+    <div data-toolbar-item="window-controls" data-desktop={desktop ? "true" : "false"}>
       <button
         disabled={!desktop}
         title={desktop ? "最小化" : "由系统窗口栏控制"}

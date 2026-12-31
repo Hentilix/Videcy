@@ -34,7 +34,9 @@ if (process.env.VIDECY_KEY_BOOTSTRAP === "stdin") {
   secretKeyMaterial = Buffer.from(match[1], "base64");
   delete process.env.VIDECY_KEY_BOOTSTRAP;
 }
+const bindHost = process.env.VIDECY_HOST?.trim() || undefined;
 const app = await createVidecyApp({
+  bindHost,
   ownPort: port,
   secretKeyMaterial,
   cwd,
@@ -47,12 +49,14 @@ const app = await createVidecyApp({
 secretKeyMaterial?.fill(0);
 const server = Bun.serve({
   port,
-  hostname: "127.0.0.1",
+  hostname: app.bindHost,
   idleTimeout: 120,
   fetch: app.fetch,
 });
 
-console.log(`Videcy daemon listening on http://127.0.0.1:${server.port}`);
+const host = app.bindHost.includes(":") ? "[" + app.bindHost + "]" : app.bindHost;
+console.log(`Videcy daemon listening on http://${host}:${server.port}`);
+if (app.remoteAccessActive) console.log("已启用远程访问，请在本机设置的网络页生成配对码。");
 console.log(`Workspace: ${cwd}`);
 console.log(`Plugins:   ${pluginsDir}`);
 

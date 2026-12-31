@@ -3,6 +3,7 @@ import type { CustomThemeDefinition, UiSettings, VoiceSettings } from "./types";
 import {validateToolsPatch,validateKeybindingsPatch,validateVoicePatch,validateThemesPatch} from "./settings-schema";
 import { dirname, resolve } from "node:path";
 import { SecretCrypto, SecretCryptoError } from "./secret-crypto";
+import { isIP } from "node:net";
 import type { SecretStorageStatus, NetworkSettings } from "./types";
 import { validateNetworkPatch,validateSystemPatch,validateDesktopPatch,validateDataPatch,validateUpdatesPatch } from "./settings-schema";
 import { readFileSync, statSync } from "node:fs";
@@ -846,6 +847,7 @@ export class SettingsManager {
     switch (ns) {
       case "network": {
         const next = this.mergeNetwork(this.getNetwork(), patch);
+        if (next.bindHost && !isIP(next.bindHost)) throw new SettingsError("监听地址必须是有效的 IPv4 或 IPv6 地址");
         const path = next.caCertPath;
         if (
           path &&

@@ -1028,7 +1028,33 @@ export interface NetworkProxySettings {
   passwordSecret: string;    // default "", Secret 键名（绝不存明文密码）
   noProxy: string;           // default "localhost,127.0.0.1,::1", <=2000 chars
 }
+export interface PairedDevicePublic {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+}
+
+export type AuthStatusSnapshot = {
+  remoteAccessActive: boolean;
+  isLoopbackClient: boolean;
+} & ({ authenticated: false } | {
+  authenticated: true;
+  bindHost: string;
+  configuredBindHost: string;
+  remoteAccessEnabled: boolean;
+  restartRequired: boolean;
+  source: "env" | "settings";
+  currentDeviceId: string | null;
+  hasActivePairingCode: boolean;
+  pairingExpiresAt: number | null;
+  pairedDevices: PairedDevicePublic[];
+});
+
 export interface NetworkSettings {
+  remoteAccessEnabled: boolean;
+  bindHost: string;
   proxy: NetworkProxySettings;     // NET-01
   timeoutMs: number;               // NET-03, int 5000..120000, default 30000
   retryAttempts: number;           // NET-03, int 0..5, default 2

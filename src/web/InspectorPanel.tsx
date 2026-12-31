@@ -38,7 +38,8 @@ export function WidgetActions({actions, onRunAction, runningAction}: ActionProps
 }
 
 export function InspectorPanel({data, inspectorError, widgets, onRunAction, runningAction,
-  compacting, isRunning, compactNotice, onCompact}: ActionProps & {
+  compacting, isRunning, compactNotice, onCompact, onClose}: ActionProps & {
+  onClose?: () => void;
   compacting?: boolean;
   isRunning?: boolean;
   compactNotice?: string | null;
@@ -113,5 +114,6 @@ export function InspectorPanel({data, inspectorError, widgets, onRunAction, runn
         <WidgetActions actions={payload.actions} onRunAction={onRunAction} runningAction={runningAction} />
       </section>;
     })}
+    {onClose && <button className="btn inspector-close" aria-label="关闭检查器" onClick={onClose}>关闭</button>}
   </aside>;
 }

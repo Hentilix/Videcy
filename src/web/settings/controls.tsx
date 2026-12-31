@@ -1,3 +1,4 @@
+import { authFetch } from "../PairingGate";
 import {
   useReducer,
   useEffect,
@@ -227,7 +228,7 @@ export function InlineConfirm({
 }
 
 export async function resource<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch("/api/" + path, init);
+  const response = await authFetch("/api/" + path, init);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
   return data;

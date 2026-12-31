@@ -1,3 +1,5 @@
+import { LanAuthManager, isLoopbackIp, isSameOriginMutation, isSecureContextRequest, resolveBindHost, type LanAuthOptions } from "../core/lan-auth";
+import type { AuthStatusSnapshot } from "../core/types";
 import {createGuardedFetch,testProxyConnectivity} from "../core/network";
 import {parseMcpServersImportJson} from "../../plugins/mcp-client";
 import {backupLimit,exportBackup,importBackup,syncBackup,diagnostics,checkUpdate} from "../core/data-transfer";
@@ -42,6 +44,8 @@ import { RunManager, redactQueue } from "../core/run-manager";
 
 export interface VidecyAppOptions {
   ownPort?: number;
+  bindHost?: string;
+  lanAuth?: LanAuthOptions;
   cwd: string;
   pluginsDir: string;
   userPluginsDir?: string;
@@ -57,13 +61,16 @@ export interface VidecyApp {
   runManager: RunManager;
   pluginHost: PluginHost;
   store: SessionStore;
-  fetch: (req: Request) => Promise<Response>;
+  bindHost: string;
+  remoteAccessActive: boolean;
+  fetch: (req: Request, client?: string | { requestIP?: (req: Request) => { address?: string } | null }) => Promise<Response>;
   close: () => Promise<void>;
 }
 
 const MAX_RUN_BODY_BYTES = 12 * 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -186,6 +193,16 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const eventStreams = new Set<() => void>();
 
   const settings = new SettingsManager(store, BUILTIN_API_PROVIDERS,options.secretKeyMaterial);
+  let bindState;
+  try {
+    bindState = resolveBindHost(options.bindHost, settings.getNetwork());
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  const { activeBindHost: bindHost, remoteAccessActive, source } = bindState;
+  const lanAuth = new LanAuthManager(store, options.lanAuth);
+  const remoteEventStreams = new Map<() => void, string>();
   const dataDir=options.dbPath===":memory:" ? resolve(options.cwd,".videcy") : dirname(resolve(options.dbPath));
   const getRedactionValues = () => settings.collectRedactionValues();
   // Concurrent side chats share a session ID but may have different context permissions.
@@ -786,8 +803,120 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const updateTimer = setInterval(scheduledCheck, 60000);
   scheduledCheck();
 
-  async function handleApi(req: Request, url: URL): Promise<Response> {
+  function disconnectDevices(id?: string) {
+    for (const [close, deviceId] of remoteEventStreams) {
+      if (id === undefined || deviceId === id) close();
+    }
+  }
+
+  async function handleApi(req: Request, url: URL, clientIp?: string): Promise<Response> {
     if (closing) return unavailable();
+    const { pathname } = url;
+    const method = req.method;
+    const isLoopbackClient = isLoopbackIp(clientIp);
+    const device = lanAuth.authenticateCookie(req.headers.get("cookie"));
+    const authenticated = !remoteAccessActive || isLoopbackClient || device !== null;
+    if (remoteAccessActive && !isSameOriginMutation(req, url)) return json({ error: "跨站请求已被拒绝" }, 403);
+
+    if (method === "GET" && pathname === "/api/auth/status") {
+      if (!authenticated) return json({ remoteAccessActive, authenticated, isLoopbackClient });
+      const network = settings.getNetwork();
+      const { configuredBindHost } = resolveBindHost(undefined, network);
+      const pairingExpiresAt = lanAuth.pairingExpiresAt;
+      return json({
+        remoteAccessActive, authenticated, isLoopbackClient, bindHost, configuredBindHost, source,
+        remoteAccessEnabled: network.remoteAccessEnabled, restartRequired: bindHost !== configuredBindHost,
+        currentDeviceId: device?.id ?? null, hasActivePairingCode: pairingExpiresAt !== null, pairingExpiresAt,
+        pairedDevices: store.listPairedDevices(lanAuth.now()),
+      } satisfies AuthStatusSnapshot);
+    }
+    function withCookie(response: Response, token = "") {
+      response.headers.set("Set-Cookie", lanAuth.sessionCookie(token, isSecureContextRequest(req, url)));
+      return response;
+    }
+    if (method === "POST" && pathname === "/api/auth/pair") {
+      if (!remoteAccessActive) return json({ error: "远程访问未开启" }, 400);
+      const body = await readObjectBody(req);
+      if (closing) return unavailable();
+      const result = lanAuth.consumePairingCode(body?.code, { clientIp, deviceName: body?.deviceName });
+      if (!result.ok) {
+        const response = json({ error: result.error }, result.status);
+        if (result.status === 429) response.headers.set("Retry-After", String(result.retryAfterSec));
+        return response;
+      }
+      return withCookie(json({ ok: true, device: result.device }), result.rawToken);
+    }
+    if (method === "POST" && pathname === "/api/auth/logout") {
+      if (device) {
+        store.deletePairedDevice(device.id);
+        disconnectDevices(device.id);
+      }
+      return withCookie(json({ ok: true }));
+    }
+    if (!authenticated) return json({ error: "需要配对认证", code: "AUTH_REQUIRED" }, 401);
+    if (method === "POST" && pathname === "/api/auth/pairing-code") {
+      if (!remoteAccessActive) return json({ error: "远程访问未开启" }, 409);
+      return json(lanAuth.generatePairingCode());
+    }
+    if (method === "POST" && pathname === "/api/auth/devices/revoke-all") {
+      const revokedCount = lanAuth.revokeAll();
+      disconnectDevices();
+      const response = json({ ok: true, revokedCount });
+      return device ? withCookie(response) : response;
+    }
+    const revoke = method === "DELETE" && /^\/api\/auth\/devices\/([^/]+)$/.exec(pathname);
+    if (revoke) {
+      const revokedCount = store.deletePairedDevice(revoke[1]);
+      disconnectDevices(revoke[1]);
+      const response = json({ ok: true, revokedCount });
+      return device?.id === revoke[1] ? withCookie(response) : response;
+    }
+    const local = !remoteAccessActive || isLoopbackClient;
+    const response = await handleAuthenticatedApi(req, url, local);
+    if (local || !device || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream"))
+      return response;
+    // A run, side chat or plugin may have awaited a body while the device was revoked.
+    if (!lanAuth.authenticateCookie(req.headers.get("cookie"))) {
+      await response.body.cancel();
+      return json({ error: "需要配对认证", code: "AUTH_REQUIRED" }, 401);
+    }
+    const reader = response.body.getReader();
+    let close: () => void;
+    function detach() {
+      req.signal.removeEventListener("abort", close);
+      return remoteEventStreams.delete(close);
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        close = () => {
+          if (!detach()) return;
+          controller.close();
+          void reader.cancel().catch(error => console.error("远端事件流关闭失败", toSafeError(error).message));
+        };
+        remoteEventStreams.set(close, device.id);
+        if (req.signal.aborted) return close();
+        req.signal.addEventListener("abort", close, { once: true });
+      },
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (!remoteEventStreams.has(close)) return;
+          if (done || lanAuth.now() >= device.expiresAt) close();
+          else controller.enqueue(value);
+        } catch (error) {
+          detach();
+          throw error;
+        }
+      },
+      cancel() {
+        detach();
+        return reader.cancel();
+      },
+    }, { highWaterMark: 0 });
+    return new Response(stream, { status: response.status, headers: response.headers });
+  }
+
+  async function handleAuthenticatedApi(req: Request, url: URL, local: boolean): Promise<Response> {
     const { pathname } = url;
     const method = req.method;
     // The shell and settings UI must be able to start even if credentials cannot be decrypted.
@@ -842,7 +971,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         pluginsDir: options.pluginsDir,
         hostname: hostname(),
         pluginsCount: kernel.listPlugins().length,
-        ...(instanceToken ? { instanceToken } : {}),
+        ...(instanceToken && local ? { instanceToken } : {}),
       });
     }
 
@@ -2460,10 +2589,13 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     runManager,
     pluginHost,
     store,
-    async fetch(req: Request): Promise<Response> {
+    bindHost,
+    remoteAccessActive,
+    async fetch(req, client): Promise<Response> {
       const url = new URL(req.url);
       if (url.pathname.startsWith("/api/")) {
-        try { return await handleApi(req, url); }
+        const clientIp = typeof client === "string" ? client : client?.requestIP?.(req)?.address;
+        try { return await handleApi(req, url, clientIp); }
         catch(e) {
           if (e instanceof SettingsError) return json({error:e.message},e.status);
           throw e;
@@ -2486,6 +2618,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       }
       await Promise.all([idleClosed, mcpClosed, pluginHost.stopWatch(), runManager.close(), hookRunner.close(), ...draining]);
       await Promise.allSettled([...bgTasks]);
+      disconnectDevices();
       for (const close of eventStreams) close();
       for (const close of desktopStreams) close();
       await kernel.disposeAll();

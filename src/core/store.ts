@@ -1,3 +1,4 @@
+import type { PairedDevicePublic } from "./types";
 import type {RemoteHostInput, RemoteHostPatch, RemoteHostRecord, RemoteHostStatus, RemoteHostProbeResult, CommandSavingRecord} from "./types";
 import { DEFAULT_GENERAL_SETTINGS } from "./settings-schema";
 import {isPathInside} from "./process";
@@ -12,6 +13,7 @@ import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, ty
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
 
+const DEVICE_FIELDS = "id, name, created_at AS createdAt, last_seen_at AS lastSeenAt, expires_at AS expiresAt";
 type CardData = Omit<BoardCardRecord,"id"|"createdAt"|"updatedAt">;
 const CARD_SELECT = `SELECT id,title,description,status,priority,workspace_path AS workspacePath,
   session_id AS sessionId,created_at AS createdAt,updated_at AS updatedAt FROM board_cards`;
@@ -346,6 +348,12 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       );
       CREATE INDEX IF NOT EXISTS idx_logs_created ON hook_logs(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_logs_hook ON hook_logs(hook_id,created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS paired_devices (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+        created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_paired_devices_expires ON paired_devices(expires_at);
 
       CREATE TABLE IF NOT EXISTS kv_settings (
         key TEXT PRIMARY KEY,
@@ -1606,6 +1614,34 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       totals: usageTotals(replies),
       byBackend: Array.from(groups, ([backendId, group]) => ({backendId, ...usageTotals(group)})),
     };
+  }
+
+  createPairedDevice(device: PairedDevicePublic, tokenHash: string) {
+    this.db.query("DELETE FROM paired_devices WHERE expires_at <= ?").run(device.createdAt);
+    this.db.query(`INSERT INTO paired_devices (id,name,token_hash,created_at,last_seen_at,expires_at)
+      VALUES (?,?,?,?,?,?)`).run(device.id, device.name, tokenHash, device.createdAt, device.lastSeenAt, device.expiresAt);
+  }
+
+  findPairedDeviceByTokenHash(hash: string) {
+    return this.db.query<PairedDevicePublic & { tokenHash: string }, [string]>(
+      `SELECT ${DEVICE_FIELDS}, token_hash AS tokenHash FROM paired_devices WHERE token_hash = ?`).get(hash);
+  }
+
+  touchPairedDevice(id: string, now: number) {
+    this.db.query("UPDATE paired_devices SET last_seen_at = ? WHERE id = ?").run(now, id);
+  }
+
+  listPairedDevices(now: number) {
+    return this.db.query<PairedDevicePublic, [number]>(
+      `SELECT ${DEVICE_FIELDS} FROM paired_devices WHERE expires_at > ? ORDER BY created_at DESC`).all(now);
+  }
+
+  deletePairedDevice(id: string) {
+    return this.db.query("DELETE FROM paired_devices WHERE id = ?").run(id).changes;
+  }
+
+  deleteAllPairedDevices() {
+    return this.db.query("DELETE FROM paired_devices").run().changes;
   }
 
   ensureSetting(key: string, value: unknown) {

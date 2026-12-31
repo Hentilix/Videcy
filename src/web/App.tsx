@@ -1,3 +1,4 @@
+import { PairingGate, authFetch, requirePairing } from "./PairingGate";
 import {display, KeybindingRegistry, matchBinding} from "./keybindings";
 import {applyColors,presets as themePresets,isSafeCssColor,isSafeFontFamily} from "./themes";
 import {resolveUiLanguage,t,selectionPrompt} from "./i18n";
@@ -131,7 +132,7 @@ async function readApiError(res: Response, fallback: string): Promise<string> {
 }
 
 async function api(path: string, init?: RequestInit) {
-  const res = await fetch(path, init);
+  const res = await authFetch(path, init);
   if (!res.ok) throw new Error(await readApiError(res, `${init?.method ?? "GET"} ${path}`));
   return res;
 }
@@ -236,7 +237,7 @@ function WorkersBar({session, backends, runs, revision, onSelect, onCreated}: {
     const controller = new AbortController();
     const {signal} = controller;
     async function load() {
-      const res = await fetch(path,{signal});
+      const res = await authFetch(path,{signal});
       if (res.status === 404) return;
       if (!res.ok) throw new Error(await readApiError(res,"读取 Worker 失败"));
       const data = await res.json();
@@ -305,6 +306,28 @@ function WorkersBar({session, backends, runs, revision, onSelect, onCreated}: {
 }
 
 export function App() {
+  const [authRequired, setAuthRequired] = useState(false);
+  const [code, setCode] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("pair") ?? "");
+  useLayoutEffect(() => {
+    if (window.location.hash.startsWith("#pair="))
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    const lock = () => setAuthRequired(true);
+    window.addEventListener("videcy:auth-required", lock);
+    return () => window.removeEventListener("videcy:auth-required", lock);
+  }, []);
+  if (authRequired) return <PairingGate initialCode={code} onPaired={() => {
+    setCode("");
+    setAuthRequired(false);
+  }} />;
+  return <Workbench />;
+}
+
+const DRAWER_BREAKPOINT = 1024;
+function isCompactViewport() {
+  return window.innerWidth > 0 && window.innerWidth <= DRAWER_BREAKPOINT;
+}
+
+function Workbench() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
   const [theme, setTheme] = useState<ThemeMode>(loadTheme);
   const [dialog, setDialog] = useState<"settings" | "usage" | "remoteHosts" | ImageAttachment | null>(null);
@@ -340,7 +363,28 @@ export function App() {
   const refreshPending = useRef(false);
   const [approvals,setApprovals] = useState<KernelEventMap["tool:approval_requested"][]>([]);
   const generalVersions = useRef({recapAwayMinutes:0,recapOnReturn:0,language:0,translateTargetLanguage:0,autoResumeRateLimit:0,confirmSessionDelete: 0, theme: 0, fontSize: 0, density: 0, defaultBackendId: 0});
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(()=>window.innerWidth<760);
+  const [isDrawerViewport, setDrawerViewport] = useState(isCompactViewport);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(isCompactViewport);
+  const [rightPanel, setRightPanel] = useState<RightPanel>("none");
+  useLayoutEffect(() => {
+    const media = window.innerWidth > 0 && window.matchMedia?.(`(max-width: ${DRAWER_BREAKPOINT}px)`);
+    const resize = () => setDrawerViewport(isCompactViewport());
+    if (media) media.addEventListener?.("change", resize);
+    window.addEventListener("resize", resize);
+    return () => {
+      if (media) media.removeEventListener?.("change", resize);
+      window.removeEventListener("resize", resize);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (isDrawerViewport && rightPanel !== "none") setSidebarCollapsed(true);
+  }, [isDrawerViewport, rightPanel]);
+  useLayoutEffect(() => setSidebarCollapsed(isDrawerViewport), [isDrawerViewport]);
+  function closeDrawers() {
+    setEdit(null);
+    setRightPanel("none");
+    if (isDrawerViewport) setSidebarCollapsed(true);
+  }
   const [hostname,setHostname]=useState("");
   const [archivedCount,setArchivedCount]=useState(0);
   const navigation=useRef({ids:[] as string[],index:-1});
@@ -564,6 +608,7 @@ export function App() {
   }, [isDark, saveGeneral]);
 
   const toggleSidebar = useCallback(() => {
+    if (isCompactViewport()) setRightPanel("none");
     setSidebarCollapsed(prev => !prev);
   }, []);
 
@@ -864,6 +909,12 @@ export function App() {
   const activeHost = remoteHosts.find(h=>h.id===currentSession?.remoteHostId);
   const activeSession = currentSession?.remoteHostId && !currentSession.remoteCwd
     ? {...currentSession,remoteCwd:activeHost?.defaultCwd ?? "~"} : currentSession;
+  const missingPanelSession = !activeSession && rightPanel !== "none" && rightPanel !== "outline";
+  const rightPanelVisible = tab === "chat" && rightPanel !== "none" && !missingPanelSession;
+  const drawerOpen = isDrawerViewport && (!sidebarCollapsed || rightPanelVisible);
+  useLayoutEffect(() => {
+    if (missingPanelSession) setRightPanel("none");
+  }, [missingPanelSession]);
 
   const hostVersion = activeHost ? hostVersions[activeHost.id] ?? 0 : 0;
   const workspaceKey = activeSession && activeSession.id+":"+hostVersion+":"+workspace(activeSession,activeHost).key;
@@ -949,7 +1000,7 @@ export function App() {
     const controller = new AbortController();
     const {signal} = controller;
     async function lookup(id: string) {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/messages`, {signal});
+      const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}/messages`, {signal});
       if (!res.ok && res.status !== 404) throw new Error(await readApiError(res, "无法确认原会话"));
       const session = res.status === 404 ? null : (await res.json()).session;
       if (!signal.aborted) setParentLookup({id, session});
@@ -1188,7 +1239,8 @@ export function App() {
     document.addEventListener("visibilitychange", read);
     return () => document.removeEventListener("visibilitychange", read);
   }, [tab, loadedHistory, lastMessageId, activeSessionId, activeSession?.unread, activeSession?.updatedAt, reportError]);
-  const selectSession = useCallback((id: string | null) => {
+  const selectSession = useCallback((id: string | null, source: "user" | "sync" = "user") => {
+    if (source === "user" && isCompactViewport()) setSidebarCollapsed(true);
     if (id !== activeSessionIdRef.current) {
       setRecap(null);
       const h=navigation.current;
@@ -1196,7 +1248,6 @@ export function App() {
         h.ids.splice(++h.index,Infinity,id);
         setHistoryIndex(h.index);
       }
-      if(window.innerWidth<760)setSidebarCollapsed(true);
       ++chatErrorEpochRef.current;
       detachStream();
     }
@@ -1230,7 +1281,7 @@ export function App() {
       setSessionGroups(groups);
       setArchivedCount(archivedCount);
       if (!sessions.some(s => s.id === activeSessionIdRef.current)) {
-        selectSession(sessions[0]?.id ?? null);
+        selectSession(sessions[0]?.id ?? null, "sync");
       }
       return readOnly ? undefined : sessions;
     } catch (error) {
@@ -1360,7 +1411,15 @@ export function App() {
       setKernelLive(true);
       retrySync();
     };
-    es.onerror = () => setKernelLive(false);
+    const probe = new AbortController();
+    es.onerror = () => {
+      setKernelLive(false);
+      void api("/api/auth/status", { signal: probe.signal }).then(res => res.json()).then(status => {
+        if (!probe.signal.aborted && status.authenticated === false) requirePairing();
+      }).catch(error => {
+        if (!probe.signal.aborted) console.warn("无法检查配对状态", error);
+      });
+    };
     es.onmessage = (ev) => {
       const { event, payload } = JSON.parse(ev.data);
       if (event === "settings:updated") {
@@ -1405,7 +1464,7 @@ export function App() {
         if (payload.error && !payload.aborted) reportError(payload.error);
       }
     };
-    return () => es.close();
+    return () => { probe.abort(); es.close(); };
   }, [refreshMetadata, loadMessages, refreshRuns, reportError, retrySync, refreshSettings,refreshSessions]);
 
   useLayoutEffect(()=>{
@@ -1462,7 +1521,7 @@ export function App() {
       if ((patch.archived !== undefined && view !== archivedFilter) || (patch.favorite === false && favoriteOnly)) {
         const remaining = sessions.filter(s => s.id !== id);
         setSessions(remaining);
-        if (activeSessionIdRef.current === id) selectSession(remaining[0]?.id ?? null);
+        if (activeSessionIdRef.current === id) selectSession(remaining[0]?.id ?? null, "sync");
       } else {
         setSessions(previous => previous.map(s => s.id === session.id ? session : s).sort(compareSessions));
       }
@@ -1479,14 +1538,15 @@ export function App() {
   const patchSessionRef = useRef(patchSession);
   useLayoutEffect(() => { patchSessionRef.current = patchSession; }, [patchSession]);
 
+  function cancelEdit() {
+    setEdit(null);
+    setChatError(null);
+  }
+
   function editForm(disabled: boolean) {
     if (!edit) return null;
     const label = edit.field === "title" ? "会话标题" : "分组名称（留空清除）";
     const save = () => void patchSession(edit.id, {[edit.field]:edit.value});
-    const cancel = () => {
-      setEdit(null);
-      setChatError(null);
-    };
     return (
       <form className="session-edit" onClick={e => e.stopPropagation()}
         onSubmit={e => { e.preventDefault(); save(); }}>
@@ -1495,13 +1555,13 @@ export function App() {
           onChange={e => setEdit({...edit,value:e.target.value})}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode===229) return;
-            if (e.key === "Escape") cancel();
+            if (e.key === "Escape") cancelEdit();
             if (e.key === "Enter") { e.preventDefault(); save(); }
           }} />
         <button className="btn" type="button" disabled={disabled} onClick={save}>
           保存
         </button>
-        <button className="btn" type="button" disabled={sessionBusy} onClick={cancel}>取消编辑</button>
+        <button className="btn" type="button" disabled={sessionBusy} onClick={cancelEdit}>取消编辑</button>
       </form>
     );
   }
@@ -1512,6 +1572,7 @@ export function App() {
     const settingsReady = kernelLive && !settingsRequest.current && !refreshPending.current && !settingsLoadError;
     // The GET can finish before React commits its snapshot to the next render.
     if (settingsReady && confirmedGeneral.current.confirmSessionDelete === false) return void handleDeleteSession(id);
+    if (isCompactViewport()) setRightPanel("none");
     setSidebarCollapsed(false);
     setPendingDeleteId(id);
   }
@@ -1538,7 +1599,7 @@ export function App() {
       setHistoryIndex(history.index);
       ++sessionsReqIdRef.current;
       setSessions(remaining);
-      if (activeSessionId === id) selectSession(remaining[0]?.id ?? null);
+      if (activeSessionId === id) selectSession(remaining[0]?.id ?? null, "sync");
       try {
         localStorage.removeItem(stashKey(id));
       } catch (error) {
@@ -1999,7 +2060,7 @@ export function App() {
                 path: relPath,
                 maxBytes: String(maxBytes),
               });
-              const res = await fetch(workspace(activeSession,activeHost).base+"file?"+params,{signal});
+              const res = await authFetch(workspace(activeSession,activeHost).base+"file?"+params,{signal});
               signal?.throwIfAborted();
               if (speculative && (res.status === 404 || res.status === 400)) continue;
               if (!res.ok) throw Error(await readApiError(res, "无法读取 " + relPath));
@@ -2092,7 +2153,6 @@ export function App() {
     }
   };
 
-  const [rightPanel, setRightPanel] = useState<RightPanel>("none");
   const inspectorOpen = rightPanel === "inspector";
   const sideChatOpen = rightPanel === "sidechat";
   const artifactsOpen = typeof rightPanel === "object";
@@ -2264,9 +2324,13 @@ export function App() {
       if (settingsOpen && document.querySelector('[data-binding] [data-action="record"][aria-pressed="true"]')) return;
       if (e.isComposing || e.keyCode===229) return;
       if (e.key==="Escape" && !lightboxImage && !paletteOpen && !settingsOpen && !boardOpen &&
-          !mentionState && !promptPopoverState && !edit && rightPanel!=="none" &&
+          !mentionState && !promptPopoverState && (drawerOpen || rightPanelVisible) &&
           !document.querySelector(".composer-menu") && !(window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) {
-        setRightPanel("none");
+        const editor = edit && !sidebarCollapsed && document.querySelector(".session-edit-input");
+        if (editor && !editor.closest("[hidden]") && editor.checkVisibility?.({ visibilityProperty: true }) !== false) {
+          e.stopPropagation();
+          cancelEdit();
+        } else closeDrawers();
         return;
       }
       if (lightboxImage && e.key === "Escape") {
@@ -2610,7 +2674,7 @@ export function App() {
   }
 
   const searchMessages = useCallback(async (q: string, signal: AbortSignal): Promise<SessionSearchHit[]> => {
-    const res = await fetch(`/api/sessions/search?q=${encodeURIComponent(q)}&limit=20`, { signal });
+    const res = await authFetch(`/api/sessions/search?q=${encodeURIComponent(q)}&limit=20`, { signal });
     if (!res.ok) return [];
     const data = (await res.json()) as { hits?: SessionSearchHit[] };
     return Array.isArray(data.hits) ? data.hits : [];
@@ -2757,6 +2821,7 @@ export function App() {
 
   return (
     <div className={`layout${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+      {drawerOpen && <div className="drawer-backdrop" data-drawer-backdrop aria-hidden="true" onClick={closeDrawers} />}
       <Sidebar collapseTitle={shortcutTitle("折叠侧栏","toggleSidebar")} ui={ui} onWidth={sidebarWidth=>void saveNamespace("ui",{sidebarWidth}).catch(reportError)} sessions={sessions} activeId={activeSessionId} busy={sessionBusy} locked={rowBusy}
         runs={runsBySession} reading={reading} online={kernelLive} hostname={hostname}
         remoteHosts={remoteHosts} selectedRemoteHostId={selectedRemoteHostId} remoteCwdDraft={remoteCwdDraft}
@@ -3185,7 +3250,7 @@ export function App() {
                 composerDisabled={composerDisabled} onBringBack={bringBackSideChat} onClose={() => setRightPanel("none")} />
             </LazyPanelBoundary>
           )}
-          {inspectId && <InspectorPanel data={inspection?.context.sessionId === inspectId ? inspection : null}
+          {inspectId && <InspectorPanel onClose={isDrawerViewport ? closeDrawers : undefined} data={inspection?.context.sessionId === inspectId ? inspection : null}
             onRunAction={runAction} runningAction={runningAction}
             isRunning={isActiveRunning} compacting={!!compactingId} onCompact={() => void handleCompact()}
             compactNotice={compactNotice?.id === inspectId ? compactNotice.text : null}
