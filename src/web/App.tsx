@@ -62,6 +62,25 @@ const LazyBoardModal = createLazy(async () => ({ default: (await import("./Board
 const DRAFTS_STORAGE_KEY = "videcy:drafts";
 const PENDING_QUEUE_KEY = "videcy:pending-queue";
 const stashKey = (id: string) => `videcy:stash:${id}`;
+type DraftSelection = { workspaceKey: string; paths: Set<string> };
+type DraftSnapshot = { text: string; selection?: DraftSelection };
+
+// Keep plain-text stashes compatible and swap text and selections in one storage write.
+const stashPrefix = "\0videcy:stash:1\0";
+function encodeStash(text: string, selection?: DraftSelection) {
+  if (!selection && !text.startsWith(stashPrefix)) return text;
+  return stashPrefix + JSON.stringify({ text, workspaceKey: selection?.workspaceKey, paths: selection ? [...selection.paths] : [] });
+}
+
+function readStash(key: string): DraftSnapshot {
+  const raw = localStorage.getItem(key) ?? "";
+  if (!raw.startsWith(stashPrefix)) return { text: raw };
+  const { text, workspaceKey, paths } = JSON.parse(raw.slice(stashPrefix.length));
+  if (typeof text !== "string" || !Array.isArray(paths) || !paths.every(path => typeof path === "string") ||
+      (paths.length && typeof workspaceKey !== "string")) throw new Error("暂存草稿格式无效");
+  return { text, selection: paths.length ? { workspaceKey, paths: new Set(paths) } : undefined };
+}
+
 const THEME_STORAGE_KEY = "videcy:theme";
 
 function loadTheme(): ThemeMode {
@@ -160,8 +179,14 @@ function escapeXmlAttr(value: string): string {
 
 const WORKSPACE_FILES_CACHE_TTL_MS = 30_000;
 const MAX_MENTION_FILES = 5;
+const MAX_SPECULATIVE_READS = 10;
 const MAX_SINGLE_MENTION_BYTES = 32_768;
 const MAX_TOTAL_MENTION_BYTES = 65_536;
+
+const mentionPunctuation = /[,.;:!?)\]]+$/;
+function fileMention(path: string) {
+  return "@" + (/[\s@"]/.test(path) || mentionPunctuation.test(path) ? JSON.stringify(path) : path) + " ";
+}
 
 const defaultFilters = {searchQuery:"", archivedFilter:"active" as "active" | "archived", groupFilter:"", favoriteOnly:false};
 function workspace(session:SessionRecord,host:RemoteHostRecord | undefined) {
@@ -364,7 +389,8 @@ export function App() {
   const [drafts, setDrafts] = useState(loadDrafts);
   const [stashedPrompt, setStashedPrompt] = useState("");
   const prompt = activeSessionId ? (drafts[activeSessionId] ?? "") : "";
-  useLayoutEffect(() => { saveDrafts(drafts); }, [drafts]);
+  const draftsRef = useRef(drafts);
+  useLayoutEffect(() => { draftsRef.current = drafts; saveDrafts(drafts); }, [drafts]);
   const [systemDark,setSystemDark] = useState(false);
   useLayoutEffect(()=>{
     if (theme !== "system") return;
@@ -534,7 +560,13 @@ export function App() {
     setSidebarCollapsed(prev => !prev);
   }, []);
 
-  function updateDraft(id: string, text: string) {
+  function updateDraft(id: string, text: string, selectedPath?: string) {
+    if (!text) explicitMentionsRef.current.delete(id);
+    if (selectedPath && workspaceKey) {
+      const selection = explicitMentionsRef.current.get(id);
+      if (selection?.workspaceKey === workspaceKey) selection.paths.add(selectedPath);
+      else explicitMentionsRef.current.set(id, { workspaceKey, paths: new Set([selectedPath]) });
+    }
     setPromptPopoverState(null);
     setDrafts(previous => {
       const next = { ...previous };
@@ -600,12 +632,17 @@ export function App() {
     else el.scrollTop=el.scrollHeight;
   }
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const workspaceFilesCacheRef = useRef<Map<string, { files: string[]; fetchedAt: number }>>(new Map());
+  // A pending request owns its cache slot until a newer read, delete or clear replaces it.
+  const workspaceFilesCacheRef = useRef<Map<string, symbol | { files: string[]; truncated: boolean; fetchedAt: number }>>(new Map());
   const mentionLoadReqRef = useRef(0);
+  const mentionLoadAbortRef = useRef<AbortController | null>(null);
+  const explicitMentionsRef = useRef(new Map<string, DraftSelection>());
   const [mentionState, setMentionState] = useState<{ start: number; end: number; query: string } | null>(null);
   const [promptPopoverState, setPromptPopoverState] = useState<{ start: number; end: number; query: string } | null>(null);
   const [promptPopoverIndex, setPromptPopoverIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionError, setMentionError] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
 
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>({});
@@ -865,7 +902,7 @@ export function App() {
     function syncStash(event?: StorageEvent) {
       if (event && event.key !== key && event.key !== null) return;
       try {
-        setStashedPrompt(localStorage.getItem(key) ?? "");
+        setStashedPrompt(readStash(key).text);
       } catch (error) {
         setStashedPrompt("");
         reportError(error);
@@ -880,22 +917,24 @@ export function App() {
     if (stashDisabled) return;
     const currentDraft = drafts[id] ?? "";
     const key = stashKey(id);
-    let currentStash = "";
+    let stash: DraftSnapshot | undefined;
     try {
-      currentStash = localStorage.getItem(key) ?? "";
-      if (currentStash && !saveDrafts({ ...drafts, [id]: currentStash }, DRAFTS_STORAGE_KEY, reportError)) return;
-      if (currentDraft) localStorage.setItem(key, currentDraft);
-      else if (currentStash) localStorage.removeItem(key);
+      stash = readStash(key);
+      if (stash.text && !saveDrafts({ ...drafts, [id]: stash.text }, DRAFTS_STORAGE_KEY, reportError)) return;
+      if (currentDraft) localStorage.setItem(key, encodeStash(currentDraft, explicitMentionsRef.current.get(id)));
+      else if (stash.text) localStorage.removeItem(key);
       else return;
     } catch (error) {
       // Restore the previous persisted input if the second storage operation failed.
-      if (currentStash) saveDrafts(drafts, DRAFTS_STORAGE_KEY, reportError);
+      if (stash?.text) saveDrafts(drafts, DRAFTS_STORAGE_KEY, reportError);
       reportError(error);
       return;
     }
-    updateDraft(id, currentStash);
+    if (stash.selection?.workspaceKey === workspaceKey) explicitMentionsRef.current.set(id, stash.selection);
+    else explicitMentionsRef.current.delete(id);
+    updateDraft(id, stash.text);
     setStashedPrompt(currentDraft);
-  }, [drafts, reportError, stashDisabled]);
+  }, [drafts, reportError, stashDisabled, workspaceKey]);
 
   useEffect(() => {
     setParentLookup(undefined);
@@ -1520,8 +1559,15 @@ export function App() {
     openParent();
   };
 
+  const restoreDraft = useCallback((id: string, { text, selection }: DraftSnapshot, queued = false) => {
+    const current = draftsRef.current[id];
+    if (selection && !explicitMentionsRef.current.has(id) && (queued ? current === text : !current))
+      explicitMentionsRef.current.set(id, selection);
+    if (!queued) setDrafts(prev => prev[id] ? prev : { ...prev, [id]: text });
+  }, []);
+
   const attachStream = useCallback(async (
-    sessionId: string, expectedRunId?: string, submitted?: Response, sentDraft?: string,
+    sessionId: string, expectedRunId?: string, submitted?: Response, sentDraft?: DraftSnapshot,
   ) => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -1628,9 +1674,7 @@ export function App() {
       if (signal.aborted) return;
       if (!submitted && expectedRunId) setFailedReplay({ runId: expectedRunId, message: errorText(error) });
       else reportError(error);
-      if (sentDraft !== undefined) {
-        setDrafts(prev => prev[sessionId] ? prev : { ...prev, [sessionId]: sentDraft });
-      }
+      if (sentDraft) restoreDraft(sessionId, sentDraft);
     } finally {
       if (!signal.aborted) {
         await refreshRuns();
@@ -1642,7 +1686,7 @@ export function App() {
         }
       }
     }
-  }, [loadMessages, refreshRuns, refreshSessions, reportError, detachStream]);
+  }, [loadMessages, refreshRuns, refreshSessions, reportError, detachStream, restoreDraft]);
 
   useEffect(() => {
     if (!activeSessionId || !activeRun || sending.has(activeSessionId) || reading || streamRef.current ||
@@ -1650,20 +1694,29 @@ export function App() {
     void attachStream(activeSessionId, activeRun.runId);
   }, [activeSessionId, activeRun, reading, sending, isLoadingMessages, messagesFailed, failedReplay, attachStream]);
 
-  const loadWorkspaceFiles = useCallback(async (session: SessionRecord,signal?:AbortSignal): Promise<string[]> => {
+  const loadWorkspaceFiles = useCallback(async (session: SessionRecord,signal?:AbortSignal): Promise<{ files: string[]; truncated: boolean }> => {
     const {key,base,query}=workspace(session,activeHost);
     const cached = workspaceFilesCacheRef.current.get(key);
-    if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) return cached.files;
+    if (cached && typeof cached !== "symbol" && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) return cached;
+    const version = Symbol(key);
+    workspaceFilesCacheRef.current.set(key, version);
     const params = new URLSearchParams({ ...query, maxDepth: "6", maxEntries: "500" });
     const res = await api(base+"tree?"+params,{signal});
-    const data = (await res.json()) as { entries?: ArtifactTreeEntry[] };
+    const data = (await res.json()) as { entries?: ArtifactTreeEntry[]; truncated: boolean };
     const flat = flattenTreeFiles(Array.isArray(data.entries) ? data.entries : []);
     signal?.throwIfAborted();
-    workspaceFilesCacheRef.current.set(key, { files: flat, fetchedAt: Date.now() });
-    return flat;
+    const result = { files: flat, truncated: Boolean(data.truncated) };
+    if (workspaceFilesCacheRef.current.get(key) === version)
+      workspaceFilesCacheRef.current.set(key, { ...result, fetchedAt: Date.now() });
+    return result;
   }, [activeHost]);
 
   const syncMentionState = useCallback((value: string, caret: number | null) => {
+    const reqId = ++mentionLoadReqRef.current;
+    mentionLoadAbortRef.current?.abort();
+    mentionLoadAbortRef.current = null;
+    setMentionError(null);
+    setMentionLoading(false);
     if (!activeSession || caret === null) {
       setMentionState(null);
       return;
@@ -1679,30 +1732,45 @@ export function App() {
     setMentionState({ start, end: caret, query });
     setMentionIndex(0);
     const cached = workspaceFilesCacheRef.current.get(workspace(activeSession,activeHost).key);
-    if (cached && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) {
+    if (cached && typeof cached !== "symbol" && Date.now() - cached.fetchedAt < WORKSPACE_FILES_CACHE_TTL_MS) {
       setMentionFiles(cached.files);
       return;
     }
-    const reqId = ++mentionLoadReqRef.current;
-    void loadWorkspaceFiles(activeSession,remoteReads.current?.signal)
-      .then((files) => {
+    setMentionFiles([]);
+    setMentionLoading(Boolean(activeSession.remoteHostId));
+    const controller = new AbortController();
+    mentionLoadAbortRef.current = controller;
+    const { signal } = controller;
+    void loadWorkspaceFiles(activeSession, signal)
+      .then(({ files }) => {
         if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles(files);
       })
-      .catch(() => {
-        // Keep composer usable if workspace-artifacts plugin is disabled while typing '@'
-        if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionFiles([]);
+      .catch((error) => {
+        // Local autocomplete is optional when workspace-artifacts is disabled.
+        if (activeSession.remoteHostId && !signal.aborted && mountedRef.current && reqId === mentionLoadReqRef.current)
+          setMentionError(errorText(error));
+      })
+      .finally(() => {
+        if (mountedRef.current && reqId === mentionLoadReqRef.current) setMentionLoading(false);
       });
   }, [activeSession, activeHost, loadWorkspaceFiles]);
 
   useLayoutEffect(() => {
     const controller = activeSession?.remoteHostId ? new AbortController() : null;
     remoteReads.current = controller;
+    if (activeSession && explicitMentionsRef.current.get(activeSession.id)?.workspaceKey !== workspaceKey)
+      explicitMentionsRef.current.delete(activeSession.id);
     ++mentionLoadReqRef.current;
+    setMentionLoading(false);
+    setMentionError(null);
     setMentionFiles([]);
     setMentionState(null);
     setMentionIndex(0);
     setPromptPopoverState(null);
-    return () => controller?.abort();
+    return () => {
+      mentionLoadAbortRef.current?.abort();
+      controller?.abort();
+    };
   }, [workspaceKey]);
 
   const promptMatches = promptPopoverState && settings
@@ -1747,9 +1815,9 @@ export function App() {
   const applyMentionSelection = useCallback((relPath: string) => {
     if (!activeSession || !mentionState) return;
     const currentText = drafts[activeSession.id] ?? "";
-    const replacement = `@${relPath} `;
+    const replacement = fileMention(relPath);
     const nextText = currentText.slice(0, mentionState.start) + replacement + currentText.slice(mentionState.end);
-    updateDraft(activeSession.id, nextText);
+    updateDraft(activeSession.id, nextText, relPath);
     setMentionState(null);
     setMentionIndex(0);
     const nextCaret = mentionState.start + replacement.length;
@@ -1760,14 +1828,14 @@ export function App() {
         if (typeof el.setSelectionRange === "function") el.setSelectionRange(nextCaret, nextCaret);
       }
     }, 0);
-  }, [activeSession, mentionState, drafts]);
+  }, [activeSession, mentionState, drafts, workspaceKey]);
 
   const handleInsertFileMention = useCallback((relPath: string) => {
     if (!activeSession) return;
     const currentText = drafts[activeSession.id] ?? "";
     const sep = currentText.length > 0 && !/\s$/.test(currentText) ? " " : "";
-    const nextText = `${currentText}${sep}@${relPath} `;
-    updateDraft(activeSession.id, nextText);
+    const nextText = currentText + sep + fileMention(relPath);
+    updateDraft(activeSession.id, nextText, relPath);
     setMentionState(null);
     setTimeout(() => {
       const el = composerRef.current;
@@ -1776,7 +1844,7 @@ export function App() {
         if (typeof el.setSelectionRange === "function") el.setSelectionRange(nextText.length, nextText.length);
       }
     }, 0);
-  }, [activeSession, drafts]);
+  }, [activeSession, drafts, workspaceKey]);
 
   const bringBackSideChat = (turn: SideChatTurn) => {
     if (!activeSession || composerDisabled) return;
@@ -1844,6 +1912,13 @@ export function App() {
     const submittingDraft = overridePrompt === undefined && !isActiveRunning;
     // Persist the cleared composer even if this view unmounts before the POST headers arrive.
     const queueingDraft = overridePrompt === undefined && isActiveRunning;
+    // Detach before the first await so new selections belong to the next draft.
+    const selection = overridePrompt === undefined ? explicitMentionsRef.current.get(id) : undefined;
+    if (selection) explicitMentionsRef.current.delete(id);
+    const sentDraft = overridePrompt === undefined
+      ? { text: prompt, selection: selection?.workspaceKey === workspaceKey ? selection : undefined }
+      : undefined;
+    const explicitMentions = sentDraft?.selection?.paths ?? new Set<string>();
     if (attachments && !options?.repeat) setPendingAttachments(prev => ({...prev,[id]:[]}));
     if (submittingDraft) updateDraft(id, "");
     if (queueingDraft) saveDrafts({ ...loadDrafts(PENDING_QUEUE_KEY), [id]: prompt }, PENDING_QUEUE_KEY);
@@ -1851,13 +1926,18 @@ export function App() {
     try {
       let finalPrompt = text;
       const mentionCandidates = Array.from(
-        new Set(Array.from(text.matchAll(/(?:^|\s)@([^\s@]+)/g), (m) => m[1]!)),
+        text.matchAll(/(?:^|\s)@("(?:\\["\\]|[^"\\\x00-\x1f])*"|[^\s@"]+)/g),
+        ([, token]) => {
+          const quoted = token.startsWith('"');
+          return { quoted, path: quoted ? JSON.parse(token) as string : token };
+        },
       );
       if (!options?.repeat && mentionCandidates.length > 0) {
         const signal=remoteReads.current?.signal;
         let files: string[] = [];
+        let truncated = false;
         try {
-          files = await loadWorkspaceFiles(activeSession,signal);
+          ({ files, truncated } = await loadWorkspaceFiles(activeSession,signal));
           signal?.throwIfAborted();
         } catch (error) {
           if (activeSession.remoteHostId) throw error;
@@ -1865,23 +1945,25 @@ export function App() {
           files = [];
         }
         const fileSet = new Set(files);
-        const matchedPaths: string[] = [];
-        for (const candidate of mentionCandidates) {
-          if (fileSet.has(candidate)) {
-            matchedPaths.push(candidate);
-          } else {
-            const stripped = candidate.replace(/[,.;:!?)\]]+$/, "");
-            if (stripped && fileSet.has(stripped) && !matchedPaths.includes(stripped)) {
-              matchedPaths.push(stripped);
-            }
-          }
-          if (matchedPaths.length >= MAX_MENTION_FILES) break;
+        const matchedPaths: { relPath: string; speculative: boolean }[] = [];
+        let speculativeReads = 0;
+        for (const { path, quoted } of mentionCandidates) {
+          const exact = quoted || fileSet.has(path) || explicitMentions.has(path);
+          const relPath = exact ? path : path.replace(mentionPunctuation, "");
+          const listed = fileSet.has(relPath);
+          if (!listed && (!relPath || relPath.startsWith("/") || /[\x00-\x1f\x7f\\]/.test(relPath) ||
+              relPath.split("/").includes(".."))) continue;
+          const speculative = !listed && !explicitMentions.has(relPath);
+          if (speculative && (!truncated || relPath.includes("..") || !/\/|\.[^./]+$/.test(relPath))) continue;
+          if (matchedPaths.some(item => item.relPath === relPath)) continue;
+          if (speculative && ++speculativeReads > MAX_SPECULATIVE_READS) continue;
+          matchedPaths.push({ relPath, speculative });
         }
         if (matchedPaths.length > 0) {
           const blocks: string[] = [];
           let remainingBytes = MAX_TOTAL_MENTION_BYTES;
-          for (const relPath of matchedPaths) {
-            if (remainingBytes < 1024) break;
+          for (const { relPath, speculative } of matchedPaths) {
+            if (blocks.length >= MAX_MENTION_FILES || remainingBytes < 1024) break;
             const maxBytes = Math.min(MAX_SINGLE_MENTION_BYTES, remainingBytes);
             try {
               const params = new URLSearchParams({
@@ -1889,7 +1971,10 @@ export function App() {
                 path: relPath,
                 maxBytes: String(maxBytes),
               });
-              const res = await api(workspace(activeSession,activeHost).base+"file?"+params,{signal});
+              const res = await fetch(workspace(activeSession,activeHost).base+"file?"+params,{signal});
+              signal?.throwIfAborted();
+              if (speculative && (res.status === 404 || res.status === 400)) continue;
+              if (!res.ok) throw Error(await readApiError(res, "无法读取 " + relPath));
               const data = (await res.json()) as {
                 path: string;
                 size: number;
@@ -1907,7 +1992,7 @@ export function App() {
                 blocks.push(`<file path="${safePath}"${truncAttr}>\n${data.content}\n</file>`);
               }
             } catch (error) {
-              if (activeSession.remoteHostId) throw error;
+              if (activeSession.remoteHostId || speculative) throw error;
               // File removed or plugin disabled mid-flight: skip this mention without blocking send.
             }
           }
@@ -1929,7 +2014,7 @@ export function App() {
         await refreshRuns();
       } else if (activeSessionIdRef.current === id) {
         detachStream();
-        void attachStream(id, undefined, response, overridePrompt === undefined ? prompt : undefined);
+        void attachStream(id, undefined, response, sentDraft);
       } else {
         await response.body?.cancel();
         if (mountedRef.current) void refreshRuns();
@@ -1937,7 +2022,7 @@ export function App() {
     } catch (error) {
       if (attachments && !options?.repeat) setPendingAttachments(prev => ({...prev,[id]:attachments}));
       if (queueingDraft) settleQueuedDraft(id, prompt, false);
-      if (submittingDraft) setDrafts(prev => prev[id] ? prev : { ...prev, [id]: prompt });
+      if (sentDraft) restoreDraft(id, sentDraft, queueingDraft);
       if (activeSessionIdRef.current === id) reportError(error);
     } finally {
       setSending(previous => {
@@ -2607,7 +2692,7 @@ export function App() {
         </>}/>
       <div className="workbench">
         <main className="main">
-        <TopBar remoteHostName={activeHost?.name} features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
+        <TopBar remoteHostName={activeHost?.name} remoteHostStatus={activeHost?.status} features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
           toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
           patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
           extras={<>
@@ -2800,8 +2885,10 @@ export function App() {
                   ))}
                 </div>
               )}
-              {mentionState && mentionMatches.length > 0 && (
+              {mentionState && (mentionMatches.length > 0 || mentionLoading || mentionError) && (
                 <div className="mention-popover" role="listbox" aria-label="工作区文件补全">
+                  {mentionLoading && <div className="mention-status" role="status">正在通过 SSH 读取文件列表…</div>}
+                  {mentionError && <div className="mention-status" role="alert">SSH 读取失败 · {mentionError}</div>}
                   {mentionMatches.map((filePath, idx) => (
                     <button
                       key={filePath}
@@ -2930,6 +3017,12 @@ export function App() {
                         return true;
                       }
                     }
+                    if (mentionState && (mentionMatches.length || mentionLoading || mentionError) && e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      syncMentionState(prompt, null);
+                      return true;
+                    }
                     if (mentionState && mentionMatches.length > 0) {
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
@@ -2944,12 +3037,6 @@ export function App() {
                       if (e.key === "Enter" || e.key === "Tab") {
                         e.preventDefault();
                         applyMentionSelection(mentionMatches[mentionIndex] ?? mentionMatches[0]!);
-                        return true;
-                      }
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setMentionState(null);
                         return true;
                       }
                     }
@@ -2991,12 +3078,15 @@ export function App() {
                 onRequestConsumed={()=>setPanelRequest(current=>current===panelRequest?undefined:current)}
                 ui={ui} activeTab={rightPanel.tab} onTabChange={tab=>setRightPanel({kind:"artifacts",tab})}
                 key={workspaceKey}
-                remoteHostId={activeSession.remoteHostId} remoteCwd={activeSession.remoteCwd} remoteHostName={activeHost?.name}
+                remoteHostId={activeSession.remoteHostId} remoteCwd={activeSession.remoteCwd} remoteHostName={activeHost?.name} remoteHostStatus={activeHost?.status}
                 sessionId={activeSession.id}
                 cwd={activeSession.cwd}
                 pluginVersion={pluginVersion}
                 onMentionFile={handleInsertFileMention}
-                onRefresh={() => workspaceFilesCacheRef.current.delete(workspace(activeSession,activeHost).key)}
+                onRefresh={() => {
+                  workspaceFilesCacheRef.current.delete(workspace(activeSession,activeHost).key);
+                  syncMentionState(prompt, mentionState?.end ?? null);
+                }}
                 onClose={() => setRightPanel("none")}
               />
             </LazyPanelBoundary>

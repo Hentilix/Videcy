@@ -172,6 +172,10 @@ function parseTree(output: string, limit: number, truncated: boolean) {
   const rows = output.split("\0").slice(0, -1);
   let totalFiles = 0;
   for (const row of rows.slice(0, limit)) {
+    if (!row) {
+      truncated = true;
+      break;
+    }
     const path = row.slice(row.indexOf(" ") + 1);
     const parent = children.get(posix.dirname(path));
     if (!parent || !validateRemoteRelPath(path)) continue;
@@ -590,10 +594,14 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
       async function execute(
         host: RemoteHostRecord,
         script: string,
-        maxBytes: number,
-        timeoutMs = Number(timeout),
-        allowTruncate = false,
+        output: number | ((field: string) => boolean),
+        { signal, timeoutMs = Number(timeout), allowTruncate = false }: {
+          signal?: AbortSignal;
+          timeoutMs?: number;
+          allowTruncate?: boolean;
+        } = {},
       ) {
+        if (signal?.aborted) throw new RequestError(499, "SSH 请求已取消");
         if (disposed) throw new RequestError(503, "SSH 插件已卸载");
         const args = buildSshArgs(clean(inputOf(host)), script, Number(connect));
         const proc = spawnSsh(args);
@@ -604,6 +612,8 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           // The SSH parent can exit and close both pipes before its descendants.
           if (!force) killing ??= Bun.sleep(300).then(() => { terminateProcessTree(pid, true); });
         }
+        const abort = () => stop(true);
+        signal?.addEventListener("abort", abort, { once: true });
         let timedOut = false,
           overflow = false,
           truncated = false;
@@ -626,17 +636,42 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           }
           return Buffer.concat(chunks);
         }
+        // Search fields are NUL-delimited. Keep at most one field, including across UTF-8 splits.
+        async function readFields(stream: ReadableStream<Uint8Array>, consume: (field: string) => boolean) {
+          const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+          let pending = "";
+          for await (const chunk of stream) {
+            const parts = (pending + decoder.decode(chunk, { stream: true })).split("\0");
+            pending = parts.pop()!;
+            if (pending.length > 524288) {
+              overflow = true;
+              stop(true);
+              break;
+            }
+            for (const field of parts) {
+              if (!consume(field)) {
+                truncated = true;
+                stop(true);
+                return Buffer.alloc(0);
+              }
+            }
+          }
+          if (pending || decoder.decode()) overflow = true;
+          return Buffer.alloc(0);
+        }
         const done = Promise.all([
           proc.exited,
-          read(proc.stdout, maxBytes, true),
+          typeof output === "number" ? read(proc.stdout, output, true) : readFields(proc.stdout, output),
           read(proc.stderr, 8192, false),
         ]).finally(async () => {
           clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
           await killing;
           active.delete(pid);
         });
         active.set(pid, { hostId: host.id, done, stop });
         const [code, out, err] = await done;
+        if (signal?.aborted) throw new RequestError(499, "SSH 请求已取消");
         if (timedOut) throw new RequestError(504, "SSH 连接超时");
         if (disposed) throw new RequestError(503, "SSH 插件已卸载");
         if (overflow) throw new RequestError(502, "SSH 输出超限");
@@ -671,7 +706,7 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
       async function runProbe(host: RemoteHostRecord, ms: number): Promise<RemoteHostProbeResult> {
         const start = Date.now();
         try {
-          const { out } = await execute(host, probeScript(host.defaultCwd), 8192, ms);
+          const { out } = await execute(host, probeScript(host.defaultCwd), 8192, { timeoutMs: ms });
           const [os, arch, hostname, home, resolvedCwd, tools] = sanitize(out.toString()).split("\0");
           if (!os || !arch || !hostname || !/^[01]{4}$/.test(tools))
             throw new RequestError(502, "SSH 探测输出无效");
@@ -770,7 +805,17 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           ? json({ host: hosts.update(previous.id, input) })
           : json({ host: hosts.create(input) }, 201);
       }
-      async function workspace(route: string, q: URLSearchParams) {
+      function decodeWorkspaceText(bytes: Uint8Array, truncated: boolean) {
+        const text = new TextDecoder("utf-8").decode(bytes, { stream: truncated });
+        if (!truncated) return sanitize(text);
+        // Do not flush potential secret prefixes at the SSH byte limit.
+        let safe = "";
+        const filter = createSshSanitizer((chunk) => { safe += chunk; });
+        const redactor = createStreamRedactor(secrets?.getRedactionValues() ?? [], (_, chunk) => filter.write(chunk));
+        redactor.write("stdout", text);
+        return safe;
+      }
+      async function workspace(route: string, q: URLSearchParams, signal: AbortSignal) {
         const sid = q.get("sessionId"),
           hid = q.get("hostId");
         const session = sid === null ? null : runtime.getSession(sid);
@@ -790,17 +835,89 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           if (!integer(n, max) || n < min) return invalid("无效的 " + key);
           return n;
         }
+        const skip = ignored.map((name) => "-name " + posixQuote(name)).join(" -o ");
+        if (route === "/search") {
+          const raw = q.get("q") ?? "";
+          const query = raw.trim();
+          if (!query || query.length > 500 || /[\x00\r\n]/.test(raw)) return invalid("无效搜索词");
+          const max = limit("maxResults", 50, 1, 200);
+          const batch = `q=$VIDECY_QUERY lim=$1
+shift
+grep -I -F -i -q -e "$q" -- "$@" || { [ "$?" = 1 ] && exit 0; exit 46; }
+for f do
+  size=$(wc -c < "$f") || exit 46
+  if [ "$size" -gt 524288 ]; then
+    # Never emit a partial line from the byte boundary.
+    lines=$(head -c 524288 < "$f" | wc -l)
+    printf '\\0'
+  fi
+  head -c 524288 < "$f" | grep -I -F -i -n -m "$lim" -e "$q" |
+  while IFS= read -r row; do
+    ln=\${row%%:*}
+    text=\${row#*:}
+    if [ "$size" -gt 524288 ] && [ "$ln" -gt "$lines" ]; then break; fi
+    printf '%s\\0%s\\0%s\\0' "\${f#./}" "$ln" "$text"
+  done
+done`;
+          const cmd = `case "$REAL_ROOT/" in */.git/*) exit 43;; esac
+export VIDECY_QUERY=${posixQuote(query)}
+find . -mindepth 1 -maxdepth 12 -type d \\( ${skip} \\) -prune -o -type f ! -name .git -exec sh -c ${posixQuote(batch)} _ ${max + 1} {} +`;
+          const matches: { path: string; line: number; snippet: string }[] = [];
+          const fields: string[] = [];
+          let partialFile = false;
+          const result = await execute(host, root + cmd, (field) => {
+            if (!fields.length && !field) {
+              partialFile = true;
+              return true;
+            }
+            fields.push(field);
+            if (fields.length < 3) return true;
+            const [path, line, rawLine] = fields;
+            fields.length = 0;
+            if (!validateRemoteRelPath(path) || path.split("/").includes(".git")) return true;
+            if (matches.length === max) return false;
+            const text = runtime.redact(sanitize(rawLine));
+            const i = Math.max(0, text.toLowerCase().indexOf(query.toLowerCase()));
+            let start = Math.max(0, i - 80);
+            let end = Math.min(text.length, i + 160);
+            if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+            if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+            matches.push({ path, line: Number(line), snippet: text.slice(start, end) });
+            return true;
+          }, { signal });
+          return json({ matches, truncated: partialFile || result.truncated });
+        }
         if (route === "/tree") {
           const depth = limit("maxDepth", 4, 1, 8),
             count = limit("maxEntries", 300, 1, 1000);
-          const skip = ignored.map((name) => "-name " + posixQuote(name)).join(" -o ");
-          const cmd = `find . -mindepth 1 -maxdepth ${depth} -type d \\( ${skip} \\) -prune -o \\( -type d -o -type f \\) -printf '%y%s %P\\0'`;
+          const portable = `for f do
+  if [ -d "$f" ]; then kind=d0
+  elif [ -f "$f" ]; then
+    size=$(wc -c < "$f") || exit 46
+    kind=f$((size))
+  else continue
+  fi
+  printf '%s %s\\0' "$kind" "\${f#./}"
+done`;
+          // Keep mindepth at one so pruning also applies to ancestors of this level.
+          const cmd = `if find . -mindepth 0 -maxdepth 0 -printf '' >/dev/null 2>&1; then
+  set -- -printf '%y%s %P\\0'
+else
+  set -- -exec sh -c ${posixQuote(portable)} _ {} +
+fi
+d=1 pattern='./*'
+while [ "$d" -le ${depth + 1} ]; do
+  # One empty record per batch signals hidden children without reading their sizes.
+  if [ "$d" -gt ${depth} ]; then set -- -exec sh -c 'printf "\\0"' _ {} +; fi
+  find . -mindepth 1 -maxdepth "$d" -type d \\( ${skip} \\) -prune -o -path "$pattern" \\( -type d -o -type f \\) "$@" || exit 46
+  d=$((d+1))
+  pattern="$pattern/*"
+done`;
           const { out, truncated } = await execute(
             host,
             root + cmd,
             Math.min(2_000_000, (count + 1) * 4096),
-            undefined,
-            true,
+            { signal, allowTruncate: true },
           );
           return json({ cwd, ...parseTree(out.toString(), count, truncated) });
         }
@@ -813,7 +930,7 @@ export function createRemoteHostsPlugin(opts: Options = {}): VidecyPlugin {
           const cmd = `[ -f "$REAL_TARGET" ] || exit 45
 wc -c < "$REAL_TARGET" || exit 45
 head -c ${max} < "$REAL_TARGET"`;
-          const { out } = await execute(host, root + check + cmd, max + 32);
+          const { out } = await execute(host, root + check + cmd, max + 32, { signal });
           const split = out.indexOf(10),
             size = Number(out.subarray(0, split).toString().trim());
           if (split < 1 || !Number.isSafeInteger(size) || size < 0)
@@ -826,7 +943,7 @@ head -c ${max} < "$REAL_TARGET"`;
             size,
             isBinary,
             truncated: size > max,
-            content: isBinary ? "" : sanitize(bytes.toString()),
+            content: isBinary ? "" : decodeWorkspaceText(bytes, size > max),
           });
         }
         const git =
@@ -843,6 +960,7 @@ printf '%s\\0' "$current"
             host,
             git + "git for-each-ref --format='%(refname:lstrip=2)' refs/heads/",
             200000,
+            { signal },
           );
           const [current, branches = ""] = out.toString().split("\0");
           return json({ isGitRepo: out.length > 0, current, branches: branches.split("\n").filter(Boolean) });
@@ -854,8 +972,7 @@ printf '%s\\0' "$current"
 printf '%s\\0' "$prefix"
 git status --porcelain=v1 -z -uall -- .`,
           1_000_000,
-          undefined,
-          true,
+          { signal, allowTruncate: true },
         );
         if (!status.out.length)
           return json({
@@ -874,6 +991,23 @@ git status --porcelain=v1 -z -uall -- .`,
         const branch = status.out.toString("utf8", 0, branchEnd);
         const prefix = status.out.toString("utf8", branchEnd + 1, prefixEnd);
         const files = parsePorcelainStatus(status.out.toString("utf8", prefixEnd + 1), prefix);
+        // A pathspec hides the old side of a move into the workspace, leaving an index addition.
+        if (prefix && files.some(file => file.status[0] === "A")) {
+          const renames = await execute(
+            host,
+            root + "git diff --cached --no-relative --no-textconv --no-ext-diff --find-renames --diff-filter=R --name-status -z",
+            1_000_000,
+            { signal },
+          );
+          const fields = renames.out.toString().split("\0");
+          const additions = new Map(files.filter(file => file.status[0] === "A").map(file => [prefix + file.path, file]));
+          for (let i = 0; i + 2 < fields.length; i += 3) {
+            const file = additions.get(fields[i + 2]);
+            if (!file) continue;
+            file.status = "R" + file.status[1];
+            file.previousPath = relativeGitPath(fields[i + 1], prefix);
+          }
+        }
         const diff = `git diff --relative --no-textconv --no-ext-diff --no-color`;
         const filter = " -- " + posixQuote(path ?? ".");
         const cmd = `if git rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -885,15 +1019,14 @@ fi`;
           host,
           root + check + "export GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1\n" + cmd,
           MAX_DIFF_BYTES,
-          undefined,
-          true,
+          { signal, allowTruncate: true },
         );
         const changes = runtime.redactData({
           cwd,
           isGitRepo: true,
           branch: branch || null,
           files,
-          diff: sanitize(new TextDecoder().decode(result.out, { stream: result.truncated })),
+          diff: decodeWorkspaceText(result.out, result.truncated),
           truncated: result.truncated || status.truncated,
           filesTruncated: status.truncated,
         });
@@ -917,6 +1050,7 @@ fi`;
         ["GET", "/ssh-config"],
         ["POST", "/import-ssh-config"],
         ["POST", "/probe"],
+        ["GET", "/search"],
         ["GET", "/tree"],
         ["GET", "/file"],
         ["GET", "/changes"],
@@ -927,8 +1061,8 @@ fi`;
           path,
           async handler({ req, url }) {
             try {
-              if (["/tree", "/file", "/changes", "/branches"].includes(path))
-                return await workspace(path, url.searchParams);
+              if (["/tree", "/file", "/changes", "/branches", "/search"].includes(path))
+                return await workspace(path, url.searchParams, req.signal);
               let body: unknown = {};
               if (req.body) {
                 try {
@@ -975,6 +1109,10 @@ interface GitFileChange {
   unstaged: boolean;
   untracked: boolean;
 }
+function relativeGitPath(path: string, prefix: string) {
+  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
 export function parsePorcelainStatus(stdout: string, prefix = ""): GitFileChange[] {
   const files: GitFileChange[] = [];
   const fields = stdout.split("\0");
@@ -986,8 +1124,8 @@ export function parsePorcelainStatus(stdout: string, prefix = ""): GitFileChange
     const source = paired ? fields[++i] : undefined;
     const untracked = status === "??";
     files.push({
-      path: entry.slice(3 + prefix.length),
-      ...(status.includes("R") && { previousPath: source?.slice(prefix.length) }),
+      path: relativeGitPath(entry.slice(3), prefix),
+      ...(status.includes("R") && source && { previousPath: relativeGitPath(source, prefix) }),
       status,
       staged: !untracked && status[0] !== " ",
       unstaged: !untracked && status[1] !== " ",

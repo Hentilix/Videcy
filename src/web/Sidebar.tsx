@@ -250,9 +250,13 @@ export function Sidebar(p: Props) {
           <i className="remote-host-dot" data-status={host.status}/>{host.name}
         </button>)}
         {selectedHost && <>
-          <input aria-label="远程工作目录" value={p.remoteCwdDraft} onChange={e=>p.setRemoteCwd(e.target.value)}/>
-          <button disabled={p.busy} onClick={()=>{closeDevices();p.create()}}>在此主机新建会话</button>
+          <div className="menu-divider" role="separator" />
+          <label>远程工作目录
+            <input aria-label="远程工作目录" value={p.remoteCwdDraft} onChange={e=>p.setRemoteCwd(e.target.value)}/>
+          </label>
+          <button className="btn btn-primary device-create-btn" disabled={p.busy} onClick={()=>{closeDevices();p.create()}}>在此主机新建会话</button>
         </>}
+        <div className="menu-divider" role="separator" />
         <button onClick={()=>{closeDevices();p.manageHosts()}}>管理远程主机…</button>
         {p.widgets}
       </div>

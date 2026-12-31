@@ -2421,7 +2421,7 @@ try {
 }
 
 // Keep all Studio writes and lifecycle changes in an isolated, real app.
-import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 const pluginDir = await mkdtemp(resolve(tmpdir(), "videcy-studio-"));
 await Bun.write(resolve(pluginDir, "probe.ts"), `export default {
@@ -2852,6 +2852,8 @@ try {
 set -eu
 while [ "$1" != -- ]; do shift; done
 root="$(dirname "$0")"
+while [ -f "$root/hold-read" ]; do sleep 0.01; done
+if [ -f "$root/fail-read" ]; then echo "SSH unavailable" >&2; exit 255; fi
 export HOME="$root/$2" PATH="$root:$PATH"
 printf '%s\\n' "$3" > "$root/script-$$"
 exec /bin/sh "$root/script-$$"
@@ -2864,6 +2866,16 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
   await chmod(sshBin, 0o700);
   await mkdir(resolve(dir,"dev"));
   await mkdir(resolve(dir,"next"));
+  await mkdir(resolve(dir,"dev/deep"));
+  await Bun.write(resolve(dir,"dev/deep/hidden.txt"),"hidden-content");
+  assert.equal(Bun.spawnSync(["git","init","-q"], {cwd:resolve(dir,"dev")}).exitCode,0);
+  const fileReads: [string,number][] = [];
+  let focused: HTMLElement = document.body;
+  // Domino doesn't track focus.
+  const prototypes = ["button","input"].map(tag=>Object.getPrototypeOf(document.createElement(tag)));
+  for (const proto of prototypes) Object.defineProperty(proto,"focus",{
+    configurable:true, value(this:HTMLElement){ focused=this; },
+  });
   await Bun.write(resolve(dir, "dev/remote.txt"), "remote-only-content");
   await Bun.write(resolve(dir, "dev/late.txt"), "stale-host-content");
   await Bun.write(resolve(dir, "next/updated.txt"), "updated-host-content");
@@ -2877,6 +2889,13 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
   server.store.createSession({cwd:process.cwd(),backendId:"local:harness"});
   const local:string[]=[];
   const reads:AbortSignal[]=[];
+  let mentionTreeReads = 0;
+  const releaseDraftFile = Promise.withResolvers<void>();
+  let earlyEof: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let holdDraftFile = false;
+  let releaseTree = Promise.withResolvers<void>();
+  let heldTreeSignal: AbortSignal | undefined;
+  let holdTree = false, oldTreePending = false;
   const releaseFile=Promise.withResolvers<void>();
   let lateFile:AbortSignal | undefined;
   let failHostList=false;
@@ -2891,8 +2910,34 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     if(failHostList && url==="/api/ext/remote-hosts/hosts" && (init?.method??"GET")==="GET")
       return Response.json({error:"host list unavailable"},{status:503});
     if (url.startsWith("/api/ext/remote-hosts/tree?") && init?.signal) reads.push(init.signal);
+    if (url.startsWith("/api/ext/remote-hosts/tree?") && url.includes("maxDepth=6")) mentionTreeReads++;
     if(url.startsWith("/api/ext/workspace-"))local.push(url);
     const response=await server.fetch(new Request("http://localhost"+url,init));
+    if (earlyEof && url.startsWith("/api/sessions/") && url.endsWith("/run")) {
+      const gate = earlyEof;
+      const frames = (await response.text()).split("\n").filter(line=>line.startsWith("data:"));
+      const first = frames.find(line=>JSON.parse(line.slice(5)).type==="user_message");
+      assert.ok(first && frames.some(line=>JSON.parse(line.slice(5)).type==="done"));
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode(first+"\n\n"));
+          await gate.promise;
+          controller.close();
+        }
+      }), { status: response.status, headers: response.headers });
+    }
+    if (holdTree && url.startsWith("/api/ext/remote-hosts/tree?") && url.includes("maxDepth=6")) {
+      holdTree = false;
+      heldTreeSignal = init?.signal ?? undefined;
+      oldTreePending = true;
+      await releaseTree.promise;
+    }
+    if(url.startsWith("/api/ext/remote-hosts/file?"))
+      fileReads.push([new URL(url,"http://localhost").searchParams.get("path")!,response.status]);
+    if (holdDraftFile && url.startsWith("/api/ext/remote-hosts/file?") && url.includes("path=new.txt")) {
+      holdDraftFile = false;
+      await releaseDraftFile.promise;
+    }
     if(url.startsWith("/api/ext/remote-hosts/file?") && url.includes("path=late.txt")){
       assert.equal(response.status,200);
       lateFile=init?.signal ?? undefined;
@@ -2912,24 +2957,308 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     assert.ok(get(".breadcrumb").textContent?.includes(host.name));
     get(".artifacts-toggle").click();
     await wait(()=>document.querySelector('.artifact-file-btn[data-file-path="remote.txt"]'),"remote file tree");
-    assert.equal(document.querySelector('[data-action="search-in-project"]'),null);
+    const fill=(selector:string,value:string)=>{
+      const field=get<HTMLInputElement>(selector);
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value")!.set!.call(field,value);
+      field.dispatchEvent(new window.Event("input",{bubbles:true}));
+    };
+    const search = '[data-action="search-in-project"]';
+    get(search);
+    get('.breadcrumb .remote-host-dot[data-status="unknown"]');
+    get('.artifact-remote-bar .remote-host-dot[data-status="unknown"]');
+    assert.ok(get('.artifact-remote-bar').textContent?.includes(host.name));
+    assert.equal(get('#device-info button[aria-pressed="true"]').textContent?.trim(), host.name);
+    assert.equal(all("#device-info .menu-divider").length, 2);
+    const key = (el: Element, key: string, mods = {}) =>
+      el.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...mods }));
+    const tab = (name: string) => get('[data-artifact-tab="'+name+'"]');
+    for (const [from, arrow, to] of [
+      ["files","ArrowRight","changes"], ["changes","ArrowLeft","files"],
+      ["files","End","preview"], ["preview","Home","files"],
+    ]) {
+      key(tab(from), arrow);
+      await wait(()=>tab(to).getAttribute("aria-selected")==="true" && focused===tab(to), "tab "+arrow);
+    }
+    await wait(()=>document.querySelector(".artifact-tree-dir"), "remote directory");
+    const folder = get(".artifact-tree-dir");
+    key(folder, "ArrowRight");
+    await wait(()=>folder.getAttribute("aria-expanded")==="true", "expand directory");
+    key(folder, "ArrowDown");
+    assert.ok(focused === get('[data-file-path="deep/hidden.txt"]'));
+    key(focused, "ArrowUp");
+    assert.ok(focused === folder);
+    key(folder, "ArrowLeft");
+    await wait(()=>folder.getAttribute("aria-expanded")==="false", "collapse directory");
+    const filter = '[data-action="find-file"]';
+    fill(filter, "hidden");
+    await wait(()=>folder.getAttribute("aria-expanded")==="true", "filter reveals matching child");
+    key(folder, "ArrowLeft");
+    await wait(()=>folder.getAttribute("aria-expanded")==="false" && !document.querySelector('[data-file-path="deep/hidden.txt"]'), "collapse filtered directory");
+    key(folder, "ArrowRight");
+    await wait(()=>folder.getAttribute("aria-expanded")==="true" && document.querySelector('[data-file-path="deep/hidden.txt"]'), "reopen filtered directory");
+    fill(filter, "");
+    await wait(()=>folder.getAttribute("aria-expanded")==="false", "restore unfiltered collapse state");
+    tab("changes").click();
+    await wait(()=>all(".artifact-change-row").length===3, "remote untracked changes");
+    const changes = all(".artifact-change-row .artifact-file-btn");
+    key(changes[0], "ArrowDown");
+    assert.ok(focused===changes[1]);
+    key(changes[1], "ArrowUp");
+    assert.ok(focused===changes[0]);
+    get('.artifact-change-row [data-action="open-change-file"]').click();
+    await wait(()=>document.querySelector(".artifact-preview")?.textContent?.includes("hidden-content"),"untracked file preview");
+    key(document.body, "P", {ctrlKey:true, altKey:true});
+    await wait(()=>focused===get(search),"remote search shortcut");
+    await Bun.write(resolve(dir, "fail-read"), "");
+    fill(search, "REMOTE-only");
+    await wait(()=>document.querySelector(".artifact-error button"),"SSH search error");
+    await rm(resolve(dir, "fail-read"));
+    get(".artifact-error button").click();
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes("remote.txt:1"),"remote search retry");
+    assert.ok(get(".artifact-search-hit").textContent?.includes("remote-only-content"));
+    get(".artifact-search-hit .artifact-file-btn").click();
+    await wait(()=>document.querySelector(".artifact-preview")?.textContent?.includes("remote-only-content"),"remote hit preview");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value==="@remote.txt ","mention search result");
+    fill(search, "missing-content");
+    await wait(()=>document.querySelector(".artifact-search-hit")===null && get(".artifact-panel").textContent?.includes("没有匹配结果"),"empty search");
+    fill(search, "");
+    await Bun.write(resolve(dir,"hold-read"), "");
+    await type("@rem");
+    await wait(()=>document.querySelector(".mention-status")?.textContent?.includes("SSH"),"loading SSH tree");
+    key(area(),"Escape");
+    await wait(()=>!document.querySelector(".mention-popover"),"dismiss loading");
+    await Bun.write(resolve(dir,"fail-read"), "");
+    await rm(resolve(dir,"hold-read"));
+    await type("@remo");
+    await wait(()=>document.querySelector(".mention-status")?.textContent?.includes("502"),"SSH mention error");
+    key(area(),"Escape");
+    await wait(()=>!document.querySelector(".mention-popover"),"dismiss error");
+    await rm(resolve(dir,"fail-read"));
+    const refreshFiles = () => get('.artifact-panel [title="刷新工作区"]').click();
+    holdTree = true;
+    await type("@old");
+    await wait(()=>oldTreePending,"old autocomplete response in flight");
+    await Bun.write(resolve(dir,"dev/new.txt"),"new-cache-content");
+    refreshFiles();
+    await type("@new");
+    await wait(()=>document.querySelector('[data-mention-path="new.txt"]'),"new autocomplete response");
+    const afterRefresh = reads.length;
+    releaseTree.resolve();
+    await Bun.sleep(30);
+    await send("read @new.txt");
+    assert.equal(reads.length, afterRefresh, "send uses the refreshed tree cache");
+    assert.ok(runs.at(-1)?.prompt.includes("new-cache-content"), "old tree cannot replace the newer cache");
+
+    const deepPath = "a/b/c/d/e/f/deep.txt";
+    await mkdir(resolve(dir,"dev/a/b/c/d/e/f"),{recursive:true});
+    const newPath = "a/b/c/d/e/f/new @file.txt";
+    await Bun.write(resolve(dir,"dev",newPath),"created-after-cache");
+    fill(search,"created-after-cache");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(newPath),"new file beyond cached tree");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value===`@"${newPath}" `,"insert new quoted path");
+    await send(area().value.trim());
+    assert.equal(reads.length, afterRefresh, "no tree refresh needed to send a selected search hit");
+    assert.ok(fileReads.some(([path,status])=>path===newPath && status===200));
+    assert.ok(runs.at(-1)?.prompt.includes(`<referenced_files>\n<file path="${newPath}">\ncreated-after-cache\n</file>`));
+
+    const cachedReads = mentionTreeReads;
+    const note = "a/b/c/d/e/f/notes(1)";
+    await Bun.write(resolve(dir,"dev",note),"pending-draft-note");
+    await Bun.write(resolve(dir,"dev",note.slice(0,-1)),"wrong-draft-note");
+    const previousReplies = all(".msg-assistant").length;
+    holdDraftFile = true;
+    await type("first @new.txt");
+    get(".composer .btn-primary").click();
+    await wait(()=>!holdDraftFile && !area().value,"first draft waiting for file");
+    fill(search,"pending-draft-note");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(note+":1"),"next draft hit");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value===`@"${note}" `,"insert while first draft is sending");
+    releaseDraftFile.resolve();
+    await wait(()=>all(".msg-assistant").length===previousReplies+1 && !document.querySelector(".msg-streaming"),"first draft done");
+    assert.ok(runs.at(-1)?.prompt.includes("new-cache-content"));
+    assert.equal(area().value,`@"${note}" `);
+    const beforeSecond = fileReads.length;
+    await send(area().value.trim());
+    assert.deepEqual(fileReads.slice(beforeSecond),[[note,200]],"first send must not consume next draft's selection");
+    assert.ok(runs.at(-1)?.prompt.includes(`<referenced_files>\n<file path="${note}">\npending-draft-note\n</file>`));
+
+    fill(search,"created-after-cache");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(newPath),"select for restored draft");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value===`@"${newPath}" `,"draft before session switch");
+    buttons("在此主机新建会话")[0].click();
+    await wait(()=>!row(session.id).classList.contains("active") && !area().disabled && !area().value,"switch to another session");
+    const beforeOther = fileReads.length;
+    await send(`read @"${newPath}"`);
+    assert.equal(fileReads.length,beforeOther,"the other session does not inherit the selected path");
+    assert.equal(runs.at(-1)?.prompt,`read @"${newPath}"`);
+    row(session.id).click();
+    await wait(()=>row(session.id).classList.contains("active") && !area().disabled && area().value===`@"${newPath}" `,"restore draft");
+    const beforeRestored = fileReads.length;
+    await send(area().value.trim());
+    assert.equal(mentionTreeReads,cachedReads,"both drafts use the original complete tree cache");
+    assert.deepEqual(fileReads.slice(beforeRestored),[[newPath,200]],"restored draft keeps its explicit selection");
+    assert.ok(runs.at(-1)?.prompt.includes(`<referenced_files>\n<file path="${newPath}">\ncreated-after-cache\n</file>`));
+    fill(search,"pending-draft-note");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(note+":1"),"select for retry");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value===`@"${note}" `,"draft before failed read");
+    await rm(resolve(dir,"dev",note));
+    get(".composer .btn-primary").click();
+    await expectError("404");
+    assert.equal(area().value,`@"${note}" `);
+    await Bun.write(resolve(dir,"dev",note),"retried-note");
+    await send(area().value.trim());
+    assert.ok(runs.at(-1)?.prompt.includes(`<file path="${note}">\nretried-note\n</file>`));
+    console.log("PASS · explicit mentions survive a pending send and switching sessions with a cached tree");
+
+    const pair = `@"${note}" @"${newPath}" `;
+    const selectHit = async (query: string, path: string) => {
+      fill(search,query);
+      await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(path+":1"),"hit "+path);
+      get(".artifact-search-hit .artifact-mention-btn").click();
+      await wait(()=>area().value.endsWith(`@"${path}" `),"quoted hit "+path);
+    };
+    await selectHit("retried-note",note);
+    await selectHit("created-after-cache",newPath);
+    assert.equal(area().value,pair);
+    get("#more-tabs .stash-btn").click();
+    await wait(()=>!area().value && buttons("恢复暂存").length,"stash selected files");
+    get("#more-tabs .stash-btn").click();
+    await wait(()=>area().value===pair,"restore selected files");
+    const checkPair = (before: number, label: string) => {
+      assert.equal(mentionTreeReads,cachedReads,label+" uses the original complete cache");
+      assert.deepEqual(fileReads.slice(before),[[note,200],[newPath,200]],label);
+      assert.ok(runs.at(-1)?.prompt.startsWith(`<referenced_files>\n<file path="${note}">\nretried-note\n</file>\n<file path="${newPath}">\ncreated-after-cache\n</file>\n</referenced_files>`),label);
+    };
+    const beforeStashSend = fileReads.length;
+    await send(area().value.trim());
+    checkPair(beforeStashSend,"restored stash keeps both selections");
+    for (const replace of [false,true]) {
+      await selectHit("retried-note",note);
+      await selectHit("created-after-cache",newPath);
+      const beforeEof = fileReads.length;
+      const users = all(".msg-user").length;
+      earlyEof = Promise.withResolvers<void>();
+      get(".composer .btn-primary").click();
+      await wait(()=>all(".msg-user").length===users+1 && !area().value,"real user frame before EOF");
+      checkPair(beforeEof,"submitted selections before EOF");
+      const next = "a/b/c/d/e/f/next?";
+      if (replace) {
+        await Bun.write(resolve(dir,"dev",next),"newer-draft-content");
+        await type("replacement ");
+        await selectHit("newer-draft-content",next);
+      }
+      earlyEof.resolve();
+      earlyEof = undefined;
+      await expectError("提前结束");
+      await wait(()=>!document.querySelector(".composer .btn-danger") && !area().disabled,"ready after EOF");
+      assert.equal(area().value,replace ? `replacement @"${next}" ` : pair);
+      const beforeRetry = fileReads.length;
+      await send(area().value.trim());
+      if (replace) {
+        assert.deepEqual(fileReads.slice(beforeRetry),[[next,200]]);
+        assert.ok(runs.at(-1)?.prompt.includes(`<file path="${next}">\nnewer-draft-content\n</file>`));
+      } else checkPair(beforeRetry,"retry after EOF keeps both selections");
+    }
+    console.log("PASS · quoted punctuation and cached selections survive stash and early EOF without replacing a newer draft");
+
+    const specialPaths = ["two words.txt","module@2.txt",deepPath];
+    for (const path of specialPaths) await Bun.write(resolve(dir,"dev",path),"unique-match "+path);
+    refreshFiles();
+    fill(search,"unique-match");
+    await wait(()=>all(".artifact-search-hit").length===3,"quoted and deep search results");
+    for (const path of specialPaths) {
+      const hit = all(".artifact-search-hit").find(hit=>hit.textContent?.includes(path + ":1"))!;
+      hit.querySelector<HTMLButtonElement>(".artifact-mention-btn")!.click();
+      await wait(()=>area().value.includes(path),"insert "+path);
+    }
+    await send(area().value.trim());
+    const referenced = runs.at(-1)!.prompt;
+    assert.ok(referenced.startsWith("<referenced_files>"));
+    for (const path of specialPaths)
+      assert.ok(referenced.includes(`<file path="${path}">\nunique-match ${path}\n</file>`),path);
+    const exactPath = "a/b/c/d/e/f/notes (1)";
+    const clippedPath = exactPath.slice(0,-1);
+    await Bun.write(resolve(dir,"dev",exactPath),"exact-note-content");
+    await Bun.write(resolve(dir,"dev",clippedPath),"wrong-note-content");
+    fill(search,"exact-note-content");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes(exactPath),"deep path with closing punctuation");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value===`@"${exactPath}" `,"insert exact path");
+    await send(area().value.trim());
+    assert.ok(fileReads.some(([path,status])=>path===exactPath && status===200));
+    assert.ok(!fileReads.some(([path])=>path===clippedPath));
+    assert.ok(runs.at(-1)?.prompt.includes(`<file path="${exactPath}">\nexact-note-content\n</file>`));
+    assert.ok(!runs.at(-1)?.prompt.includes("wrong-note-content"));
+    fill(search,"");
+    await rm(resolve(dir,"dev/a"),{recursive:true});
+    refreshFiles();
+    releaseTree = Promise.withResolvers<void>();
+    oldTreePending = false;
+    holdTree = true;
+    await type("@rem");
+    await wait(()=>oldTreePending,"hold autocomplete before refresh");
+    await rm(resolve(dir,"dev/remote.txt"));
+    await Bun.write(resolve(dir,"dev/rem-new.txt"),"updated autocomplete");
+    refreshFiles();
+    await wait(()=>document.querySelector('[data-mention-path="rem-new.txt"]'),"refresh open autocomplete without typing");
+    assert.equal(heldTreeSignal?.aborted,true);
+    releaseTree.resolve();
+    await Bun.sleep(30);
+    assert.ok(document.querySelector('[data-mention-path="rem-new.txt"]'));
+    assert.equal(document.querySelector('[data-mention-path="remote.txt"]'),null);
+    key(area(),"Escape");
+    await rm(resolve(dir,"dev/rem-new.txt"));
+    await Bun.write(resolve(dir,"dev/remote.txt"),"remote-only-content");
+    console.log("PASS · exact quoted path, explicit hit after cached tree, refresh and cancel active autocomplete");
+    for (let i=0; i<501; i++) await Bun.write(resolve(dir,"dev/pad-"+i),"");
+    await symlink(resolve(dir,"ssh"),resolve(dir,"dev/outside.txt"));
+    refreshFiles();
+    await wait(()=>document.querySelector(".artifact-tree .artifact-file-btn") && document.querySelector(".artifact-meta .badge"),"refreshed truncated tree");
+    await send("read @one.txt @two.txt @three.txt @four.txt @five.txt @deep/hidden.txt");
+    assert.ok(runs.at(-1)?.prompt.includes('<file path="deep/hidden.txt">\nhidden-content'));
+    for (const missing of ["one","two","three","four","five"])
+      assert.ok(fileReads.some(([path,status])=>path===missing+".txt" && status===404));
+    console.log("PASS · filtered tree navigation, stale cache, quoted and deep mentions, speculative miss budget");
+    await send("read @deep/hidden.txt @missing.txt @not-a-file");
+    assert.ok(runs.at(-1)?.prompt.includes('<referenced_files>\n<file path="deep/hidden.txt">\nhidden-content'));
+    assert.ok(fileReads.some(([path,status])=>path==="missing.txt" && status===404));
+    assert.ok(!fileReads.some(([path])=>path==="not-a-file"));
+    const beforeDenied = runs.length;
+    await type("read @outside.txt");
+    get(".composer .btn-primary").click();
+    await expectError("403");
+    assert.equal(runs.length,beforeDenied);
+    assert.equal(area().value,"read @outside.txt");
+    for (let i=0; i<501; i++) await rm(resolve(dir,"dev/pad-"+i));
+    refreshFiles();
+    await wait(()=>document.querySelector('.artifact-file-btn[data-file-path="late.txt"]') && !document.querySelector('.artifact-meta .badge'),"restore small workspace");
+    console.log("PASS · remote search, retry, keyboard navigation, untracked preview, SSH mention states and truncated tree");
     get('.artifact-file-btn[data-file-path="remote.txt"]').click();
     await wait(()=>document.querySelector(".artifact-preview")?.textContent?.includes("remote-only-content"),"remote file");
     await send("read @remote.txt");
     assert.ok(runs.at(-1)?.prompt.includes("remote-only-content"));
     const firstReads=reads.slice();
     assert.ok(firstReads.length>=2,"panel and @file tree requests are cancellable");
+    fill(search,"remote-only-content");
+    await wait(()=>document.querySelector(".artifact-search-hit")?.textContent?.includes("remote.txt:1"),"old host hit");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value==="@remote.txt ","old host draft");
+    get("#more-tabs .stash-btn").click();
+    await wait(()=>!area().value && buttons("恢复暂存").length,"stash before host change");
+    get(".artifact-search-hit .artifact-mention-btn").click();
+    await wait(()=>area().value==="@remote.txt ","separate active draft before host change");
+    fill(search,"");
     get('.artifact-file-btn[data-file-path="late.txt"]').click();
     await wait(()=>lateFile,"hold the old host's file response");
     assert.equal(lateFile?.aborted,false);
     const manage=async()=>{
       buttons("管理远程主机…")[0].click();
       await wait(()=>document.querySelector(".settings-body .row-title-btn"),"host list");
-    };
-    const fill=(selector:string,value:string)=>{
-      const field=get<HTMLInputElement>(selector);
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value")!.set!.call(field,value);
-      field.dispatchEvent(new window.Event("input",{bubbles:true}));
     };
     await manage();
     get(".settings-body .row-title-btn").click();
@@ -2950,6 +3279,16 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     assert.equal(document.querySelector(".artifact-preview"),null);
     assert.equal(document.querySelector('[data-file-path="remote.txt"]'),null);
     assert.ok(firstReads.every(signal=>signal.aborted),"old connection reads cancelled");
+    assert.equal(area().value,"@remote.txt ");
+    const beforeHostSend = fileReads.length;
+    await send(area().value.trim());
+    assert.equal(fileReads.length,beforeHostSend,"old selection must not trigger a read on the new host");
+    assert.equal(runs.at(-1)?.prompt,"@remote.txt");
+    get("#more-tabs .stash-btn").click();
+    await wait(()=>area().value==="@remote.txt ","restore old host stash text");
+    await send(area().value.trim());
+    assert.equal(fileReads.length,beforeHostSend,"stashed selection must not trigger a read on the new host");
+    assert.equal(runs.at(-1)?.prompt,"@remote.txt");
     await type("read @upd");
     await wait(()=>document.querySelector('[data-mention-path="updated.txt"]'),"invalidate @file cache after host edit");
     await send("read @updated.txt");
@@ -2977,7 +3316,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     await wait(()=>server.store.getSession(session.id)?.backendId==="local:harness" && !area().disabled,"return to local backend");
     console.log("PASS · SSH terminal SSE, runLastAction and remote Codex conversation");
     for(const mode of ["commit","preview"]) {
-      get('[data-artifact-tab="'+mode+'"]').click();
+      assert.equal(tab(mode).getAttribute("data-remote-unsupported"),"true");
+      tab(mode).click();
       await wait(()=>document.querySelector('[data-artifact-tab="'+mode+'"][aria-selected="true"]') && get(".artifact-panel").textContent?.includes("远程工作区暂不支持"),mode);
     }
     const cwdInput='#device-info input[aria-label="远程工作目录"]';
@@ -3030,6 +3370,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     await wait(()=>document.querySelector(".inline-confirm"),"remove host");
     get('.inline-confirm [data-action="confirm-reset"]').click();
     await wait(()=>!document.querySelector(".session-remote-tag") && !server.store.getSession(session.id)?.remoteHostId,"remote to local");
+    await wait(()=>document.querySelector(".settings-body .artifact-empty")?.textContent?.includes("~/.ssh/config"),"host empty state");
     get('[aria-label="关闭设置"]').click();
     await wait(()=>!document.querySelector(".settings-modal"),"close host manager");
     assert.ok(staleReplay?.aborted,"workspace change cancels remote history lookup");
@@ -3064,8 +3405,13 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     assert.equal(starts(),2);
     console.log("PASS · remote device, session binding, Files, @file, Changes and local execution guards");
   } finally {
+    for (const proto of prototypes) Reflect.deleteProperty(proto,"focus");
+    await rm(resolve(dir,"hold-read"), {force:true});
     offlineSshBackend=undefined;
     releaseRuns.resolve();
+    releaseTree.resolve();
+    releaseDraftFile.resolve();
+    earlyEof?.resolve();
     releaseFile.resolve();
     root.unmount();
     intercept=undefined;

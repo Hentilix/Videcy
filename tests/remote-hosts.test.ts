@@ -339,7 +339,7 @@ test("remote workspace enforces session scope, handles quoted paths, binary file
   const { session } = await api("sessions", "POST", { remoteHostId: id }, 201);
   const get = (route: string, params: Record<string, string> = {}, status = 200) =>
     api(base + route + "?" + new URLSearchParams({ sessionId: session.id, ...params }), "GET", undefined, status);
-  for (const route of ["tree", "changes", "file", "branches"]) {
+  for (const route of ["tree", "changes", "file", "branches", "search"]) {
     await get(route, { hostId: "other" }, 403);
     await get(route, { cwd: "/" }, 403);
     await get(route, { sessionId: "old" }, 400);
@@ -397,4 +397,167 @@ test("local artifact and terminal routes cannot use a remote session's fallback 
   for (const route of ["workspace-artifacts/tree", "workspace-runner/list"])
     await api("ext/" + route + "?sessionId=" + session.id, "GET", undefined, 404);
   await api("ext/workspace-artifacts/commit", "POST", { sessionId: session.id, message: "test" }, 404);
+});
+
+test("remote search quotes literal arguments, isolates the tree and redacts before clipping", async () => {
+  await mount();
+  const root = join(dir, "repo ' quoted");
+  mkdirSync(root);
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  const search = (q: string, status = 200, params: Record<string, string> = {}) =>
+    api(base + "search?" + new URLSearchParams({ hostId: id, q, ...params }), "GET", undefined, status);
+  for (const q of ["", "  ", "a\0b", "abc\n", "\rabc", "x".repeat(501)]) await search(q, 400);
+  for (const maxResults of ["0", "201", "1.5"]) await search("a", 400, { maxResults });
+  const path = "a'b c.txt";
+  const args = ["-e", "-n", "--help", "-oProxyCommand=x", "it's [literal]"];
+  const secret = "example-vault-boundary-value";
+  await api("settings/secrets/SEARCH_TEST", "PUT", { value: secret });
+  writeFileSync(join(root, path), [
+    args.join(" "), "Needle found", "clip" + ".".repeat(150) + secret,
+    secret + ".".repeat(70) + "clip", "clip -----BEGIN PRIVATE KEY-----hidden",
+  ].join("\n"));
+  for (const folder of [".git", "node_modules"]) {
+    mkdirSync(join(root, folder));
+    writeFileSync(join(root, folder, "ignored"), "needle");
+  }
+  await search("needle", 403, { cwd: join(root, ".git") });
+  writeFileSync(join(root, "binary"), "needle\0data");
+  writeFileSync(join(dir, "external"), "needle");
+  symlinkSync(dir, join(root, "escape"));
+  symlinkSync(join(dir, "external"), join(root, "outside"));
+  expect(await search(" nEeDle ")).toEqual({ matches: [{ path, line: 2, snippet: "Needle found" }], truncated: false });
+  for (const q of args) expect((await search(q)).matches).toEqual([{ path, line: 1, snippet: args.join(" ") }]);
+  const hits = await search("clip");
+  expect(hits.matches).toHaveLength(3);
+  expect(JSON.stringify(hits)).not.toMatch(/example|vault|boundary|value|PRIVATE KEY|hidden/);
+  expect(hits.matches[2].snippet).toBe("clip [REDACTED]");
+  expect(await search("clip", 200, { maxResults: "2" })).toEqual({ matches: hits.matches.slice(0, 2), truncated: true });
+});
+
+test("remote tree keeps siblings before descendants with GNU and portable find", async () => {
+  await mount();
+  const root = join(dir, "portable");
+  mkdirSync(join(root, "a"), { recursive: true });
+  for (let i = 0; i < 80; i++) writeFileSync(join(root, "a", String(i)), "中文");
+  writeFileSync(join(root, "root.txt"), "top");
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  const tree = () => api(base + "tree?hostId=" + id + "&maxEntries=3");
+  const gnu = await tree();
+  writeFileSync(join(dir, "find"), '#!/bin/sh\nfor arg do if [ "$arg" = -printf ]; then exit 1; fi; done\nexec /usr/bin/find "$@"\n', { mode: 0o700 });
+  const portable = await tree();
+  for (const result of [gnu, portable]) {
+    expect(result.truncated).toBe(true);
+    expect(result.entries[1]).toMatchObject({ path: "root.txt", size: 3 });
+    expect(result.entries[0].children).toMatchObject([{ size: 6 }]);
+  }
+});
+
+test("remote byte boundaries preserve Unicode and never expose a partial Vault value", async () => {
+  const { path, get } = await gitWorkspace();
+  const { id } = app.store.remoteHosts.list()[0];
+  for (const char of ["中", "🦊"]) {
+    const prefix = "x".repeat(1023);
+    writeFileSync(path, prefix + char);
+    expect(await api(base + "file?hostId=" + id + "&path=tracked&maxBytes=1024")).toMatchObject({ content: prefix, truncated: true });
+  }
+  const secret = "boundary-sensitive-fragment";
+  await api("settings/secrets/BOUNDARY_TEST", "PUT", { value: secret });
+  writeFileSync(path, secret.repeat(9000));
+  const { diff, truncated } = await get("changes");
+  expect(truncated).toBe(true);
+  expect(diff).not.toContain("boundary");
+});
+
+test("subdirectory rename preserves the outside source path", async () => {
+  const { git } = await gitWorkspace();
+  mkdirSync(join(dir, "git/sub"));
+  git("mv", "tracked", "sub/new");
+  writeFileSync(join(dir, "git/unrelated"), "outside");
+  git("add", "unrelated");
+  const [host] = app.store.remoteHosts.list();
+  const { session } = await api("sessions", "POST", { remoteHostId: host.id, remoteCwd: join(dir, "git/sub") }, 201);
+  const changes = await api(base + "changes?sessionId=" + session.id);
+  expect(changes.files).toMatchObject([{ path: "new", previousPath: "tracked", status: "R " }]);
+  expect(JSON.stringify(changes)).not.toContain("unrelated");
+});
+
+test("remote search treats find placeholders as literal queries", async () => {
+  await mount();
+  const root = join(dir, "braces");
+  mkdirSync(root);
+  writeFileSync(join(root, "main.ts"), "let f = () => {}\nhello {}");
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  for (const [q, lines] of [["{}", [1, 2]], ["hello {}", [2]], ["let f = () => {}", [1]]] as const) {
+    const data = await api(base + "search?" + new URLSearchParams({ hostId: id, q }));
+    expect(data.matches.map((m: { line: number }) => m.line)).toEqual(lines);
+  }
+});
+
+test("remote search streams full long lines through redaction before counting and clipping", async () => {
+  await mount();
+  const root = join(dir, "long-lines");
+  mkdirSync(root);
+  await api("settings/secrets/STREAM_TEST", "PUT", { value: "stream-boundary-sensitive" });
+  for (let i = 0; i < 6; i++)
+    writeFileSync(join(root, i + ".txt"), "文".repeat(150000) + "hit" + ".".repeat(150) + "stream-boundary-sensitive");
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  for (const max of [5, 6]) {
+    const data = await api(base + "search?hostId=" + id + "&q=hit&maxResults=" + max);
+    expect(data.matches).toHaveLength(max);
+    expect(data.truncated).toBe(max === 5);
+    for (const match of data.matches) {
+      expect(match.line).toBe(1);
+      expect(match.snippet).toBe("文".repeat(80) + "hit" + ".".repeat(150) + "[REDACT");
+    }
+  }
+}, 30_000); // Two searches through 2.7 MB of real SSH output each.
+
+test("remote tree distinguishes actual depth overflow from empty and pruned children", async () => {
+  await mount();
+  const root = join(dir, "depth");
+  const folder = join(root, "a/b/c/d/e/f");
+  mkdirSync(join(folder, "node_modules"), { recursive: true });
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  const tree = () => api(base + "tree?hostId=" + id + "&maxDepth=6");
+  expect((await tree()).truncated).toBe(false);
+  writeFileSync(join(folder, "deep.txt"), "deep");
+  const result = await tree();
+  expect(result.truncated).toBe(true);
+  expect(JSON.stringify(result.entries)).not.toContain("deep.txt");
+  expect((await api(base + "tree?hostId=" + id + "&maxDepth=7")).truncated).toBe(false);
+});
+
+test("aborting a workspace request terminates its hanging SSH process immediately", async () => {
+  await mount();
+  const { id } = await create({ host: "wait" });
+  const pidFile = join(dir, "pid");
+  const controller = new AbortController();
+  const pending = app.fetch(new Request("http://localhost/api/" + base + "search?hostId=" + id + "&q=text", {
+    signal: controller.signal,
+  }));
+  for (let i = 0; i < 100 && !existsSync(pidFile); i++) await Bun.sleep(10);
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  expect(pid).toBeGreaterThan(0);
+  controller.abort();
+  const response = await Promise.race([pending, Bun.sleep(1000).then(() => null)]);
+  expect(response?.status).toBe(499);
+  expect(() => process.kill(pid, 0)).toThrow(/ESRCH|No such process/i);
+});
+
+test("remote search keeps both snippet boundaries on complete Unicode code points", async () => {
+  await mount();
+  const root = join(dir, "unicode");
+  mkdirSync(root);
+  const head = "testemoji" + "a".repeat(150);
+  const tail = "b".repeat(79) + "testemoji";
+  writeFileSync(join(root, "emoji.txt"), head + "🦊end\nstart🦊" + tail);
+  const { id } = await create({ host: "dev", defaultCwd: root });
+  const { matches } = await api(base + "search?hostId=" + id + "&q=testemoji");
+  expect(matches).toHaveLength(2);
+  for (const { snippet } of matches) {
+    expect(snippet.isWellFormed()).toBe(true);
+    expect(snippet).not.toMatch(/[\uFFFD\uD800-\uDFFF]/u);
+  }
+  expect(matches[0].snippet).toBe(head);
+  expect(matches[1].snippet).toBe(tail);
 });

@@ -1,6 +1,6 @@
 import {t} from "./i18n";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { SessionRecord, SessionUpdatePatch } from "../core/types";
+import type { RemoteHostRecord, SessionRecord, SessionUpdatePatch } from "../core/types";
 import type { ArtifactTab } from "./ArtifactPanel";
 import { Icon } from "./icons";
 import { projectName } from "./Sidebar";
@@ -51,6 +51,7 @@ const storageKey = "videcy:toolbar-hidden";
 type Props = {
   features:import("../core/types").VisibleFeaturesConfig;lang:import("../core/types").UiLanguage;
   remoteHostName?: string;
+  remoteHostStatus?: RemoteHostRecord["status"];
   session: SessionRecord | null;
   count: number;
   locked: boolean;
@@ -64,7 +65,7 @@ type Props = {
   reportError: (err: unknown) => void;
 };
 export function TopBar({
-  features,lang,session: s,remoteHostName,
+  features,lang,session: s,remoteHostName,remoteHostStatus,
   count,
   locked,
   collapsed,
@@ -180,6 +181,7 @@ export function TopBar({
       )}
       <div className="breadcrumb">
         <span title={s?.remoteHostId ? (remoteHostName ?? "远程")+" · "+s.remoteCwd : s?.cwd}>
+          {s?.remoteHostId && <i className="remote-host-dot" data-status={remoteHostStatus ?? "unknown"} />}
           {s?.remoteHostId ? (remoteHostName ?? "远程")+" · "+s.remoteCwd : s ? projectName(s) : "对话"}
         </span> /{" "}
         <strong title={s?.title}>{s?.title ?? "新建聊天"}</strong>

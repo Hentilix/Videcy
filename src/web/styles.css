@@ -1032,7 +1032,25 @@ textarea:disabled {
   gap: 8px;
 }
 .artifact-search-row > :only-child { grid-column:1 / -1; }
-.artifact-panel > .artifact-meta { padding:6px 12px;overflow-wrap:anywhere; }
+.artifact-subtab[data-remote-unsupported="true"]:not(:hover, .active) { opacity: .72; }
+.artifact-remote-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-hover);
+  font-size: var(--text-xs);
+}
+.artifact-remote-bar span { font-weight: 550; max-width: 60%; }
+.artifact-remote-bar code { color: var(--muted); font-family: var(--font-mono); }
+.artifact-remote-bar :is(span, code), .artifact-search-hit small {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .artifact-search {
   width: 100%;
   background: var(--surface-subtle);
@@ -1077,6 +1095,7 @@ textarea:disabled {
 }
 
 .artifact-tree-row,
+.artifact-search-hit,
 .artifact-change-row {
   flex-shrink: 0;
   display: flex;
@@ -1085,6 +1104,9 @@ textarea:disabled {
   border-radius: var(--radius-sm);
 }
 
+.artifact-search-hit .artifact-file-btn { display: grid; gap: 2px; padding-block: 6px; }
+.artifact-search-hit small { color: var(--muted); font: inherit; }
+.artifact-open-btn { flex: none; padding: 2px 6px; color: var(--text-secondary); }
 button.artifact-tree-row {
   background: transparent;
   border: none;
@@ -1102,7 +1124,7 @@ button.artifact-tree-row {
   text-align: left;
   padding: 4px 6px;
   cursor: pointer;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
@@ -1130,7 +1152,7 @@ button.artifact-tree-row {
   text-align: left;
   padding: 4px 6px;
   cursor: pointer;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-weight: inherit;
   font-size: 12px;
 }
@@ -1155,7 +1177,7 @@ button.artifact-tree-row {
   color: var(--text-tertiary);
   padding: 2px 6px;
   font-size: var(--text-xs);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   flex: none;
 }
 
@@ -1205,15 +1227,31 @@ button.artifact-tree-row {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 1 0 auto;
+}
+.artifact-diff-wrap .code-block { flex: 1; min-width: 0; }
+.artifact-diff-wrap pre code { display: block; min-width: 100%; }
+.artifact-diff-wrap [data-word-wrap="off"] code { width: max-content; }
+.artifact-diff-wrap [data-line-numbers="on"] :is(.diff-add, .diff-del) {
+  min-width: calc(100% - 3ch - 1em);
 }
 
 .artifact-empty {
   color: var(--muted);
   font-size: 12px;
-  padding: 8px 4px;
+  padding: 18px 12px;
+  text-align: center;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
+.artifact-error .btn { flex: none; color: inherit; }
 .artifact-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
   color: var(--err);
   font-size: 12px;
   padding: 8px 10px;
@@ -1237,7 +1275,7 @@ button.artifact-tree-row {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 5px 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
@@ -1249,7 +1287,7 @@ button.artifact-tree-row {
 }
 
 .artifact-term-quick-btn {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
   padding: 3px 8px;
 }
@@ -1290,11 +1328,20 @@ button.artifact-tree-row {
   padding: 4px 8px;
   color: var(--text);
   cursor: pointer;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
   text-align: left;
 }
 
+.artifact-term-status {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-active);
+  color: var(--text-secondary);
+}
+.artifact-term-status[data-status="running"] { color: var(--ok); }
+.artifact-term-status:is([data-status="timed_out"], [data-status="error"]) { color: var(--err); }
 .artifact-term-run-row.active {
   border-color: transparent;
   background: var(--surface-active);
@@ -1337,6 +1384,8 @@ button.artifact-tree-row {
   box-shadow: var(--shadow-popover);
 }
 
+.mention-status { padding: 6px 8px; color: var(--muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.mention-status[role="alert"] { color: var(--err); }
 .mention-item {
   flex-shrink: 0;
   width: 100%;
@@ -1347,7 +1396,7 @@ button.artifact-tree-row {
   padding: 6px 8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
@@ -1875,6 +1924,10 @@ svg { flex:none; }
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+:is(.artifact-subtab, .artifact-tree-dir, .artifact-file-btn, .artifact-mention-btn, .artifact-open-btn,
+    .artifact-term-run-row, .git-file-row button, #device-info button):focus-visible {
+  outline-offset: -2px;
+}
 :where(input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="hidden"]), select, textarea) {
   min-width: 0;
   max-width: 100%;
@@ -1933,7 +1986,12 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .device span { flex:1;color:var(--muted);text-align:left; }
 .device i { width:6px;height:6px;flex:none;border-radius:50%;background:var(--text-tertiary); }
 #device-info button { display:flex;align-items:center;gap:8px;overflow-wrap:anywhere; }
-#device-info button[aria-pressed=true] { font-weight:600; }
+#device-info > button[aria-pressed="true"] { background:var(--surface-active);font-weight:600; }
+#device-info > button[aria-pressed="true"]::after { content:"✓";margin-left:auto; }
+#device-info .menu-divider { flex:none;height:1px;background:var(--border);margin:4px 6px; }
+#device-info label { display:grid;gap:4px;padding:4px 6px;color:var(--muted);font-size:var(--text-xs); }
+#device-info .device-create-btn { font-weight:550;background:var(--surface-subtle);justify-content:center!important; }
+.breadcrumb .remote-host-dot { margin-right:6px;vertical-align:middle; }
 #device-info input { width:100%;min-width:0; }
 .remote-host-dot { display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;background:var(--text-tertiary); }
 .remote-host-dot[data-status=online] { background:var(--ok); }
@@ -1989,7 +2047,8 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
 .outline-panel .assistant { color:var(--muted);padding-left:18px!important; }
 .git-editor { display:flex;flex-direction:column;flex:1;min-height:0;gap:10px;padding:14px; }
 .git-file-list { flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;scrollbar-width:thin; }
-.git-file-list>div { padding-right:4px; }
+.git-file-list .git-file-row { padding:4px 6px;margin-bottom:2px;border-radius:var(--radius-sm); }
+.git-file-row span { font:var(--text-xs) var(--font-mono); }
 .git-editor textarea { width:100%;min-height:84px;padding:10px;background:var(--bg);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius-sm); }
 .git-file-list span { flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 
@@ -2074,7 +2133,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   .session-item:not(.disabled):not(:has(.session-edit, [data-confirm-delete])),
   .settings-nav [data-settings-tab], .settings-nav-more summary, button.setting-row,
   .command-palette-item, .mention-item, .file-item, .artifact-subtab, button.artifact-tree-row,
-  .artifact-tree-dir, .artifact-tree-file, .artifact-change-row, .artifact-term-run-row
+  .artifact-tree-dir, .artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row, .artifact-term-run-row
 ):where(:not([role="switch"], .msg-attachments button, .composer-attachments button, .composer-attachment-remove)) {
   position: relative;
   isolation: isolate;
@@ -2099,7 +2158,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   &.device > span,
   &[data-composer-action] > span,
   & :where(svg, code, small, time, .artifact-size, .artifact-caret, .artifact-name,
-    .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .search-highlight) {
+    .command-palette-current, .badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
     transition-property: color, background-color;
     transition-duration: var(--hover-curtain-duration);
     transition-timing-function: var(--hover-curtain-ease);
@@ -2116,9 +2175,15 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
     &.device > span, & :is(small, time, .artifact-size, .artifact-caret), &.assistant {
       color: var(--hover-curtain-fg-muted);
     }
-    & :is(.badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .search-highlight) {
+    & :is(.badge, .artifact-count, .session-queue-badge, .session-worker-tag, .session-remote-tag, .artifact-git-status, .artifact-term-status, .search-highlight) {
       background: var(--hover-curtain-chip-bg);
       color: var(--hover-curtain-fg);
+      border-color: transparent;
+    }
+    & .remote-host-dot, &.device i { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.45); }
+    &:is(.artifact-search-hit, .git-file-row, .artifact-change-row) :is(button, small) {
+      color: var(--hover-curtain-fg);
+      background: transparent;
       border-color: transparent;
     }
     & .session-actions {
@@ -2132,10 +2197,10 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   --hover-curtain-bg: var(--err);
 }
 .session-actions button::before,
-:is(.artifact-tree-file, .artifact-change-row) :is(.artifact-file-btn, .artifact-mention-btn)::before {
+:is(.artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) button::before {
   display: none;
 }
-.session-actions button, .artifact-mention-btn, .artifact-file-btn {
+.session-actions button, .artifact-mention-btn, .artifact-file-btn, .artifact-open-btn, .git-file-row button {
   transition-property: color, background-color;
   transition-duration: var(--hover-curtain-duration);
   transition-timing-function: var(--hover-curtain-ease);
@@ -2144,7 +2209,7 @@ input[type="file"]::file-selector-button { margin-right: 8px; transition: backgr
   background: rgba(0, 0, 0, 0.16);
   color: var(--hover-curtain-fg);
 }
-:is(.artifact-tree-file, .artifact-change-row) .artifact-mention-btn:hover:enabled {
+:is(.artifact-tree-file, .artifact-change-row, .artifact-search-hit, .git-file-row) .btn:hover:enabled {
   background: var(--hover-curtain-chip-bg);
   color: var(--hover-curtain-fg);
 }

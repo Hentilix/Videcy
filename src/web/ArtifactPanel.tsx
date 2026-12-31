@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 import { CodeBlock } from "./Markdown";
 
@@ -132,6 +132,7 @@ export interface ArtifactPanelProps {
   remoteHostId?: string;
   remoteCwd?: string;
   remoteHostName?: string;
+  remoteHostStatus?: import("../core/types").RemoteHostRecord["status"];
   pluginVersion: string;
   onMentionFile: (relPath: string) => void;
   onRefresh?: () => void;
@@ -187,7 +188,7 @@ export function ArtifactPanel({
   ui,maximized,request,onRequestConsumed,activeTab:mode, onTabChange:setMode,
   sessionId,
   cwd,
-  remoteHostId, remoteCwd, remoteHostName,
+  remoteHostId, remoteCwd, remoteHostName, remoteHostStatus,
   pluginVersion,
   onMentionFile,
   onRefresh,
@@ -279,6 +280,7 @@ export function ArtifactPanel({
   const [previewActiveRaw, setPreviewActiveRaw] = useState("");
   const [previewReloadTick, setPreviewReloadTick] = useState(0);
 
+  const searchReqId = useRef(0);
   const treeReqId = useRef(0);
   const fileReqId = useRef(0);
   const changesReqId = useRef(0);
@@ -625,6 +627,7 @@ export function ArtifactPanel({
   );
 
   const [fileFilter, setFileFilter] = useState("");
+  const [filteredCollapsed, setFilteredCollapsed] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState("");
   const [hits, setHits] = useState<{
     matches: { path: string; line: number; snippet: string }[];
@@ -660,26 +663,28 @@ export function ArtifactPanel({
   useEffect(() => {
     setHits(undefined);
     setSearchError("");
-    if (isRemote || !search.trim()) return;
+    if (mode !== "files" || !search.trim()) return;
+    const reqId = ++searchReqId.current;
     const controller = new AbortController();
     const timer = setTimeout(
       () =>
-        void fetch("/api/ext/workspace-artifacts/search?" + baseQuery({ q: search }), { signal: controller.signal })
+        void fetch(`${artifactBase}/search?${baseQuery({ q: search })}`, { signal: controller.signal })
           .then(async (r) => {
             if (!r.ok) throw Error(await readExtError(r, "项目搜索失败"));
             const result = await r.json();
-            if (!controller.signal.aborted) setHits(result);
+            if (reqId === searchReqId.current) setHits(result);
           })
           .catch((e) => {
-            if (!controller.signal.aborted) setSearchError(String(e));
+            if (reqId === searchReqId.current) setSearchError(String(e));
           }),
       200,
     );
     return () => {
+      ++searchReqId.current;
       clearTimeout(timer);
       controller.abort();
     };
-  }, [search, baseQuery]);
+  }, [mode, search, artifactBase, baseQuery, refreshTick, pluginVersion]);
   const [confirmStop, setConfirmStop] = useState<string>();
   useLayoutEffect(() => setConfirmStop(undefined), [activeRunId, mode, termStatus, ui.confirmStopRunningTerminal]);
   const stopActiveRun = useCallback(async () => {
@@ -710,8 +715,20 @@ export function ArtifactPanel({
     : null;
   const validatedPreviewUrl = previewValidation?.ok ? previewValidation.url : null;
 
+  const refresh = () => {
+    onRefresh?.();
+    setRefreshTick((t) => t + 1);
+  };
+  const renderError = (message: string) => (
+    <div className="artifact-error" role="alert">
+      <span>{message}</span>
+      <button type="button" className="btn btn-ghost" onClick={refresh}>重试</button>
+    </div>
+  );
+
   const toggleDir = (dirPath: string) => {
-    setExpandedDirs((prev) => {
+    const update = fileFilter ? setFilteredCollapsed : setExpandedDirs;
+    update((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) next.delete(dirPath);
       else next.add(dirPath);
@@ -719,11 +736,43 @@ export function ArtifactPanel({
     });
   };
 
+  function navigateTabs(event: KeyboardEvent<HTMLDivElement>) {
+    const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const current = tabs.indexOf(event.target as HTMLButtonElement);
+    if (current < 0) return;
+    let index: number;
+    switch (event.key) {
+      case "Home": index = 0; break;
+      case "End": index = tabs.length - 1; break;
+      case "ArrowLeft": index = (current + tabs.length - 1) % tabs.length; break;
+      case "ArrowRight": index = (current + 1) % tabs.length; break;
+      default: return;
+    }
+    event.preventDefault();
+    tabs[index].focus();
+    tabs[index].click();
+  }
+
+  function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    if (target.matches(".artifact-tree-dir") && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+      event.preventDefault();
+      if ((target.getAttribute("aria-expanded") === "true") !== (event.key === "ArrowRight")) target.click();
+      return;
+    }
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(".artifact-tree-dir, .artifact-file-btn"));
+    const index = rows.findIndex(row => row === target || row.parentElement === target.parentElement);
+    if (index < 0) return;
+    event.preventDefault();
+    rows[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
+  }
+
   const matchesFilter=(entry:ArtifactTreeEntry):boolean=>!fileFilter||entry.path.toLowerCase().includes(fileFilter.toLowerCase())||!!entry.children?.some(matchesFilter);
   const renderTree = (entries: ArtifactTreeEntry[], depth = 0) =>
     entries.filter(matchesFilter).map((entry) => {
       if (entry.kind === "dir") {
-        const expanded = !!fileFilter||expandedDirs.has(entry.path);
+        const expanded = fileFilter ? !filteredCollapsed.has(entry.path) : expandedDirs.has(entry.path);
         return (
           <div key={entry.path} className="artifact-tree-group">
             <button
@@ -777,13 +826,13 @@ export function ArtifactPanel({
   return (
     <aside className={maximized?"artifact-panel maximized":"artifact-panel"} aria-label="Workspace Artifacts">
       <div className="artifact-header">
-        <div className="artifact-subtabs" role="tablist">
+        <div className="artifact-subtabs" role="tablist" onKeyDown={navigateTabs}>
           <button
             type="button"
             role="tab"
             aria-selected={mode === "files"}
             className={`artifact-subtab${mode === "files" ? " active" : ""}`}
-            data-artifact-tab="files"
+            data-artifact-tab="files" tabIndex={mode === "files" ? 0 : -1}
             onClick={() => setMode("files")}
           >
             文件
@@ -793,7 +842,7 @@ export function ArtifactPanel({
             role="tab"
             aria-selected={mode === "changes"}
             className={`artifact-subtab${mode === "changes" ? " active" : ""}`}
-            data-artifact-tab="changes"
+            data-artifact-tab="changes" tabIndex={mode === "changes" ? 0 : -1}
             onClick={() => setMode("changes")}
           >
             变更
@@ -801,14 +850,14 @@ export function ArtifactPanel({
               <span className="artifact-count">{changesData.files.length}</span>
             )}
           </button>
-          <button role="tab" data-artifact-tab="commit" aria-selected={mode==="commit"}
+          <button role="tab" data-artifact-tab="commit" tabIndex={mode === "commit" ? 0 : -1} data-remote-unsupported={isRemote || undefined} aria-selected={mode==="commit"}
             className={"artifact-subtab"+(mode==="commit"?" active":"")} onClick={()=>setMode("commit")}>提交</button>
           <button
             type="button"
             role="tab"
             aria-selected={mode === "terminal"}
             className={`artifact-subtab${mode === "terminal" ? " active" : ""}`}
-            data-artifact-tab="terminal"
+            data-artifact-tab="terminal" tabIndex={mode === "terminal" ? 0 : -1}
             onClick={() => setMode("terminal")}
           >
             终端
@@ -819,7 +868,8 @@ export function ArtifactPanel({
             role="tab"
             aria-selected={mode === "preview"}
             className={`artifact-subtab${mode === "preview" ? " active" : ""}`}
-            data-artifact-tab="preview"
+            data-artifact-tab="preview" tabIndex={mode === "preview" ? 0 : -1}
+            data-remote-unsupported={isRemote || undefined}
             onClick={() => setMode("preview")}
           >
             浏览器
@@ -830,10 +880,7 @@ export function ArtifactPanel({
             type="button"
             className="btn btn-ghost"
             title="刷新工作区"
-            onClick={() => {
-              onRefresh?.();
-              setRefreshTick((t) => t + 1);
-            }}
+            onClick={refresh}
           >
             刷新
           </button>
@@ -843,23 +890,45 @@ export function ArtifactPanel({
         </div>
       </div>
 
-      {isRemote && <div className="artifact-meta"><span>远程 · {remoteHostName ?? remoteHostId} · {remoteCwd}</span></div>}
+      {isRemote && (
+        <div className="artifact-remote-bar">
+          <i className="remote-host-dot" data-status={remoteHostStatus ?? "unknown"} />
+          <span title={remoteHostName}>远程 · {remoteHostName ?? remoteHostId}</span>
+          <code title={remoteCwd}>{remoteCwd}</code>
+        </div>
+      )}
       {isRemote && ["commit","preview"].includes(mode) && (
         <div className="artifact-empty">远程工作区暂不支持提交和浏览器预览。</div>
       )}
       {mode === "files" && (
         <div className="artifact-body">
           <div className="artifact-search-row">
-            <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter} onChange={e=>setFileFilter(e.target.value)}/>
-            {!isRemote && <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>}
+            <input ref={filterRef} data-action="find-file" className="artifact-search" type="search" placeholder="过滤文件" value={fileFilter}
+              onChange={e => {
+                setFileFilter(e.target.value);
+                setFilteredCollapsed(new Set());
+              }}/>
+            <input ref={searchRef} data-action="search-in-project" className="artifact-search" type="search" placeholder="搜索项目文本" value={search} onChange={e=>setSearch(e.target.value)}/>
           </div>
-          {searchError&&<p role="alert">{searchError}</p>}
-          {hits&&<div className="artifact-tree">{hits.matches.map(m=><button key={m.path+":"+m.line} className="artifact-tree-row" onClick={()=>setSelectedFile(m.path)}>{m.path}:{m.line} · {m.snippet}</button>)}
-          {!hits.matches.length&&"没有匹配结果"}{hits.truncated&&<small>结果已截断</small>}</div>}
-          {treeError ? (
-            <div className="artifact-error" role="alert">
-              {treeError}
+          {searchError && renderError(searchError)}
+          {hits && (
+            <div className="artifact-tree" onKeyDown={navigateRows}>
+              {hits.matches.map(({ path, line, snippet }) => (
+                <div className="artifact-search-hit" key={path + ":" + line}>
+                  <button type="button" className="artifact-file-btn" onClick={() => setSelectedFile(path)}>
+                    <span className="artifact-name" title={path}>{path}:{line}</span>
+                    <small title={snippet}>{snippet}</small>
+                  </button>
+                  <button type="button" className="btn btn-ghost artifact-mention-btn" title={`引用 @${path}`}
+                    onClick={() => onMentionFile(path)}>@</button>
+                </div>
+              ))}
+              {!hits.matches.length && <div className="artifact-empty">没有匹配结果</div>}
+              {hits.truncated && <small>结果已截断</small>}
             </div>
+          )}
+          {treeError ? (
+            renderError(treeError)
           ) : treeLoading && !treeData ? (
             <div className="skeleton" aria-label="读取工作区文件树中"/>
           ) : treeData ? (
@@ -868,7 +937,7 @@ export function ArtifactPanel({
                 <span>{treeData.totalFiles} 个文件</span>
                 {treeData.truncated && <span className="badge">已截断</span>}
               </div>
-              <div className="artifact-tree">
+              <div className="artifact-tree" onKeyDown={navigateRows}>
                 {treeData.entries.length > 0 ? (
                   renderTree(treeData.entries)
                 ) : (
@@ -892,9 +961,7 @@ export function ArtifactPanel({
                 </button>
               </div>
               {fileError ? (
-                <div className="artifact-error" role="alert">
-                  {fileError}
-                </div>
+                renderError(fileError)
               ) : fileLoading ? (
                 <div className="skeleton" aria-label="读取文件内容中"/>
               ) : fileData ? (
@@ -919,14 +986,14 @@ export function ArtifactPanel({
       )}
       {!isRemote && mode === "commit" && <div className="git-editor">
         {gitNotice&&<div role="status">{gitNotice}<button onClick={()=>setGitNotice("")}>×</button></div>}
-        {changesError?<div role="alert">{changesError}</div>:changesLoading?<div className="skeleton"/>:
+        {changesError?renderError(changesError):changesLoading?<div className="skeleton"/>:
           !changesData?.isGitRepo?<p>当前目录不是 Git 仓库</p>:<>
           {changesData.filesTruncated && (
             <div role="alert">文件列表已截断，无法安全提交。请在终端核对全部变更后提交。</div>
           )}
           <div className="git-file-list">
             {changesData.files.length === 0 && <p>没有变更</p>}
-            {changesData.files.map(file => <div key={file.path}>
+            {changesData.files.map(file => <div className="git-file-row" key={file.path}>
               <span title={file.path}>{file.path}</span>
               {(file.untracked || file.unstaged) && <button className="btn" disabled={gitBusy} onClick={() => void writeGit(file)}>暂存</button>}
               {file.staged && <button className="btn" disabled={gitBusy} onClick={() => void writeGit(file, true)}>取消暂存</button>}
@@ -940,9 +1007,7 @@ export function ArtifactPanel({
       {mode === "changes" && (
         <div className="artifact-body">
           {changesError ? (
-            <div className="artifact-error" role="alert">
-              {changesError}
-            </div>
+            renderError(changesError)
           ) : changesLoading && !changesData ? (
             <div className="skeleton" aria-label="读取 Git 变更中"/>
           ) : changesData ? (
@@ -966,7 +1031,7 @@ export function ArtifactPanel({
                 {changesData.files.length === 0 ? (
                   <div className="artifact-empty">工作区干净，暂无未提交改动。</div>
                 ) : (
-                  <div className="artifact-changes-list">
+                  <div className="artifact-changes-list" onKeyDown={navigateRows}>
                     {changesData.files.map((item) => {
                       const active = selectedDiffPath === item.path;
                       return (
@@ -988,10 +1053,17 @@ export function ArtifactPanel({
                             >
                               {item.status.trim() || "M"}
                             </span>
-                            <span className="artifact-name" title={item.path}>
+                            <span className="artifact-name" title={item.previousPath ? item.previousPath + " → " + item.path : item.path}>
                               {item.path}
                             </span>
                           </button>
+                          {!item.status.includes("D") && (
+                            <button type="button" className="btn btn-ghost artifact-open-btn"
+                              data-action="open-change-file" onClick={() => {
+                                setSelectedFile(item.path);
+                                setMode("files");
+                              }}>查看</button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-ghost artifact-mention-btn"
@@ -1128,7 +1200,7 @@ export function ArtifactPanel({
                   <span className="artifact-name" title={r.command}>
                     {r.command}
                   </span>
-                  <span className="artifact-size">{r.status}</span>
+                  <span className="artifact-term-status" data-status={r.status}>{r.status}</span>
                 </button>
               ))}
             </div>

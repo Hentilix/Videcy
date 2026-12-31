@@ -151,6 +151,9 @@ export function RemoteHostsSection({
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
+      {data && !data.hosts.length && (
+        <div className="artifact-empty">暂无远程主机。选择「新增主机」或从 ~/.ssh/config 导入。</div>
+      )}
       {data?.hosts.map((h) => (
         <div className="setting-row" key={h.id}>
           <div>
