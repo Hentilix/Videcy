@@ -31,7 +31,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { publicBackendId, SettingsError, SettingsManager } from "../core/settings";
 import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
-import { BUILTIN_PLUGIN_FILES,PluginHost, PluginHostError } from "../core/plugin-host";
+import { BUILTIN_PLUGIN_FILES, isBuiltinPluginFile, PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore, usageCost } from "../core/store";
 import { validateOutboundEndpointUrl } from "../core/web-guard";
@@ -521,6 +521,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         get userPluginsDir() {
           return pluginHost.userPluginsDir;
         },
+        get builtinPluginFiles() {
+          return [...BUILTIN_PLUGIN_FILES].sort();
+        },
+        isBuiltinPluginFile: (filename) => isBuiltinPluginFile(filename),
         listPluginFiles: () => pluginHost.listPluginFiles(),
         readPluginSource: (filename) => pluginHost.readPluginSource(filename),
         verifyPluginSource: (filename, source, opts) => pluginHost.verifyPluginSource(filename, source, opts),
@@ -2159,7 +2163,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const configs=pluginHost.listPluginConfigs();
       const mcp="user:mcp-client";
       return json({
-        plugins: kernel.listPlugins().map(p=>({...p,protected:BUILTIN_PLUGIN_FILES.has(basename(p.filePath??""))})),
+        plugins: kernel.listPlugins().map(p=>({...p,protected:isBuiltinPluginFile(p.filePath??"")})),
         configs:publicData(configs[mcp]?{...configs,[mcp]:mcpConfig(configs[mcp])}:configs),
         presets: kernel.listPresets().map((p) => ({
           ...publicPreset(p),
@@ -2231,7 +2235,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const pluginFileMatch = pathname.match(/^\/api\/plugins\/file\/([^/]+)$/);
     if (pluginFileMatch) {
       const filename = decodeURIComponent(pluginFileMatch[1]!);
-      if(method!=="GET"&&BUILTIN_PLUGIN_FILES.has(basename(filename.trim()).toLowerCase()))return json({error:"内置插件已保护"},403);
+      if(method!=="GET"&&isBuiltinPluginFile(filename))return json({error:"内置插件已保护"},403);
       if (method === "GET") {
         try {
           const file = await pluginHost.readPluginSource(filename);

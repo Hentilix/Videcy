@@ -263,9 +263,14 @@ export class PluginHostError extends Error {
   }
 }
 
+export function isBuiltinPluginFile(filename: string): boolean {
+  const name = basename(filename.trim().replace(/\\/g, "/")).toLowerCase();
+  return name.length > 0 && BUILTIN_PLUGIN_FILES.has(name);
+}
+
 function writablePluginName(filename: string) {
   const name = basename(filename);
-  if (BUILTIN_PLUGIN_FILES.has(name.trim().toLowerCase())) throw new PluginHostError(403, "内置插件已保护");
+  if (isBuiltinPluginFile(name)) throw new PluginHostError(403, "内置插件已保护");
   return name;
 }
 

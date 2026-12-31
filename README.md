@@ -2,7 +2,7 @@
 
 > **Personal Agentic Development Environment (ADE)** — DeepSeek Harness Microkernel × Alma Workbench Experience.
 >
-> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，Phase 6 扩展至 22 个内置插件、28 页设置。Windows x64 便携版可从源码一键打包。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
+> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，Phase 6 及远程主机扩展至 23 个内置插件、29 页设置。Windows x64 便携版可从源码一键打包。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TB
 
   subgraph Ecosystem["内置后端与本地插件 (src/backends/ & plugins/)"]
     Backends["core:backends<br/>local:harness · cli:codex · cli:agy<br/>OpenAI 兼容 · Anthropic Messages SSE · ACP"]
-    Plugins["plugins/*.ts · 22 个受保护内置插件<br/>工作区 · 工具 · 编排 · 命令 · 挂件"]
+    Plugins["plugins/*.ts · 23 个受保护内置插件<br/>工作区 · 工具 · 编排 · 命令 · 挂件"]
   end
 
   Desktop -->|管理子进程 + WebView2| HTTP
@@ -107,11 +107,11 @@ flowchart TB
 
 ## 设置中心
 
-按 `Mod+,` 打开设置中心。28 页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
+按 `Mod+,` 打开设置中心。29 页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
 
 | 导航 | 页面（按界面顺序） |
 | --- | --- |
-| 主导航（13） | 通用、聊天、外观、配色方案、语音、提供商、智能体团队、项目、技能、MCP、定时任务、快捷键、关于 Videcy |
+| 主导航（14） | 通用、聊天、外观、配色方案、语音、提供商、智能体团队、项目、远程主机、技能、MCP、定时任务、快捷键、关于 Videcy |
 | 更多（15） | 渠道桥、个人代理、联系人、图像生成、网络、数据、Token 节省、插件、网络搜索、Git、提示词模板、密钥、记忆、钩子、使用量 |
 
 按[设置中心路线图](docs/settings-roadmap.md)口径，Phase 1–5 合计 **206 项设置与能力**，包含运行时和桌面端能力。
@@ -306,7 +306,7 @@ dist/release/
 
 ## 插件开发与 Self-Extending Plugin Forge
 
-### 22 个受保护内置插件
+### 23 个受保护内置插件
 
 Phase 6 的五个可选插件默认停用。搜索「联系人」「图像生成」「睡眠整理」「渠道桥」或「个人代理」可按需启用。渠道凭据先保存在「密钥」，配置中只选择键名。渠道会话默认隐藏，空白名单拒绝所有消息，工具默认关闭。邮箱只生成待审草稿。开启个人代理后，定时任务和显式路由共用后台审批及每日预算。
 
@@ -327,6 +327,7 @@ Phase 6 的五个可选插件默认停用。搜索「联系人」「图像生成
 | `memory.ts` | 长期记忆管理与召回 |
 | `multi-opinion.ts` | 多模型比较、议事与工作流 |
 | `plugin-forge.ts` | 列出、读取、验证与安装插件 |
+| `remote-hosts.ts` | 原生 SSH 远程主机管理、远程工作区浏览、终端与 Coding Agent 调度 |
 | `scheduler.ts` | 定时任务管理与触发 |
 | `slash-commands.ts` | 斜杠命令分发、帮助和上下文压缩 |
 | `smart-router.ts` | 按规则选择后端 |
@@ -381,7 +382,7 @@ export default {
 内置 `user:plugin-forge` 插件向 Agent 与用户提供安全的自我扩展闭环：
 - **Agent 工具集**：`plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install`。
 - **斜杠命令**：`/forge` 查看当前用户插件与工坊状态。
-- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖出错时自动回滚，并默认保护全部 22 个内置插件文件（含 `lead-mode.ts`、`memory.ts`、`web-tools.ts` 和 `command-compactor.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
+- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖出错时自动回滚，并默认保护全部内置插件文件（权威清单见 `src/core/plugin-host.ts` 的 `BUILTIN_PLUGIN_FILES`，当前共 23 个，含 `lead-mode.ts`、`memory.ts`、`web-tools.ts`、`command-compactor.ts` 和 `remote-hosts.ts`）不被覆写。
 
 ---
 
@@ -413,7 +414,7 @@ git diff --check
 | `unzip -tq`、`sha256sum -c` | ZIP 与解压后 69 个文件校验通过，清单自身除外 |
 | `git diff --check` | 通过 |
 
-新解压的便携包包含 22 个受保护插件。通过 `/api/plugins` 可区分文件插件与 6 个 `core:*` 服务，`/api/health` 的 `pluginsCount` 统计两者，合计 28。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
+新解压的便携包包含 23 个受保护插件（与 `BUILTIN_PLUGIN_FILES` 集合一致）。通过 `/api/plugins` 可区分文件插件与 6 个 `core:*` 服务，`/api/health` 的 `pluginsCount` 统计两者，合计 29。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
 
 ---
 
