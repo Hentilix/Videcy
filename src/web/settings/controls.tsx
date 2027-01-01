@@ -1,3 +1,5 @@
+import { Icon } from "../icons";
+import { t } from "../i18n";
 import { authFetch } from "../PairingGate";
 import {
   useReducer,
@@ -10,7 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { SETTINGS_DEFAULTS, SETTINGS_ITEM_REGISTRY } from "../../core/settings-schema";
-import type { PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } from "../../core/types";
+import type { UiLanguage, PublicSettingsSnapshot, SettingsNamespace, SettingsResetRequest } from "../../core/types";
 
 type FieldId = { [N in SettingsNamespace]: `${N}.${keyof PublicSettingsSnapshot[N] & string}` }[SettingsNamespace];
 export const PreferenceContext = createContext<{
@@ -19,10 +21,17 @@ export const PreferenceContext = createContext<{
   reset: (request: SettingsResetRequest) => void;
 } | null>(null);
 
-export function SettingGroup({ title, children }: { title: string; children: ReactNode }) {
+export function SettingGroup({ title, actions, children, ...attrs }: {
+  title: string;
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
   return (
-    <section className="setting-group">
-      <h3>{title}</h3>
+    <section className="setting-group" {...attrs}>
+      <div className="setting-group-head">
+        <h3>{title}</h3>
+        {actions}
+      </div>
       {children}
     </section>
   );
@@ -52,7 +61,7 @@ export function SettingRow({ id, hint, children }: RowProps & { children: ReactN
       </div>
       {changed && (
         <button className="icon-btn" title={"恢复默认 · " + label} data-action="reset-setting" onClick={reset}>
-          ↺
+          <Icon name="reload" />
         </button>
       )}
       {children}
@@ -205,11 +214,13 @@ export function SendShortcutSelect() {
 }
 export function InlineConfirm({
   message,
-  label = "确认恢复",
+  lang = "zh-CN",
+  label = t(lang, "confirmReset"),
   onConfirm,
   onCancel,
 }: {
   message: string;
+  lang?: UiLanguage;
   label?: string;
   onConfirm: () => void;
   onCancel: () => void;
@@ -218,7 +229,7 @@ export function InlineConfirm({
     <div className="inline-confirm">
       <span>{message}</span>
       <button className="btn" data-action="cancel-reset" onClick={onCancel}>
-        取消
+        {t(lang, "cancel")}
       </button>
       <button className="btn btn-danger" data-action="confirm-reset" onClick={onConfirm}>
         {label}

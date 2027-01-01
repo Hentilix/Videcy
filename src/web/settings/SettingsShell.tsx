@@ -239,15 +239,15 @@ export function SettingsShell(props: SettingsModalProps) {
           className="setting-row"
           onClick={() => navigate(item.tab, item.id)}
         >
-          {item.label}
-          <small>{tabs[item.tab]} ›</small>
+          <span>{item.label}</span>
+          <span className="settings-row-meta">{tabs[item.tab]}<Icon name="forward" /></span>
         </button>
       ))}
-      {!results.length && <p>未找到匹配的设置</p>}
+      {!results.length && <p className="settings-empty">{t(lang, "emptySearch")}</p>}
     </>
   );
   const close = (
-    <button className="icon-btn" aria-label="关闭设置" onClick={onClose}>
+    <button className="icon-btn" aria-label={t(lang, "closeSettings")} onClick={onClose}>
       <Icon name="close" />
     </button>
   );
@@ -285,12 +285,12 @@ export function SettingsShell(props: SettingsModalProps) {
           }
         }}
       >
-        <nav className="settings-nav" aria-label="设置分区">
+        <nav className="settings-nav" aria-label={t(lang, "settingsSections")}>
           <div className="settings-nav-search">
             <h2>{t(lang,"settings")}{close}</h2>
             <input
               data-action="settings-search"
-              aria-label="搜索设置"
+              aria-label={t(lang, "search")}
               placeholder={t(lang,"search")}
               value={query}
               disabled={busy}
@@ -306,7 +306,7 @@ export function SettingsShell(props: SettingsModalProps) {
           </div>
           {names.filter((t) => !MORE_TABS.has(t)).map(nav)}
           <details className="settings-nav-more" open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
-            <summary>更多</summary>
+            <summary>{t(lang, "more")}</summary>
             {names.filter((t) => MORE_TABS.has(t)).map(nav)}
           </details>
         </nav>
@@ -323,36 +323,37 @@ export function SettingsShell(props: SettingsModalProps) {
                 }
               }}
             >
-              ‹ 返回
+              <Icon name="back" />{t(lang, "back")}
             </button>
             <h2>
               {searching ? (
-                "搜索结果"
+                t(lang, "searchResults")
               ) : path.length ? (
                 <span data-breadcrumb="">
                   <button className="btn btn-ghost" onClick={() => open()}>
                     {tabs[tab]}
-                  </button>{" "}
-                  ›{" "}
+                  </button>
+                  <Icon name="forward" />
                   {path.length > 1 ? (
                     <>
                       <button className="btn btn-ghost" onClick={() => open(path[0])}>
                         {provider?.name}
-                      </button>{" "}
-                      › {path[1]}
+                      </button>
+                      <Icon name="forward" />
+                      <code>{path[1]}</code>
                     </>
                   ) : tab !== "providers" ? (
                     path[0]
                   ) : (
-                    (provider?.name ?? "新建提供商")
+                    (provider?.name ?? t(lang, "newProvider"))
                   )}
                 </span>
               ) : template ? (
                 <>
                   <button className="btn btn-ghost" onClick={() => setTemplate(undefined)}>
                     {tabs[tab]}
-                  </button>{" "}
-                  › 填写变量
+                  </button>
+                  <Icon name="forward" />{t(lang, "fillVariables")}
                 </>
               ) : (
                 tabs[tab]
@@ -365,18 +366,19 @@ export function SettingsShell(props: SettingsModalProps) {
                 data-action="reset-page"
                 onClick={() => setConfirm("page")}
               >
-                恢复本页默认
+                {t(lang, "resetPage")}
               </button>
             )}
             {close}
           </header>
           {readOnly && <div role="alert" data-settings-locked="">
-            只读模式 · {settings.secretStorage.error}。部分设置显示默认值。
-            <button className="btn" onClick={onRetry}>重新读取</button>
+            <span>{t(lang, "readOnly", { error: settings.secretStorage.error ?? "" })}</span>
+            <button className="btn" onClick={onRetry}>{t(lang, "reloadSettings")}</button>
           </div>}
           {danger && (
             <InlineConfirm
-              label="确认"
+              lang={lang}
+              label={t(lang, "confirm")}
               message={danger.message}
               onCancel={() => setDanger(undefined)}
               onConfirm={() => {
@@ -387,7 +389,8 @@ export function SettingsShell(props: SettingsModalProps) {
           )}
           {confirm && (
             <InlineConfirm
-              message={confirm === "all" ? "恢复全部偏好？将保留密钥、提供商、模板和会话。" : "恢复本页所有默认设置？"}
+              lang={lang}
+              message={t(lang, confirm === "all" ? "resetAllPrompt" : "resetPagePrompt")}
               onCancel={() => setConfirm(undefined)}
               onConfirm={() => reset(confirm === "all" ? { scope: "all" } : { targets })}
             />
