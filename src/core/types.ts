@@ -588,7 +588,35 @@ export interface ToolMetadata {
 
 export type Disposable = () => void | Promise<void>;
 
-export interface PluginStatus {
+export interface PluginLinks {
+  homepage?: string;
+  repository?: string;
+  docs?: string;
+  issues?: string;
+}
+
+export type PluginSourceType = "core" | "builtin" | "user-file" | "user-directory";
+
+export interface PluginHookSummary {
+  pluginName: string;
+  stage: "beforeRun" | "afterRun";
+  priority: number;
+}
+
+export interface PluginMetadata {
+  displayName?: string;
+  version?: string;
+  author?: string;
+  category?: string;
+  icon?: string;
+  links?: PluginLinks;
+}
+
+export interface PluginStatus extends PluginMetadata {
+  sourceType?: PluginSourceType;
+  filename?: string;
+  directorySlug?: string;
+  hasReadme?: boolean;
   defaultDisabled?: boolean;
   protected?: boolean;
   configSchema?: PluginConfigFieldSchema[];
@@ -623,7 +651,8 @@ export interface PluginVerifyResult {
   durationMs: number;
 }
 
-export interface DirectoryPluginManifest {
+export interface DirectoryPluginManifest extends PluginMetadata {
+  readme?: string;
   name: string;
   description?: string;
   scope?: "on-demand" | "mode";
@@ -851,6 +880,7 @@ export interface KernelView {
   listTools(): ToolMetadata[];
   callTool(name: string, args: unknown, ctx: ToolExecutionContext): Promise<ToolExecutionResult>;
   listPlugins(): PluginStatus[];
+  listPluginHooks(): PluginHookSummary[];
   listServices(): string[];
   getService<T = unknown>(key: string): T | undefined;
 }
@@ -873,7 +903,8 @@ export interface PluginContext {
   on<K extends keyof KernelEventMap>(event: K, handler: (payload: KernelEventMap[K]) => void): void;
 }
 
-export interface VidecyPlugin {
+export interface VidecyPlugin extends PluginMetadata {
+  readme?: string;
   defaultDisabled?: boolean;
   configSchema?: PluginConfigFieldSchema[];
   name: string;

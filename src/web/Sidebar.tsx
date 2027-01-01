@@ -69,6 +69,31 @@ type Props = {
   forward?: () => void;
 };
 export function Sidebar(p: Props) {
+  const [openMenu, setOpenMenu] = useState<{ id: string; top: number; left: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!openMenu) return;
+    const menu = document.querySelector<HTMLElement>(".session-actions.is-open");
+    if (!menu) { setOpenMenu(null); return; }
+    const trigger = menu.parentElement!.querySelector<HTMLButtonElement>(".session-more-btn")!;
+    const list = menu.closest(".session-list")!;
+    const close = () => setOpenMenu(null);
+    function outside(e: Event) {
+      if (!menu!.contains(e.target as Node) && !trigger.contains(e.target as Node)) close();
+    }
+    function escape(e: KeyboardEvent) {
+      if (e.key === "Escape") { close(); trigger.focus(); }
+    }
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", escape);
+    list.addEventListener("scroll", close);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", escape);
+      list.removeEventListener("scroll", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [openMenu, p.pendingDeleteId, p.editor]);
   const [more, setMore] = useState<Record<string, boolean>>({});
   const selectedHost = p.remoteHosts.find(h=>h.id===p.selectedRemoteHostId);
   const deviceName = selectedHost?.name ?? p.hostname;
@@ -123,6 +148,8 @@ export function Sidebar(p: Props) {
 
   function row(s: SessionRecord, depth: number, order: number) {
     const busy = p.locked(s.id);
+    const editor = p.editor(s.id);
+    const menuOpen = openMenu?.id === s.id && !editor && !p.pendingDeleteId;
     const run = p.runs[s.id];
     const buttons: [string, IconName, string, () => void][] = [
       ["favorite", "favorite", s.favorite ? "取消收藏" : "收藏", () => p.patch(s.id, { favorite: !s.favorite })],
@@ -137,6 +164,7 @@ export function Sidebar(p: Props) {
         key={s.id}
         style={{ order, paddingLeft: 10 + Math.min(depth, 3) * 14 }}
         data-session-id={s.id}
+        data-menu-open={menuOpen}
         data-backend={s.backendId}
         data-group={s.groupName}
         className={"session-item" + (s.id === p.activeId ? " active" : "") + (p.busy ? " disabled" : "")}
@@ -169,8 +197,23 @@ export function Sidebar(p: Props) {
         {s.remoteHostId && <small className="session-remote-tag">{p.remoteHosts.find(h=>h.id===s.remoteHostId)?.name ?? "远程"}</small>}
         {s.workerRole && <small className="session-worker-tag">{s.workerRole}</small>}
         {!!run?.queue.length && <span className="session-queue-badge">+{run.queue.length}</span>}
-        <time>{relativeTime(s.updatedAt, now)}</time>
-        <div className="session-actions" onClick={(e) => e.stopPropagation()}>
+        <div className="session-trailing">
+          <time>{relativeTime(s.updatedAt, now)}</time>
+          <button type="button" className="session-more-btn" data-action="session-menu"
+            title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded={menuOpen} disabled={busy}
+            onClick={e => {
+              e.stopPropagation();
+              if (menuOpen) { setOpenMenu(null); return; }
+              const rect = e.currentTarget.getBoundingClientRect();
+              const menu = e.currentTarget.parentElement!.nextElementSibling!.getBoundingClientRect();
+              const top = rect.bottom + 4 + menu.height <= window.innerHeight - 4
+                ? rect.bottom + 4 : Math.max(4, rect.top - menu.height - 4);
+              setOpenMenu({ id: s.id, top, left: Math.max(4, rect.right - menu.width) });
+            }}><Icon name="more" /></button>
+        </div>
+        <div className={"session-actions" + (menuOpen ? " is-open" : "")} role="menu"
+          style={menuOpen ? { top: openMenu.top, left: openMenu.left } : undefined}
+          onClick={(e) => e.stopPropagation()}>
           {buttons.map(([action, icon, title, click]) => (
             <button
               key={action}
@@ -178,13 +221,14 @@ export function Sidebar(p: Props) {
               title={title}
               aria-label={title}
               disabled={busy}
-              onClick={click}
+              role="menuitem"
+              onClick={() => { setOpenMenu(null); click(); }}
             >
-              <Icon name={icon} />
+              <Icon name={icon} /><span>{title}</span>
             </button>
           ))}
         </div>
-        {p.editor(s.id)}
+        {editor}
         </>}
       </div>
     );

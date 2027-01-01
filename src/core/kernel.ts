@@ -14,6 +14,8 @@ import type {
   PluginContext,
   PluginRoute,
   PluginStatus,
+  PluginMetadata,
+  PluginHookSummary,
   PluginWidget,
   RegisteredPluginRoute,
   RunHookContext,
@@ -42,6 +44,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object") return false;
   const proto = Object.getPrototypeOf(value);
   return proto === null || proto === Object.prototype;
+}
+
+export function pluginMetadata(input: PluginMetadata): PluginMetadata {
+  const result: PluginMetadata = {};
+  for (const key of ["displayName", "version", "author", "category", "icon"] as const) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) result[key] = value.trim();
+  }
+  if (isPlainObject(input.links)) {
+    for (const key of ["homepage", "repository", "docs", "issues"] as const) {
+      const value = input.links[key];
+      if (typeof value === "string" && value.trim()) (result.links ??= {})[key] = value.trim();
+    }
+  }
+  return result;
 }
 
 function normalizeToolDefinition(pluginName: string, tool: ToolDefinition): RegisteredTool {
@@ -500,9 +517,11 @@ export class VidecyKernel implements KernelView {
     if (this.scopes.has(name)) await this.unmountPlugin(name);
     const scope = new PluginScope(name);
     const stage: RegistrationStage = { checks: [], writes: [], committed: false };
+    let metadata: PluginMetadata = {};
     let description: string | undefined;
     let dependencies: string[] | undefined;
     try {
+      metadata = pluginMetadata(plugin);
       description = plugin.description;
       if (description !== undefined && typeof description !== "string") {
         description = undefined;
@@ -521,7 +540,7 @@ export class VidecyKernel implements KernelView {
       }
       if (options?.canMount && !options.canMount()) {
         await scope.dispose(this.disposeTimeoutMs);
-        return { name, filePath, description, dependencies, status: "disabled", loadedAt: Date.now(), disposablesCount: 0 };
+        return { ...metadata, name, filePath, description, dependencies, status: "disabled", loadedAt: Date.now(), disposablesCount: 0 };
       }
       if (dependencies) this.checkDependencies(name, dependencies);
       // Every potentially conflicting registration is checked before publishing any of them.
@@ -530,7 +549,7 @@ export class VidecyKernel implements KernelView {
       for (const write of stage.writes) write();
       this.scopes.set(name, scope);
       const status: PluginStatus = {
-        name, filePath, description, dependencies, defaultDisabled: plugin.defaultDisabled, configSchema:plugin.configSchema, status: "loaded",
+        ...metadata, name, filePath, description, dependencies, defaultDisabled: plugin.defaultDisabled, configSchema:plugin.configSchema, status: "loaded",
         loadedAt: Date.now(), disposablesCount: scope.size,
       };
       this.pluginStatuses.set(name, structuredClone(status));
@@ -538,7 +557,7 @@ export class VidecyKernel implements KernelView {
       return status;
     } catch (err) {
       await scope.dispose(this.disposeTimeoutMs);
-      return this.recordPluginError(name, filePath, toSafeError(err).message, description, dependencies);
+      return this.recordPluginError(name, filePath, toSafeError(err).message, description, dependencies, metadata);
     } finally {
       stage.checks.length = stage.writes.length = 0;
     }
@@ -546,9 +565,11 @@ export class VidecyKernel implements KernelView {
 
   async markPluginDisabled(
     name: string, filePath?: string, description?: string, dependencies?: string[], error?: string, defaultDisabled?: boolean,
+    plugin?: PluginMetadata & Pick<PluginStatus, "configSchema">,
   ): Promise<PluginStatus> {
     await this.unmountPlugin(name);
     const status: PluginStatus = {
+      ...pluginMetadata(plugin ?? {}), configSchema: plugin?.configSchema,
       name, filePath, description,
       dependencies: validDependencies(dependencies) ? dependencies : undefined,
       status: "disabled", defaultDisabled, error, loadedAt: Date.now(), disposablesCount: 0,
@@ -560,8 +581,10 @@ export class VidecyKernel implements KernelView {
 
   recordPluginError(
     name: string, filePath: string | undefined, error: string, description?: string, dependencies?: string[],
+    metadata: PluginMetadata = {},
   ): PluginStatus {
     const status: PluginStatus = {
+      ...pluginMetadata(metadata),
       name, filePath, description,
       dependencies: validDependencies(dependencies) ? dependencies : undefined,
       status: "error",
@@ -814,6 +837,13 @@ export class VidecyKernel implements KernelView {
       return { kind: "method_not_allowed", allowedMethods };
     }
     return { kind: "not_found" };
+  }
+
+  listPluginHooks(): PluginHookSummary[] {
+    return [
+      ...this.beforeRunHooks.map(({ pluginName, priority }) => ({ pluginName, priority, stage: "beforeRun" as const })),
+      ...this.afterRunHooks.map(({ pluginName, priority }) => ({ pluginName, priority, stage: "afterRun" as const })),
+    ];
   }
 
   listPlugins(): PluginStatus[] {

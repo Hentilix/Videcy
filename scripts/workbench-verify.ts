@@ -122,6 +122,13 @@ async function wait(check: () => unknown, label: string) {
   }
   throw new Error("Timeout: " + label + "\n" + document.body.textContent?.slice(-500));
 }
+async function enterStudioDeveloper() {
+  await wait(() => document.querySelector(".plugin-center .plugin-detail"), "default plugin details");
+  assert.equal(document.querySelector(".code-editor, .plugin-editor"), null);
+  assert.ok(!get(".plugins-list").textContent?.includes("disposables:"));
+  get('[data-action="toggle-dev-mode"]').click();
+  await wait(() => document.querySelector(".plugin-editor"), "enter developer studio");
+}
 async function type(value: string) {
   Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(area(), value);
   area().dispatchEvent(new window.Event("input", { bubbles: true }));
@@ -1556,6 +1563,7 @@ try {
     return init?.method === "DELETE" ? request("/api/unknown", init) : request("/api/plugins/file/missing.ts");
   };
   get(".studio-toggle").click();
+  await enterStudioDeveloper();
   await wait(() => document.querySelector(".notice-err")?.textContent?.includes("404"), "file load failure");
   assert.equal(get<HTMLTextAreaElement>(".code-editor").value, "");
   intercept = (url, init) => init?.method === "DELETE" ? request("/api/unknown", init) : undefined;
@@ -2130,7 +2138,7 @@ try {
   get(".command-palette-backdrop").click();
   await closedPalette();
   await pick("action:plugins");
-  assert.ok(document.querySelector(".plugin-editor"));
+  assert.ok(document.querySelector(".plugins-pane .plugin-detail"));
   await pick("action:chat");
   assert.ok(document.querySelector(".workbench"));
   await pick("action:inspector");
@@ -2746,22 +2754,33 @@ try {
   console.log("PASS · four widget slots dispatch registered commands · Markdown feedback closes · zero runs");
 
   get(".studio-toggle").click();
-  await wait(() => document.querySelector(".plugin-editor .config-editor"), "load config");
+  await wait(() => document.querySelector(".plugin-detail"), "load plugin details");
   const card = (name:string) => all(".plugin-card").find(c => c.querySelector("strong")?.textContent === name)!;
   const toggle = () => card("user:probe").querySelector<HTMLButtonElement>('[data-action="toggle-plugin"]')!;
   assert.equal(card("core:backends").querySelector('[data-action="toggle-plugin"]'),null);
-  assert.ok(card("core:backends").textContent?.includes("内置核心"));
-  assert.ok(card("user:probe").textContent?.includes("core:backends"));
+  assert.ok(card("core:backends").textContent?.includes("核心引擎"));
+  card("user:probe").querySelector<HTMLButtonElement>(".plugin-select")!.click();
+  await wait(() => document.querySelector(".plugin-meta-grid")?.textContent?.includes("core:backends · 已启用"), "live dependency");
+  assert.equal(card("user:probe").querySelector("[data-cap-kind]"), null);
   assert.equal(toggle().textContent,"禁用");
   toggle().click();
   await wait(() => card("user:probe")?.matches(".disabled") && card("user:probe").querySelector(".badge-disabled") &&
     !document.querySelector(".header-widgets") && !toggle().disabled, "disabled");
   assert.equal(toggle().textContent,"启用");
+  assert.ok(get(".plugin-detail").textContent?.includes("启用后查看激活能力"));
   assert.equal(studio.kernel.listCommands().length,0);
   toggle().click();
   await wait(() => card("user:probe")?.matches(".loaded") && document.querySelector(".header-widgets") && !toggle().disabled, "enabled");
   console.log("PASS · core protected · local plugin disables and remounts with dependency metadata");
 
+  get('[data-action="enter-dev-studio"]').click();
+  await wait(() => document.querySelector(".plugin-editor .config-editor"), "load config");
+  async function checkLoadedCard(name: string) {
+    await wait(() => document.querySelector(".notice-ok") && document.querySelector(".file-item.active"), "saved " + name);
+    get('[data-action="exit-dev-studio"]').click();
+    await wait(() => card(name)?.matches(".loaded"), "mounted " + name);
+    await enterStudioDeveloper();
+  }
   const saveConfig = () => get<HTMLButtonElement>('[data-action="save-config"]');
   get(".editor-actions .btn-primary.btn-curtain");
   assertNoCurtain(".toolbar-btn-danger", ".editor-tab", ".file-item");
@@ -2856,7 +2875,7 @@ try {
     const code = get<HTMLTextAreaElement>(".code-editor").value;
     assert.ok(code.includes(["registerCommand","onBeforeRun","registerWidget"][index]!));
     get(".editor-actions .btn-primary").click();
-    await wait(() => card("user:example-" + index)?.matches(".loaded") && document.querySelector(".notice-ok"),"mount " + filename);
+    await checkLoadedCard("user:example-" + index);
   }
   assert.ok(studio.kernel.listCommands().some(c => c.name === "ping"));
   assert.ok(studio.kernel.hasBeforeRunHooks);
@@ -2868,8 +2887,8 @@ try {
   const oldSource = get<HTMLTextAreaElement>(".code-editor").value;
   await editStudio(".code-editor",oldSource.replace("user:example-2","user:renamed"));
   get(".editor-actions .btn-primary").click();
-  await wait(() => card("user:renamed")?.matches(".loaded") &&
-    document.querySelector(".plugin-config-box label")?.textContent?.includes("user:renamed"), "renamed plugin");
+  await checkLoadedCard("user:renamed");
+  await wait(() => document.querySelector(".plugin-config-box label")?.textContent?.includes("user:renamed"), "renamed plugin");
   assert.deepEqual(JSON.parse(get<HTMLTextAreaElement>(".config-editor").value),{});
   saveConfig().click();
   await wait(() => configWrites === 2 && !saveConfig().disabled,"save renamed config");
@@ -2889,7 +2908,7 @@ try {
       if (ext === "mts") assert.match(code,/import type/);
       else assert.doesNotMatch(code,/import type|: VidecyPlugin|satisfies VidecyPlugin/);
       get(".editor-actions .btn-primary").click();
-      await wait(() => card("user:" + stem)?.matches(".loaded") && document.querySelector(".notice-ok"),"save " + filename);
+      await checkLoadedCard("user:" + stem);
       await studio.pluginHost.deletePlugin(filename);
     }
   }
@@ -2935,8 +2954,13 @@ try {
 const r17Dir = await mkdtemp(resolve(tmpdir(), "videcy-r17-"));
 await Bun.write(resolve(r17Dir, "omni.ts"), `export default {
   name: "user:r17-omni",
-  description: "All-in-one capability demo",
+  description: "All-in-one capability demo", version: "3.7", displayName: "Omni", author: "Offline",
+  readme: "**Guide** [unsafe](javascript:alert(1)) [safe](https://example.org/guide)",
+  links: { homepage: "https://example.org/", docs: "javascript:alert(1)" },
+  configSchema: [{ key: "title", type: "string", label: "名称" }],
   setup(ctx) {
+    ctx.onBeforeRun(() => {}, 7);
+    ctx.onAfterRun(() => {}, 12);
     ctx.registerCommand({ name: "omni", description: "Omni command", run: () => "omni-ok" });
     ctx.registerPreset({ id: "omni-preset", name: "Omni Agent", instructions: "Act cleanly." });
     ctx.registerWidget({ id: "omni-w", title: "Omni Panel", slot: "sidebar", render: () => ({ badge: "R17" }) });
@@ -2954,6 +2978,8 @@ await Bun.write(resolve(r17Dir, "omni.ts"), `export default {
   },
 };`);
 const r17App = await createVidecyApp({ cwd: process.cwd(), pluginsDir: r17Dir, dbPath: ":memory:", watchPlugins: false });
+const guideDir = await r17App.pluginHost.saveDirectoryPlugin("guide", { name: "user:guide", entry: "prompt.md" },
+  { "prompt.md": "Private plugin instructions", "README.md": "**Directory guide** [no](javascript:alert(1))" });
 const r17Downloads: Array<{ filename: string; blob: Blob }> = [];
 const r17CaptureDownload = (event: MouseEvent) => {
   const link = event.target as HTMLElement;
@@ -2964,11 +2990,19 @@ const r17CaptureDownload = (event: MouseEvent) => {
   if (blob) r17Downloads.push({ filename: link.getAttribute("download")!, blob });
 };
 document.addEventListener("click", r17CaptureDownload);
+let studioFileRequests = 0;
+const releaseGuide = Promise.withResolvers<void>();
+let delayedGuide: Response | undefined;
 const initialFileRead = Promise.withResolvers<void>();
 const releaseInitialFile = Promise.withResolvers<void>();
 const deliveredInitialFile = Promise.withResolvers<void>();
 intercept = async (url, init) => {
+  if (url.startsWith("/api/plugins/file/")) studioFileRequests++;
   const response = await r17App.fetch(new Request("http://localhost" + url, init));
+  if (url === "/api/plugins/user%3Aguide/readme" && !delayedGuide) {
+    delayedGuide = response;
+    await releaseGuide.promise;
+  }
   if (url === "/api/plugins/file/omni.ts" && !init?.method) {
     initialFileRead.resolve();
     await releaseInitialFile.promise;
@@ -2983,8 +3017,15 @@ try {
 
   // 1. Plugin Studio capability panorama
   get(".studio-toggle").click();
-  await wait(() => r17Card("user:r17-omni")?.querySelector('[data-cap-kind="tool"]'), "r17 capability pills");
-  const omniCard = r17Card("user:r17-omni")!;
+  await wait(() => document.querySelector(".plugin-readme strong"), "safe README");
+  assert.equal(studioFileRequests, 0);
+  assert.equal(document.querySelector(".code-editor, .plugin-editor, .plugin-card [data-cap-kind]"), null);
+  assert.ok(!get(".plugins-list").textContent?.includes("disposables:"));
+  const omniCard = get(".plugin-detail");
+  for (const label of ["Omni", "3.7", "Offline", "本地单文件", "已启用"]) assert.ok(omniCard.textContent?.includes(label));
+  assert.equal(get(".plugin-readme strong").textContent, "Guide");
+  assert.deepEqual(all(".plugin-detail a").map(a => a.getAttribute("href")), ["https://example.org/guide", "https://example.org/"]);
+  assert.deepEqual(all('[data-cap-kind="hook"]').map(el => el.textContent), ["对话前拦截 · 优先级 7", "回复后处理 · 优先级 12"]);
   const toolPill = omniCard.querySelector('[data-cap-kind="tool"]')!;
   assert.ok(toolPill.textContent?.includes("omni_read"), toolPill.textContent ?? "");
   assert.ok(toolPill.textContent?.includes("Read a workspace target path"), toolPill.textContent ?? "");
@@ -2995,8 +3036,55 @@ try {
   assert.ok(omniCard.querySelector('[data-cap-kind="preset"]')?.textContent?.includes("Omni Agent"));
   console.log("PASS · Plugin Studio renders Tools (desc + params), Routes, Commands, Widgets and Presets per plugin");
 
+  choose(".plugin-catalog-tools select", "local");
+  await wait(() => all(".plugin-card").length === 2, "filter user plugins");
+  await editStudio(".plugin-catalog-tools input", "guide");
+  await wait(() => delayedGuide && all(".plugin-card").length === 1, "delay directory README");
+  assert.equal(document.querySelector('[data-action="enter-dev-studio"]'), null);
+  await editStudio(".plugin-catalog-tools input", "omni");
+  await wait(() => document.querySelector(".plugin-readme strong")?.textContent === "Guide", "switch back to file");
+  releaseGuide.resolve();
+  await wait(() => delayedGuide?.bodyUsed, "consume stale directory README");
+  assert.equal(get(".plugin-readme strong").textContent, "Guide");
+  await editStudio(".plugin-catalog-tools input", "");
+  r17Card("user:guide")!.querySelector<HTMLButtonElement>(".plugin-select")!.click();
+  await wait(() => document.querySelector(".plugin-readme strong")?.textContent === "Directory guide", "directory documentation");
+  assert.equal(document.querySelector(".plugin-readme a"), null);
+  assert.ok(!get(".plugin-detail").textContent?.includes("Private plugin instructions"));
+  assert.ok(get(".plugin-detail").textContent?.includes("未标注版本"));
+  get('[data-action="delete-plugin"]').click();
+  await wait(() => document.querySelector("[data-confirm-delete-plugin]"), "confirm directory deletion");
+  get("[data-confirm-delete-plugin] .btn-danger").click();
+  await wait(() => !r17Card("user:guide") && r17Card("user:r17-omni")?.matches(".active"), "delete directory from details");
+  assert.equal(await Bun.file(resolve(guideDir.dir, "manifest.json")).exists(), false);
+  console.log("PASS · filtered plugin details, safe Markdown, stale README isolation and confirmed directory deletion");
+
+  buttons("配置管理")[0].click();
+  await wait(() => document.querySelector(".plugin-config-form input"), "configuration form");
+  await editStudio(".plugin-config-form input", "draft");
+  buttons("原始 JSON")[0].click();
+  await wait(() => document.querySelector(".plugin-config-form textarea"), "configuration JSON");
+  assert.deepEqual(JSON.parse(get<HTMLTextAreaElement>(".plugin-config-form textarea").value), { title: "draft" });
+  await editStudio(".plugin-config-form textarea", "[]");
+  assert.equal(get<HTMLButtonElement>('[data-action="save-detail-config"]').disabled, true);
+  await editStudio(".plugin-config-form textarea", '{"title":"persisted"}');
+  get(".studio-toggle").click();
+  await wait(() => document.querySelector(".composer"), "leave plugin center");
+  get(".studio-toggle").click();
+  await wait(() => document.querySelector(".plugin-config-form input"), "restore detail config draft");
+  assert.equal(get<HTMLInputElement>(".plugin-config-form input").value, "persisted");
+  get(".plugin-config-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await wait(() => document.querySelector(".notice-ok"), "detail config saved");
+  assert.deepEqual(r17App.pluginHost.getPluginConfig("user:r17-omni"), {title: "persisted"});
+  buttons("概览与说明")[0].click();
+  await wait(() => document.querySelector(".plugin-readme strong"), "return to overview");
+  get('[data-action="reload-plugin"]').click();
+  await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("已重载"), "reload from details");
+  assert.equal(studioFileRequests, 0);
   // 2. One-click starter plugin template -> Verify -> Save & Hot-Reload
+  await enterStudioDeveloper();
   await initialFileRead.promise;
+  assert.equal(studioFileRequests, 1, "a metadata refresh must not start a second automatic read");
   get('[data-action="new-plugin-template"]').click();
   await wait(() => get(".editor-toolbar strong").textContent === "custom-plugin.ts", "starter template loaded");
   releaseInitialFile.resolve();
@@ -3010,9 +3098,20 @@ try {
   get<HTMLButtonElement>('.editor-actions [data-action="verify-plugin"]').click();
   await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("user:custom-plugin"), "starter verify ok");
   get<HTMLButtonElement>(".editor-actions .btn-primary").click();
-  await wait(() => r17Card("user:custom-plugin")?.matches(".loaded") &&
-    r17Card("user:custom-plugin")?.querySelector('[data-cap-kind="tool"]') &&
-    r17Card("user:custom-plugin")?.querySelector('[data-cap-kind="route"]'), "starter hot-reloaded with capabilities");
+  await wait(() => document.querySelector(".file-item.active")?.textContent === "custom-plugin.ts" &&
+    document.querySelector(".notice-ok")?.textContent?.includes("Hot-reloaded"), "starter saved");
+  get('[data-action="exit-dev-studio"]').click();
+  await wait(() => r17Card("user:custom-plugin")?.matches(".loaded.active") &&
+    document.querySelector('.plugin-detail [data-cap-kind="tool"]') &&
+    document.querySelector('.plugin-detail [data-cap-kind="route"]'), "starter hot-reloaded with capabilities");
+  assert.ok(get(".plugin-guide").textContent?.includes("/custom-plugin-ping"));
+  assert.ok(!get(".plugin-guide").textContent?.includes("registerTool"));
+  get('[data-action="delete-plugin"]').click();
+  await wait(() => document.querySelector("[data-confirm-delete-plugin]"), "inline plugin delete confirmation");
+  assert.ok(await Bun.file(resolve(r17Dir, "custom-plugin.ts")).exists());
+  get("[data-confirm-delete-plugin] .btn-danger").click();
+  await wait(() => !r17Card("user:custom-plugin"), "delete from center");
+  assert.ok(!await Bun.file(resolve(r17Dir, "custom-plugin.ts")).exists());
   console.log("PASS · New Plugin Template prefills valid skeleton -> Verify -> Save & Hot-Reload displays live capabilities");
 
   // 3. Session JSON export & import round-trip + error recovery
@@ -6541,6 +6640,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
   try {
     await wait(() => document.querySelector(".session-item.active") && document.querySelector(".composer"), "chat ready");
     get(".studio-toggle").click();
+    await enterStudioDeveloper();
     await wait(() => document.querySelector(".file-item.active"), "initial plugin loaded");
     get('[data-action="new-plugin-template"]').click();
     await wait(() => get(".editor-toolbar strong").textContent === "custom-plugin.ts", "new plugin template");
@@ -6562,6 +6662,202 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
     root.unmount();
     intercept = undefined;
     await server.close();
+  }
+}
+
+// Hold real responses so edits in the other view can race a completed disk write.
+{
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-studio-reload-"));
+  const path = resolve(dir, "sample.ts");
+  const v1 = 'export default {name:"sample", version:"1", setup(){}}';
+  const v2 = v1.replace('"1"', '"2"');
+  await Bun.write(path, v1);
+  const server = await createVidecyApp({ cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false });
+  server.store.createSession({ title: "Studio reload", cwd: process.cwd(), backendId: "local:harness" });
+  const releaseConfig = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let saving = false, reads = 0;
+  intercept = async (url, init) => {
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (url === "/api/plugins/sample/config" && init?.method === "PUT" && res.ok) {
+      saving = true;
+      await releaseConfig.promise;
+    }
+    if (url === "/api/plugins/file/sample.ts" && (init?.method ?? "GET") === "GET" && ++reads === 2)
+      await releaseRead.promise;
+    return res;
+  };
+  const root = mount();
+  const code = () => get<HTMLTextAreaElement>(".code-editor").value;
+  const save = () => get<HTMLButtonElement>('.editor-actions [title="Save & Hot-Reload"]');
+  async function backToDetail() {
+    get('[data-action="exit-dev-studio"]').click();
+    await wait(() => document.querySelector('[data-action="reload-plugin"]'), "sample detail");
+  }
+  async function reload() {
+    get('[data-action="reload-plugin"]').click();
+    await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("已重载") &&
+      !get<HTMLButtonElement>('[data-action="reload-plugin"]').disabled, "sample reloaded");
+  }
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "reload fixture ready");
+    get(".studio-toggle").click();
+    await enterStudioDeveloper();
+    await wait(() => code() === v1, "load sample v1");
+    await editStudio(".config-editor", '{"dev":1}');
+    await backToDetail();
+    buttons("配置管理")[0].click();
+    await wait(() => document.querySelector(".plugin-config-form textarea"), "detail JSON");
+    assert.equal(get<HTMLTextAreaElement>(".plugin-config-form textarea").value, '{"dev":1}');
+    await editStudio(".plugin-config-form textarea", '{"detail":2}');
+    get(".plugin-config-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    await wait(() => saving, "hold detail PUT");
+    await enterStudioDeveloper();
+    assert.equal(get<HTMLTextAreaElement>(".config-editor").value, '{"detail":2}');
+    await editStudio(".config-editor", '{"dev":3}');
+    releaseConfig.resolve();
+    await wait(() => !get<HTMLButtonElement>('[data-action="save-config"]').disabled, "detail PUT settled");
+    assert.deepEqual(server.pluginHost.getPluginConfig("sample"), {detail: 2});
+    assert.equal(get<HTMLTextAreaElement>(".config-editor").value, '{"dev":3}');
+    assert.ok(!document.querySelector(".plugin-editor .notice-ok"), "unsaved edits must not appear saved");
+    console.log("PASS · delayed detail config save preserves newer developer edits");
+
+    await backToDetail();
+    await Bun.write(path, v2);
+    await reload();
+    assert.equal(reads, 1, "details must not fetch source");
+    await enterStudioDeveloper();
+    assert.ok(save().disabled, "cannot save the old source while rereading");
+    assert.equal(get<HTMLTextAreaElement>(".config-editor").value, '{"dev":3}');
+    await editStudio(".config-editor", '{"dev":4}');
+    releaseRead.resolve();
+    await wait(() => code() === v2 && !save().disabled, "developer reopens disk v2");
+    assert.equal(get<HTMLTextAreaElement>(".config-editor").value, '{"dev":4}');
+    save().click();
+    await wait(() => document.querySelector(".notice-ok")?.textContent?.includes("Hot-reloaded"), "save v2");
+    assert.equal(await Bun.file(path).text(), v2);
+    console.log("PASS · detail reload invalidates clean source without losing config or reverting disk");
+
+    const draft = v2 + "\n// unsaved";
+    await editStudio(".code-editor", draft);
+    await backToDetail();
+    await Bun.write(path, v1);
+    await reload();
+    get('[data-action="enter-dev-studio"]').click();
+    await wait(() => document.querySelector(".code-editor"), "return to local draft");
+    assert.equal(code(), draft);
+    assert.ok(save().disabled);
+    assert.ok(get(".plugin-editor [role=alert]").textContent?.includes("草稿"));
+    assert.equal(reads, 2);
+    assert.equal(await Bun.file(path).text(), v1);
+    buttons("丢弃草稿并读取磁盘")[0].click();
+    await wait(() => code() === v1 && !save().disabled, "discard draft for disk copy");
+    await editStudio(".code-editor", draft);
+    await backToDetail();
+    await reload();
+    await enterStudioDeveloper();
+    buttons("用草稿覆盖磁盘")[0].click();
+    await wait(() => document.querySelector(".notice-ok") && !save().disabled, "explicit draft overwrite");
+    assert.equal(await Bun.file(path).text(), draft);
+    console.log("PASS · reload preserves dirty source and requires an explicit overwrite decision");
+  } finally {
+    releaseRead.resolve();
+    releaseConfig.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// A reload invalidates cached source before the POST settles, including setup failures.
+for (const scenario of ["delayed", "failed"]) {
+  persistent.clear();
+  storage.clear();
+  const dir = await mkdtemp(resolve(tmpdir(), "videcy-reload-race-"));
+  const path = resolve(dir, "sample.ts");
+  const v1 = 'export default {name:"sample", version:"1", setup(){}}';
+  const v2 = scenario === "delayed" ? v1.replace('"1"', '"2"')
+    : 'export default {name:"sample", version:"2", setup(){throw Error("broken v2")}}';
+  await Bun.write(path, v1);
+  const server = await createVidecyApp({ cwd: process.cwd(), pluginsDir: dir, dbPath: ":memory:", watchPlugins: false });
+  server.store.createSession({ title: "Reload " + scenario, cwd: process.cwd(), backendId: "local:harness" });
+  const releaseReload = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let status = 0, reads = 0, writes = 0;
+  intercept = async (url, init) => {
+    const res = await server.fetch(new Request("http://localhost" + url, init));
+    if (url === "/api/plugins/sample/reload" && init?.method === "POST") {
+      status = res.status;
+      if (scenario === "delayed") await releaseReload.promise;
+    }
+    if (url === "/api/plugins/file/sample.ts") {
+      if (init?.method === "PUT") writes++;
+      if ((init?.method ?? "GET") === "GET" && ++reads === 2) await releaseRead.promise;
+    }
+    return res;
+  };
+  const root = mount();
+  const code = () => get<HTMLTextAreaElement>(".code-editor").value;
+  const save = () => get<HTMLButtonElement>('.editor-actions [title="Save & Hot-Reload"]');
+  try {
+    await wait(() => document.querySelector(".session-item.active"), "reload race fixture ready");
+    get(".studio-toggle").click();
+    await enterStudioDeveloper();
+    await wait(() => code() === v1, "cache v1");
+    get('[data-action="exit-dev-studio"]').click();
+    await wait(() => document.querySelector('[data-action="reload-plugin"]'), "return to detail");
+    await Bun.write(path, v2);
+    get('[data-action="reload-plugin"]').click();
+    await wait(() => status !== 0, "real reload response");
+    assert.equal(status, scenario === "delayed" ? 200 : 422);
+    if (scenario === "failed")
+      await wait(() => document.querySelector(".plugin-detail")?.textContent?.includes("broken v2 (422)"), "reload error");
+    assert.equal(reads, 1, "details must not fetch source");
+    await enterStudioDeveloper();
+    assert.ok(save().disabled, scenario + " reload must lock cached source");
+    assert.notEqual(code(), v1);
+    save().click();
+    if (scenario === "delayed") {
+      get(".studio-toggle").click();
+      await wait(() => document.querySelector(".composer"), "unmount while reload is pending");
+      get(".studio-toggle").click();
+      await wait(() => document.querySelector(".code-editor"), "remount during reload");
+      get(".file-item").click();
+      assert.ok(save().disabled, "remount and explicit selection cannot unlock the cached file");
+      assert.equal(reads, 1, "no source read before reload settles");
+    }
+    releaseReload.resolve();
+    await wait(() => reads === 2, "fresh GET after reload");
+    assert.ok(save().disabled, "save stays locked through the GET");
+    releaseRead.resolve();
+    await wait(() => code() === v2 && !save().disabled, "v2 ready for editing");
+    if (scenario === "failed") {
+      await wait(() => document.querySelector(".plugin-editor .notice-err")?.textContent?.includes("broken v2"), "show setup error beside v2");
+      const draft = v1 + "\n// local fix";
+      await editStudio(".code-editor", draft);
+      get('[data-action="exit-dev-studio"]').click();
+      await wait(() => document.querySelector('[data-action="reload-plugin"]:not([disabled])'), "return with dirty source");
+      status = 0;
+      get('[data-action="reload-plugin"]').click();
+      await wait(() => status === 422 && document.querySelector(".plugin-detail")?.textContent?.includes("(422)"), "dirty reload failed");
+      await enterStudioDeveloper();
+      assert.equal(code(), draft);
+      assert.ok(save().disabled && buttons("用草稿覆盖磁盘").length === 1);
+      assert.equal(reads, 2, "do not overwrite the draft after a failed reload");
+    }
+    assert.equal(writes, 0);
+    assert.equal(await Bun.file(path).text(), v2);
+    console.log("PASS · " + scenario + " reload locks v1 until disk v2 is read");
+  } finally {
+    releaseReload.resolve();
+    releaseRead.resolve();
+    root.unmount();
+    intercept = undefined;
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -6596,6 +6892,7 @@ for (const scenario of ["unmounted", "remounted", "new template", "other file ed
   try {
     await wait(() => document.querySelector(".session-item.active"), "delete fixture ready");
     toggle();
+    await enterStudioDeveloper();
     await wait(() => filename() === "a.ts" && code() === source("a"), "load a.ts");
     get(".editor-actions .btn-danger").click();
     await wait(() => pending, "hold successful DELETE");
@@ -6679,6 +6976,7 @@ for (const scenario of ["404", "unmounted read"]) {
   try {
     await wait(() => document.querySelector(".session-item.active"), "read fixture ready");
     toggle();
+    await enterStudioDeveloper();
     await wait(() => filename() === "a.ts", "open a.ts");
     get(".editor-actions .btn-danger").click();
     await wait(() => pending, "hold successful DELETE for read");
@@ -6753,6 +7051,7 @@ for (const scenario of ["clean reread", "pending selection"]) {
   try {
     await wait(() => document.querySelector(".session-item.active"), "order fixture ready");
     toggle();
+    await enterStudioDeveloper();
     await wait(() => filename() === "a.ts" && code() === source("a"), "initial a.ts");
     get(".editor-actions .btn-danger").click();
     await wait(() => deleting, "delay DELETE before filesystem change");
@@ -6830,6 +7129,7 @@ for (const scenario of ["clean reread", "pending selection"]) {
   try {
     await wait(() => document.querySelector(".session-item.active"), "late read fixture ready");
     toggle();
+    await enterStudioDeveloper();
     await wait(() => filename() === "a.ts", "open a.ts before DELETE");
     get(".editor-actions .btn-danger").click();
     await wait(() => deleting, "hold DELETE a.ts");

@@ -3,7 +3,7 @@ import {display, KeybindingRegistry, matchBinding} from "./keybindings";
 import {applyColors,presets as themePresets,isSafeCssColor,isSafeFontFamily} from "./themes";
 import {resolveUiLanguage,t,selectionPrompt} from "./i18n";
 import {playSound} from "./sound";
-import {SETTINGS_DEFAULTS} from "../core/settings-schema";
+import { SETTINGS_DEFAULTS, type SettingsTab } from "../core/settings-schema";
 import {Composer} from "./Composer";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { collectRecentDirectories, Sidebar } from "./Sidebar";
@@ -37,6 +37,7 @@ import {
   type ImageAttachment,
   type MessageRecord,
   type PluginStatus,
+  type PluginHookSummary,
   type PluginWidget,
   type PluginWidgetSummary,
   type SessionImportResult,
@@ -331,8 +332,8 @@ function isCompactViewport() {
 function Workbench() {
   const [tab, setTab] = useState<"chat" | "plugins">("chat");
   const [theme, setTheme] = useState<ThemeMode>(loadTheme);
-  const [dialog, setDialog] = useState<"settings" | "usage" | "remoteHosts" | ImageAttachment | null>(null);
-  const settingsOpen = dialog === "settings" || dialog === "usage" || dialog === "remoteHosts";
+  const [dialog, setDialog] = useState<"settings" | SettingsTab | ImageAttachment | null>(null);
+  const settingsOpen = typeof dialog === "string";
   const lightboxImage = settingsOpen ? null : dialog;
   const lightboxCloseRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -344,7 +345,7 @@ function Workbench() {
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const settingsRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<PublicSettingsSnapshot | null>(null);
-  const initialTab = dialog === "usage" || dialog === "remoteHosts" ? dialog : undefined;
+  const initialTab = settingsOpen && dialog !== "settings" ? dialog : undefined;
   const ui = settings?.ui ?? SETTINGS_DEFAULTS.ui;
   const features = ui.visibleFeatures;
   const lang = resolveUiLanguage(settings?.general.language);
@@ -424,6 +425,8 @@ function Workbench() {
   }, []);
   const [plugins, setPlugins] = useState<PluginStatus[]>([]);
   const studioDraftRef = useRef<StudioDraft | null>(null);
+  const [pluginHooks, setPluginHooks] = useState<PluginHookSummary[]>([]);
+  const [pluginAppVersion, setPluginAppVersion] = useState("");
   const [pluginFiles, setPluginFiles] = useState<PluginFile[]>([]);
   const [commands, setCommands] = useState<CommandInfo[]>([]);
   const [pluginRoutes, setPluginRoutes] = useState<RouteSummary[]>([]);
@@ -1024,6 +1027,8 @@ function Workbench() {
         if (part === "widgets") setWidgets(data.widgets);
         if (part === "plugins") {
           setPlugins(data.plugins);
+          setPluginHooks(data.hooks);
+          setPluginAppVersion(data.appVersion);
           setPresets(data.presets);
           setPluginFiles(data.files);
           setConfigs(data.configs);
@@ -2352,7 +2357,7 @@ function Workbench() {
       }
       if (e.key==="Escape" && !lightboxImage && !paletteOpen && !settingsOpen && !boardOpen &&
           !mentionState && !promptPopoverState && (drawerOpen || rightPanelVisible) &&
-          !document.querySelector(".composer-menu") && !(window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) {
+          !document.querySelector(".composer-menu") && !document.querySelector(".session-actions.is-open") && !(window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) {
         const editor = edit && !sidebarCollapsed && document.querySelector(".session-edit-input");
         if (editor && !editor.closest("[hidden]") && editor.checkVisibility?.({ visibilityProperty: true }) !== false) {
           e.stopPropagation();
@@ -2893,7 +2898,7 @@ function Workbench() {
           <button className="settings-toggle" title={shortcutTitle("设置","openSettings")} aria-expanded={settingsOpen} onClick={()=>{setPaletteOpen(false);setDialog("settings")}}><Icon name="settings"/></button>
           <button title="已归档" aria-pressed={archivedFilter==="archived"} disabled={sessionBusy} onClick={()=>changeFilters({...defaultFilters,archivedFilter:archivedFilter==="active"?"archived":"active"})}><Icon name="archive"/>已归档 {archivedCount}</button>
           {features.board&&<button className="board-toggle" title="看板" aria-expanded={boardOpen} onClick={openBoard}><Icon name="board"/></button>}
-          {features.plugins&&<button className="studio-toggle" title={tab==="plugins"?"返回聊天":"Plugin Studio"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>}
+          {features.plugins&&<button className="studio-toggle" title={tab==="plugins"?"返回聊天":"插件中心"} aria-pressed={tab==="plugins"} onClick={()=>setTab(tab==="plugins"?"chat":"plugins")}><Icon name={tab==="plugins"?"message-count":"plugin"}/></button>}
           <button className="theme-toggle" data-theme={resolvedTheme} title="切换主题" onClick={toggleTheme}><Icon name={isDark?"sun":"moon"}/></button>
         </>}/>
       <div className="workbench">
@@ -3275,9 +3280,10 @@ function Workbench() {
             </div>
           </div>
         ) : (
-          <LazyPanelBoundary variant="pane" label="正在加载插件工作室…" onRetry={LazyPluginStudio.reset}
+          <LazyPanelBoundary variant="pane" label="正在加载插件中心…" onRetry={LazyPluginStudio.reset}
             onClose={() => setTab("chat")}>
             <LazyPluginStudio.Component draftRef={studioDraftRef} plugins={plugins} pluginFiles={pluginFiles} commands={commands}
+              pluginHooks={pluginHooks} appVersion={pluginAppVersion} onOpenSettings={setDialog}
               pluginRoutes={pluginRoutes} pluginTools={pluginTools} pluginWidgets={pluginWidgets}
               presets={presets} configs={configs} refreshMetadata={refreshMetadata} request={api} />
           </LazyPanelBoundary>

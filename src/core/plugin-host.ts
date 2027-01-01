@@ -1,5 +1,5 @@
-import { lstatSync, watch, type FSWatcher } from "node:fs";
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { constants, lstatSync, watch, type FSWatcher } from "node:fs";
+import { open, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +11,7 @@ import type {
   VidecyPlugin,
 } from "./types";
 import type { SessionStore } from "./store";
-import { PluginScope, toSafeError, VidecyKernel } from "./kernel";
+import { pluginMetadata, PluginScope, toSafeError, VidecyKernel } from "./kernel";
 import { isPathInside } from "./process";
 
 export const BUILTIN_PLUGIN_FILES = new Set([
@@ -74,6 +74,11 @@ function validateSafeRelPath(relPath: string, label: string): string {
   return normalized;
 }
 
+const README_LIMIT = 64 * 1024;
+function readmeMetadata(value: unknown) {
+  return typeof value === "string" && Buffer.byteLength(value) <= README_LIMIT ? value : undefined;
+}
+
 function validateDirectoryManifest(raw: unknown): DirectoryPluginManifest {
   if (!isObject(raw)) throw new Error("manifest.json must be a JSON object");
   if (!localName(raw.name)) throw new Error('manifest.name must be a non-empty string without "core:" prefix');
@@ -95,6 +100,8 @@ function validateDirectoryManifest(raw: unknown): DirectoryPluginManifest {
     throw new Error("manifest.parameters must be a JSON object");
   }
   return {
+    ...pluginMetadata(raw),
+    readme: readmeMetadata(raw.readme),
     name: raw.name,
     description: raw.description as string | undefined,
     scope,
@@ -304,14 +311,17 @@ function localName(name: unknown): name is string {
   return typeof name === "string" && !!name.trim() && !name.startsWith("core:");
 }
 
-function snapshotPlugin(name: string, plugin: VidecyPlugin) {
+function snapshotPlugin(name: string, plugin: VidecyPlugin, manifest?: DirectoryPluginManifest) {
   const { setup, description, dependencies } = plugin;
   if (typeof setup !== "function") throw new Error(`Plugin "${name}" must export setup(ctx)`);
   const deps = Array.isArray(dependencies) ? [...dependencies] : dependencies;
   if (Array.isArray(deps)) Object.freeze(deps);
   return Object.freeze({
+    ...pluginMetadata(plugin),
+    ...(manifest && pluginMetadata(manifest)),
+    readme: manifest?.readme ?? readmeMetadata(plugin.readme),
     name,
-    description,
+    description: manifest?.description ?? description,
     configSchema: structuredClone(plugin.configSchema),
     dependencies: deps,
     defaultDisabled: plugin.defaultDisabled === true,
@@ -420,6 +430,8 @@ export class PluginHost {
   private defaultDisabledPlugins = new Set<string>();
   private disabled = new Set<string>();
   private configs = new Map<string, Config>();
+  private readonly pluginReadme = new Map<string, string>();
+  private readonly directoryEntries = new Map<string, string>();
   private readonly fileToPluginName = new Map<string, string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private watcher: FSWatcher | null = null;
@@ -510,6 +522,80 @@ export class PluginHost {
     return { filePath, status };
   }
 
+  reloadPlugin(name: string): Promise<PluginStatus> {
+    return this.enqueueOp(async () => {
+      const { filePath } = this.resolvePluginOpenTarget(name);
+      const status = await this.reload(filePath, this.isDisabled(name));
+      return { ...status, hasReadme: await this.hasPluginReadme(status.name) };
+    });
+  }
+
+  resolvePluginOpenTarget(name: string) {
+    if (name.startsWith("core:")) throw new PluginHostError(400, "Core plugins have no local file");
+    const filePath = this.owner(name);
+    if (!filePath) throw new PluginHostError(404, "Unknown local plugin");
+    const dirPath = dirname(filePath);
+    const isDirectory = basename(filePath) === "manifest.json";
+    const root = isDirectory ? dirname(dirPath) : dirPath;
+    if ((root !== resolve(this.pluginsDir) && root !== this.userPluginsDir) || !isPathInside(root, filePath)
+      || !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()
+      || !lstatSync(dirPath, { throwIfNoEntry: false })?.isDirectory()
+      || !lstatSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+      throw new PluginHostError(403, "Unsafe or missing plugin path");
+    }
+    return { filePath, dirPath, isDirectory };
+  }
+
+  private readmeFile(name: string) {
+    const { filePath, dirPath, isDirectory } = this.resolvePluginOpenTarget(name);
+    // An invalid directory manifest may itself point at README.md as a prompt.
+    if (isDirectory && !this.directoryEntries.has(name)) return;
+    const stem = basename(filePath, extname(filePath));
+    const candidates = isDirectory ? ["README.md", "readme.md"] : [stem + ".README.md", stem + ".md"];
+    for (const candidate of candidates) {
+      const path = resolve(dirPath, candidate);
+      if (isDirectory && this.directoryEntries.get(name)?.toLowerCase() === path.toLowerCase()) continue;
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!isPathInside(dirPath, path) || !stat.isFile() || stat.nlink !== 1 || stat.size > README_LIMIT)
+        throw new PluginHostError(403, "Unsafe or oversized plugin README");
+      return { path, stat };
+    }
+  }
+
+  async hasPluginReadme(name: string): Promise<boolean> {
+    if (!this.owner(name)) return false;
+    try {
+      return !!this.readmeFile(name) || this.pluginReadme.has(name);
+    } catch (err) {
+      // An unsafe document must not prevent listing the other plugins.
+      if (err instanceof PluginHostError && err.status === 403) return false;
+      throw err;
+    }
+  }
+
+  async readPluginReadme(name: string): Promise<{ readme: string | null; source: "file" | "metadata" | "none" }> {
+    if (name.startsWith("core:") && this.kernel.listPlugins().some(p => p.name === name))
+      return { readme: null, source: "none" };
+    if (!this.owner(name)) throw new PluginHostError(404, "Unknown plugin");
+    const file = this.readmeFile(name);
+    if (file) {
+      const handle = await open(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const stat = await handle.stat();
+        if (stat.dev !== file.stat.dev || stat.ino !== file.stat.ino || stat.size > README_LIMIT)
+          throw new PluginHostError(403, "Plugin README changed while opening");
+        const buffer = Buffer.alloc(stat.size);
+        const { bytesRead } = await handle.read(buffer);
+        return { readme: buffer.toString("utf8", 0, bytesRead), source: "file" };
+      } finally {
+        await handle.close();
+      }
+    }
+    const readme = this.pluginReadme.get(name);
+    return readme ? { readme, source: "metadata" } : { readme: null, source: "none" };
+  }
+
   setPluginEnabled(name: string, enabled: boolean): Promise<PluginStatus> {
     const intent: { error?: Error } = {};
     if (!enabled) this.pendingDisables.set(name, intent);
@@ -529,7 +615,7 @@ export class PluginHost {
     this.persistDisabled(next, name);
     if (!enabled) {
       if (previous?.status === "disabled") return previous;
-      return this.kernel.markPluginDisabled(name, filePath, previous?.description, previous?.dependencies, undefined, previous?.defaultDisabled);
+      return this.kernel.markPluginDisabled(name, filePath, previous?.description, previous?.dependencies, undefined, previous?.defaultDisabled, previous);
     }
     const status = await this.reload(filePath);
     if (status.status === "loaded") {
@@ -609,7 +695,7 @@ export class PluginHost {
     for (const plugin of cyclic) {
       await this.kernel.unmountPlugin(plugin.name);
       statuses.push(this.kernel.recordPluginError(plugin.name, paths.get(plugin),
-        `Circular dependency involving "${plugin.name}"`, plugin.description, plugin.dependencies));
+        `Circular dependency involving "${plugin.name}"`, plugin.description, plugin.dependencies, plugin));
     }
     if (enableWatch) this.startWatch();
     return statuses;
@@ -687,17 +773,22 @@ export class PluginHost {
     return this.enqueueOp(() => this.reload(fullPath));
   }
 
-  private async reload(fullPath: string): Promise<PluginStatus> {
+  private async reload(fullPath: string, keepDisabled = false): Promise<PluginStatus> {
     const absPath = resolve(fullPath);
     const result = basename(absPath) === "manifest.json"
       ? await this.importDirectory(dirname(absPath))
       : await this.importFile(absPath);
-    return "setup" in result ? this.mount(result, absPath) : result;
+    if (!("setup" in result)) return result;
+    // An explicit reload must not opt in a plugin whose new version dropped defaultDisabled.
+    if (keepDisabled && !this.isDisabled(result.name)) {
+      this.persistDisabled(new Set(this.disabled).add(result.name), result.name);
+    }
+    return this.mount(result, absPath);
   }
 
   private async mount(plugin: VidecyPlugin, path: string) {
     if (this.isDisabled(plugin.name)) {
-      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled);
+      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled, plugin);
     }
     const status = await this.kernel.mountPlugin(plugin, path, {
       config: this.configs.get(plugin.name),
@@ -716,7 +807,7 @@ export class PluginHost {
       },
     });
     if (status.status === "disabled" && !this.closed && this.isDisabled(plugin.name)) {
-      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled);
+      return this.kernel.markPluginDisabled(plugin.name, path, plugin.description, plugin.dependencies, undefined, plugin.defaultDisabled, plugin);
     }
     return status;
   }
@@ -728,9 +819,10 @@ export class PluginHost {
     const prevName = this.fileToPluginName.get(manifestPath);
     this.conflicts.delete(manifestPath);
     let declaredName: string | undefined;
+    let manifest: DirectoryPluginManifest | undefined;
     try {
       const raw = JSON.parse(await readFile(manifestPath, "utf8")) as unknown;
-      const manifest = validateDirectoryManifest(raw);
+      manifest = validateDirectoryManifest(raw);
       declaredName = manifest.name;
       const entryPath = resolve(absDir, manifest.entry);
       if (!isPathInside(absDir, entryPath)) {
@@ -762,7 +854,7 @@ export class PluginHost {
         }
         plugin = buildScriptPlugin(slug, absDir, entryPath, manifest, runtimeCmd);
       }
-      const snapshot = snapshotPlugin(plugin.name, plugin);
+      const snapshot = snapshotPlugin(plugin.name, plugin, manifest);
       const owner = this.owner(plugin.name);
       if (owner && owner !== manifestPath) {
         if (await Bun.file(owner).exists()) {
@@ -773,6 +865,9 @@ export class PluginHost {
       }
       if (prevName && prevName !== plugin.name) await this.detach(manifestPath);
       this.fileToPluginName.set(manifestPath, plugin.name);
+      this.directoryEntries.set(plugin.name, entryPath);
+      if (snapshot.readme) this.pluginReadme.set(plugin.name, snapshot.readme);
+      else this.pluginReadme.delete(plugin.name);
       if (snapshot.defaultDisabled) this.defaultDisabledPlugins.add(plugin.name);
       else this.defaultDisabledPlugins.delete(plugin.name);
       return snapshot;
@@ -785,10 +880,16 @@ export class PluginHost {
       const previous = this.kernel.listPlugins().find(p => p.name === errorName);
       if (prevName) await this.detach(manifestPath);
       this.fileToPluginName.set(manifestPath, errorName);
-      if (this.isDisabled(errorName)) {
-        return this.kernel.markPluginDisabled(errorName, manifestPath, previous?.description, previous?.dependencies, message);
+      if (manifest) {
+        this.directoryEntries.set(errorName, resolve(absDir, manifest.entry));
+        if (manifest.readme) this.pluginReadme.set(errorName, manifest.readme);
       }
-      return this.kernel.recordPluginError(errorName, manifestPath, message);
+      const description = manifest?.description ?? previous?.description;
+      if (this.isDisabled(errorName)) {
+        return this.kernel.markPluginDisabled(errorName, manifestPath, description, previous?.dependencies, message,
+          previous?.defaultDisabled, manifest ?? previous);
+      }
+      return this.kernel.recordPluginError(errorName, manifestPath, message, description, previous?.dependencies, manifest ?? previous);
     }
   }
 
@@ -815,6 +916,8 @@ export class PluginHost {
       }
       if (prevName && prevName !== name) await this.detach(absPath);
       this.fileToPluginName.set(absPath, name);
+      if (snapshot.readme) this.pluginReadme.set(name, snapshot.readme);
+      else this.pluginReadme.delete(name);
       if (snapshot.defaultDisabled) this.defaultDisabledPlugins.add(name);
       else this.defaultDisabledPlugins.delete(name);
       return snapshot;
@@ -827,9 +930,9 @@ export class PluginHost {
       if (prevName) await this.detach(absPath);
       this.fileToPluginName.set(absPath, errorName);
       if (this.isDisabled(errorName)) {
-        return this.kernel.markPluginDisabled(errorName, absPath, previous?.description, previous?.dependencies, message);
+        return this.kernel.markPluginDisabled(errorName, absPath, previous?.description, previous?.dependencies, message, previous?.defaultDisabled, previous);
       }
-      return this.kernel.recordPluginError(errorName, absPath, message);
+      return this.kernel.recordPluginError(errorName, absPath, message, previous?.description, previous?.dependencies, previous);
     }
   }
 
@@ -935,6 +1038,8 @@ export class PluginHost {
     const name = this.fileToPluginName.get(path);
     if (!name || this.owner(name) !== path) return;
     this.fileToPluginName.delete(path);
+    this.pluginReadme.delete(name);
+    this.directoryEntries.delete(name);
     if (this.kernel.listPlugins().some(p => p.name === name && p.filePath === path)) {
       await this.kernel.unmountPlugin(name);
     }
@@ -1151,7 +1256,7 @@ export class PluginHost {
         plugin = buildScriptPlugin(slug, pluginDir, entryPath, manifest, runtimeCmd);
       }
 
-      const snapshot = snapshotPlugin(plugin.name, plugin);
+      const snapshot = snapshotPlugin(plugin.name, plugin, manifest);
       Object.assign(result, {
         pluginName: snapshot.name,
         description: snapshot.description,
@@ -1263,9 +1368,10 @@ export class PluginHost {
       if (!DIR_SLUG_RE.test(slug)) throw new PluginHostError(400, `Invalid directory plugin slug "${slug}"`);
       const targetDir = resolve(this.userPluginsDir, slug);
       const manifestPath = join(targetDir, "manifest.json");
-      if (lstatSync(targetDir, { throwIfNoEntry: false })) {
-        await rm(targetDir, { recursive: true, force: true });
-      }
+      const name = this.fileToPluginName.get(manifestPath);
+      if (!name || this.resolvePluginOpenTarget(name).filePath !== manifestPath)
+        throw new PluginHostError(403, "Not a registered user plugin directory");
+      await rm(targetDir, { recursive: true, force: true });
       await this.forgetFile(manifestPath);
     });
   }

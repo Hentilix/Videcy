@@ -941,7 +941,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             case "/api/sessions": return json({ sessions: [], groups: [], archivedCount: store.countArchivedSessions(), readOnly });
             case "/api/runs": return json({ runs: [] });
             case "/api/widgets": return json({ widgets: [] });
-            case "/api/plugins": return json({ plugins: [], presets: [], files: [], configs: {}, commands: [], routes: [], tools: [], widgets: [] });
+            case "/api/plugins": return json({ plugins: [], presets: [], files: [], configs: {}, commands: [], routes: [], tools: [], widgets: [], hooks: [], appVersion: pkg.version });
           }
         }
         if (method !== "GET" || pathname !== "/api/events") settings.requireUnlocked(secretStorage);
@@ -1341,7 +1341,17 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const body = await readObjectBody(req);
       if(closing)return unavailable();
       if (!body) return json({ error: "请求无效" }, 400);
-      const directory = sessionDirectory(
+      let plugin: ReturnType<PluginHost["resolvePluginOpenTarget"]> | undefined;
+      if (body.pluginName !== undefined) {
+        if (typeof body.pluginName !== "string") return json({ error: "Invalid plugin name" }, 400);
+        try {
+          plugin = pluginHost.resolvePluginOpenTarget(body.pluginName);
+        } catch (error) {
+          if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
+          throw error;
+        }
+      }
+      const directory = sessionDirectory(plugin ? plugin.dirPath :
         body.sessionId ? store.getSession(String(body.sessionId))?.cwd : (body.cwd ?? options.cwd),
       );
       if (!directory.ok) return json({ error: directory.error }, 400);
@@ -1365,8 +1375,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const dry = body.dryRun === true || process.env.VIDECY_NO_OPEN === "1";
       if (redactText(editor, getRedactionValues()) !== editor || (!Bun.which(editor) && (!dry || !editors.has(name))))
         return json({ error: "找不到编辑器" }, 400);
-      if (!dry) Bun.spawn([editor, directory.cwd], { stdout: "ignore", stderr: "ignore" }).unref();
-      return json({ ok: true, editor, cwd: directory.cwd, spawned: !dry });
+      const target = plugin && !plugin.isDirectory && ["code", "cursor", "zed"].includes(editor)
+        ? plugin.filePath : directory.cwd;
+      if (!dry) Bun.spawn([editor, target], { stdout: "ignore", stderr: "ignore" }).unref();
+      return json({ ok: true, editor, cwd: directory.cwd, target, spawned: !dry });
     }
     const presetRoute = pathname.match(/^\/api\/agents\/presets(?:\/([^/]+))?$/);
     if (presetRoute) {
@@ -2378,7 +2390,24 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const configs=pluginHost.listPluginConfigs();
       const mcp="user:mcp-client";
       return json({
-        plugins: kernel.listPlugins().map(p=>({...p,protected:BUILTIN_PLUGIN_FILES.has(basename(p.filePath??""))})),
+        appVersion: pkg.version,
+        hooks: kernel.listPluginHooks(),
+        plugins: await Promise.all(kernel.listPlugins().map(async p => {
+          const filename = p.filePath && basename(p.filePath);
+          const builtin = !!filename && BUILTIN_PLUGIN_FILES.has(filename.trim().toLowerCase());
+          const sourceType = p.name.startsWith("core:") ? "core" : builtin ? "builtin" :
+            filename === "manifest.json" ? "user-directory" : "user-file";
+          const official = sourceType === "core" || builtin;
+          const directory = sourceType === "user-directory" && p.filePath ? dirname(p.filePath) : undefined;
+          return {
+            ...p, sourceType, protected: builtin || (!!directory && dirname(directory) !== pluginHost.userPluginsDir),
+            version: p.version ?? (official ? pkg.version : undefined),
+            author: p.author ?? (official ? "Videcy" : undefined),
+            filename: directory ? undefined : filename,
+            directorySlug: directory && basename(directory),
+            hasReadme: await pluginHost.hasPluginReadme(p.name),
+          };
+        })),
         configs:publicData(configs[mcp]?{...configs,[mcp]:mcpConfig(configs[mcp])}:configs),
         presets: kernel.listPresets().map((p) => ({
           ...publicPreset(p),
@@ -2417,6 +2446,29 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         return json(result, 200);
       } catch (error) {
         if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
+        throw error;
+      }
+    }
+
+    const readme = method === "GET" && pathname.match(/^\/api\/plugins\/([^/]+)\/readme$/);
+    const reload = method === "POST" && pathname.match(/^\/api\/plugins\/([^/]+)\/reload$/);
+    const removeDir = method === "DELETE" && pathname.match(/^\/api\/plugins\/dir\/([^/]+)$/);
+    if (readme || reload || removeDir) {
+      if (closing) return unavailable();
+      try {
+        if (readme) return json(await pluginHost.readPluginReadme(decodeURIComponent(readme[1])));
+        if (reload) {
+          const status = await pluginHost.reloadPlugin(decodeURIComponent(reload[1]));
+          if (closing) return unavailable();
+          return json({ status }, status.status === "error" ? 422 : 200);
+        }
+        if (removeDir) {
+          await pluginHost.deleteDirectoryPlugin(decodeURIComponent(removeDir[1]));
+          return json({ ok: true });
+        }
+      } catch (error) {
+        if (error instanceof PluginHostError) return json({ error: error.message }, error.status);
+        if (error instanceof URIError) return json({ error: "Invalid plugin name" }, 400);
         throw error;
       }
     }

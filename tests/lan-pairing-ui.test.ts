@@ -133,6 +133,34 @@ test("dismissing a sidebar rename leaves Escape available to Outline", async () 
 });
 
 for (const width of [768, 1024]) {
+  test(`session menu flips and closes before the ${width}px drawer`, async () => {
+    await mount(width);
+    await click(sidebar);
+    const trigger = ".session-item.active .session-more-btn";
+    const menu = ".session-item.active .session-actions";
+    window.innerHeight = 600;
+    find(trigger)!.getBoundingClientRect = () => ({ top: 540, bottom: 568, right: 208 } as DOMRect);
+    find(menu)!.getBoundingClientRect = () => ({ width: 148, height: 200 } as DOMRect);
+    await click(trigger);
+    expect(find(menu + ".is-open")?.style.top).toBe("336px");
+    expect(find(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    for (const [target, type] of [[".session-list", "scroll"], [".group-heading", "pointerdown"]]) {
+      await act(async () => { find(target)!.dispatchEvent(new window.Event(type, { bubbles: true })); });
+      expect(find(menu + ".is-open")).toBeNull();
+      await click(trigger);
+    }
+    await key("Escape");
+    expect(find(menu + ".is-open")).toBeNull();
+    expect(find(backdrop)).toBeTruthy();
+    await key("Escape");
+    expect(find(backdrop)).toBeNull();
+    await click(sidebar);
+    await click(trigger);
+    await click(menu + " [data-action=rename]");
+    expect(find(menu + ".is-open")).toBeNull();
+    expect(find(".session-edit")).toBeTruthy();
+  });
+
   test(`Escape closes the ${width}px drawer after collapsing a project during rename`, async () => {
     await mount(width);
     const group = ".group-heading button[aria-expanded]";
@@ -200,4 +228,51 @@ test("archiving the last session closes Inspector and its backdrop even after op
   expect(find(".session-item.active")).toBeTruthy();
   expect(!!find(".inspector-panel")).toBe(false);
   expect(!!find(backdrop)).toBe(false);
+});
+
+async function waitForLazyPanel() {
+  for (let i = 0; i < 100 && find(".lazy-modal-loading, .lazy-pane-loading"); i++)
+    await act(async () => { await Bun.sleep(10); });
+}
+
+test("revoked LAN plugin reload relocks the pairing gate without loading source", async () => {
+  const statuses: number[] = [];
+  const files: string[] = [];
+  await mount(1280, (response, path) => {
+    if (path.endsWith("/reload")) statuses.push(response.status);
+    if (path.startsWith("/api/plugins/file/")) files.push(path);
+  });
+  const { code } = await (await post("pairing-code")).json();
+  await input(".pairing-gate input", code);
+  await act(async () => {
+    find(".pairing-gate form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await click(".studio-toggle");
+  await waitForLazyPanel();
+  expect(find(".plugin-detail")).toBeTruthy();
+  expect(find(".plugin-editor")).toBeNull();
+  expect(find('.plugin-detail [data-action="delete-plugin"]')).toBeNull();
+  expect((await post("devices/revoke-all")).status).toBe(200);
+  await click('.plugin-detail [data-action="reload-plugin"]');
+  expect(statuses).toEqual([401]);
+  expect(files).toEqual([]);
+  expect(find(".pairing-gate")).toBeTruthy();
+});
+
+test("managed plugins navigate to the matching setting instead of a JSON editor", async () => {
+  await mount(1280);
+  await click(".studio-toggle");
+  await waitForLazyPanel();
+  for (const [name, tab] of [["personal-agent", "personalAgent"], ["channel-bridge", "channels"],
+    ["people-notes", "people"], ["image-gen", "imageGen"], ["memory-maintenance", "memory"]]) {
+    await input(".plugin-catalog-tools input", "user:" + name);
+    await click(".plugin-select");
+    await click(".plugin-detail-tabs button:last-child");
+    expect(find(".plugin-config-form")).toBeNull();
+    await click(".plugin-detail section button");
+    await waitForLazyPanel();
+    expect(find(".settings-body")?.getAttribute("data-section")).toBe(tab);
+    await key("Escape");
+    expect(find(".settings-modal")).toBeNull();
+  }
 });
