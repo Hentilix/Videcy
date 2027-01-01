@@ -2,7 +2,7 @@
 
 > **Personal Agentic Development Environment (ADE)** — DeepSeek Harness Microkernel × Alma Workbench Experience.
 >
-> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，Phase 6 扩展至 22 个内置插件、28 页设置。Windows x64 便携版可从源码一键打包。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
+> 本地运行的个人 AI 开发工作台，统一编排 CLI、ACP 和 API 后端。Phase 1–5 覆盖 206 项设置与能力，现有 **23 个内置插件**、**29 页设置**（主导航 14 页 + 更多 15 页，首次启动可见 25 项）。可用原生 SSH 操作远程主机，在创造模式（Creator Mode）中扩展插件，也可从手机或 iPad 经局域网 / Tailscale 配对访问响应式工作台。Windows x64 便携版可从源码一键打包。详见[快速启动](#快速启动quick-start)、[设置中心](#设置中心)与[验证基线](#验证与质量基线verification)。
 
 ---
 
@@ -25,20 +25,20 @@ flowchart TB
   end
 
   subgraph Server["本地守护进程 (Bun + TypeScript · src/server/)"]
-    HTTP["HTTP / SSE Router (src/server/app.ts)<br/>/api/sessions · /api/sessions/search · /api/plugins · /api/tools · /api/ext/*"]
+    HTTP["HTTP / SSE Router (src/server/app.ts)<br/>/api/sessions · /api/sessions/search · /api/auth/* · /api/plugins · /api/tools · /api/ext/*"]
   end
 
   subgraph Core["微核与运行时 (src/core/)"]
     Kernel["VidecyKernel<br/>Backends · Tools · Routes · Commands · Widgets · Presets · Hooks · Services"]
     Host["PluginHost<br/>文件监听 · 依赖拓扑 · 原子热重载/回滚 · 隔离干跑 Verify"]
-    Store["SessionStore (bun:sqlite WAL)<br/>sessions · messages + 图片 · settings · memories · hooks · board"]
+    Store["SessionStore (bun:sqlite WAL)<br/>sessions · messages + 图片 · settings · memories · hooks · board · remote_hosts · paired_devices"]
     Settings["Settings · Schema v1<br/>代理 · 凭据加密 · 备份与同步"]
     Runs["RunManager<br/>多会话并发 · 显式取消 · FIFO / Steer · SSE 重连续订"]
   end
 
   subgraph Ecosystem["内置后端与本地插件 (src/backends/ & plugins/)"]
     Backends["core:backends<br/>local:harness · cli:codex · cli:agy<br/>OpenAI 兼容 · Anthropic Messages SSE · ACP"]
-    Plugins["plugins/*.ts · 22 个受保护内置插件<br/>工作区 · 工具 · 编排 · 命令 · 挂件"]
+    Plugins["plugins/*.ts · 23 个受保护内置插件<br/>工作区 · 远程主机 · 工具 · 编排 · 命令 · 挂件"]
   end
 
   Desktop -->|管理子进程 + WebView2| HTTP
@@ -75,12 +75,14 @@ flowchart TB
   - **Terminal**：基于 `plugins/workspace-runner.ts` 的受控工作区命令 SSE 实时输出流、并发上限保护、超时控制与进程树停止。
   - **Preview**：自动捕获本地开发服务器 URL 并在白名单校验后的沙箱 `iframe` 中实时预览。
 - **上下文与用量检查器（`Ctrl/Cmd+Shift+I`）**：查看当前会话上下文窗口占比、按后端聚合的 Token/费用/耗时统计与插件插槽（`sidebar` / `header` / `inspector` / `composer`）。
+- **交互分级**（[Slice 1.5](docs/overnight-report-2027-01-01.md#s15-交互分级判断清单)，`6e46fea`）仅为 10 组、11 个显式标记的实体按钮保留窗帘扫入。核心动作使用 8 个蓝色 `.btn-curtain`，中止等高风险动作使用 3 个红色 `.btn-curtain-danger`。空闲发送键为纸飞机圆钮。侧栏、导航、列表、回到底部、弹窗和审批区使用中性悬停反馈，危险操作仅用浅红提示。
 
-### 3. 多协议后端、工具总线与自扩展生态
+### 3. 多协议后端、远程主机与自扩展生态
+- **远程主机**由 [remote-hosts.ts](plugins/remote-hosts.ts) 调用系统原生 `ssh`。在「设置 → 远程主机」添加主机或导入 SSH Config，连接后可浏览远程文件树、检索并用 `@file` 引用文件、查看 Git 变更。远程终端通过 SSE 输出命令结果，也可向远程主机派发 Agent。
 - **多协议订阅后端**：内置 `local:harness`（本地诊断）、官方 CLI（`cli:codex`、`cli:agy`）、官方 ACP stdio JSON-RPC 2.0（`acp:agy`、`acp:dsh`、`acp:codex`）以及 OpenAI 兼容 API（`api:deepseek`、`api:openai`）和原生 Anthropic Messages SSE。支持多轮工具调用、模型级请求参数与定价、后台工具模型和视觉转写。
 - **微核工具总线与本地 MCP**：通过 `ctx.registerTool` 统一注册工具并自动暴露给 API Tool-Use Loop；内置 `plugins/workspace-tools.ts`（`workspace_list_files`、`workspace_read_file`、`workspace_search_text`、`workspace_git_diff` 及可选 `workspace_write_file`）与纯插件实现的支持 Stdio、Streamable HTTP 与 SSE 响应的 MCP 客户端（`plugins/mcp-client.ts`）。
 - **可编程编排与自动化**：本地 Skills 注入（`plugins/local-skills.ts`）、可编程模型路由（`plugins/smart-router.ts`）、多订阅并发对比与多角色工作流（`plugins/multi-opinion.ts`：`/compare`、`/council`、`/workflows`）、定时任务调度（`plugins/scheduler.ts`：`/schedule`）。
-- **Self-Extending Plugin Forge（`plugins/plugin-forge.ts`）**：让 Agent 在对话中查看、隔离微核干跑验证、安装与原子热重载/回滚自定义插件。
+- **Self-Extending Plugin Forge（`plugins/plugin-forge.ts`）**　选择[创造模式](plugins/agent-presets.ts)（`creator`），用 `videcy_inspect` 查询运行时能力。支持单文件插件和目录式多语言插件，后者由 `manifest.json` 指定 `prompt.md`、原生 TS 或 Stdio JSON 脚本入口，可自动提交到个人 Git 仓库并按版本回滚。
 
 ### 4. R18–R23 工作流
 
@@ -105,13 +107,26 @@ flowchart TB
 - 图片存入 SQLite 的 `messages.meta_json`。上下文按每张 256 Token 估算。读取旧消息时会丢弃非法附件。压缩摘要、Side Chat 快照、`lead_read` 与 Markdown 导出不含图片字节。Vision 错误和全局事件用 `[IMAGE_DATA_OMITTED]` 替代回显的图片数据 URL。JSON 导出含图片，超过 5 MiB 的文件无法通过会话导入接口回灌。
 - 点击「听写」授权麦克风，确定的语句会追加到草稿，发送时停止。已完成的助手回复可切换「朗读」与「停止朗读」。发送、排队或插队时立即停读。切换会话、切换标签页或卸载时停止语音。支持浏览器 Web Speech 和配置 OpenAI 兼容音频服务，后者通过密钥名称引用凭据。使用外部服务时，音频或朗读文本会发送给所选服务。
 
+### 5. 局域网 / Tailscale 安全配对与移动端适配
+
+Slice 5（`e97dbf7`）加入远程配对。默认只监听 `127.0.0.1`，本机回环免鉴权。要从手机或 iPad 访问，请在可信网络中启用「设置 → 网络 → 局域网 / Tailscale 远程访问」并重启守护进程。也可用 `VIDECY_HOST` 指定监听地址。HTTP 本身不加密。
+
+1. 首次配对保留回环入口。开启远程访问后，监听地址留空会绑定所有 IPv4 接口（`0.0.0.0`）。在本机打开网络页生成一次性配对码。
+2. 在目标设备打开配对链接。若链接指向回环地址，改用主机的局域网或 Tailscale 地址访问并输入配对码。配对后可在网络页撤销单台或全部设备，对应的远程 SSE 流立即断开。
+
+**代理与鉴权**　使用非回环监听时，服务按直连对端地址识别本机，远端访问受保护 API 必须配对。若用本机反代或 Tailscale Serve 终止 HTTPS，回环转发会被视作本机访问，须在代理侧限制访问。
+
+[配对服务](src/core/lan-auth.ts)生成 128-bit 一次性配对码，5 分钟有效，用 `timingSafeEqual` 比较摘要。15 分钟滑动窗口内，单 IP 配对失败达 5 次或全局达 20 次，后续尝试返回 429 和 `Retry-After`。设备会话 Cookie 有效期 30 天，设置 `HttpOnly; SameSite=Lax`，HTTPS 下附加 `Secure`。远程访问开启时，写请求按 `Origin`、`Sec-Fetch-Site`、`Referer` 顺序检查来源，跨站请求返回 403。
+
+[Web App Manifest](public/manifest.webmanifest) 和 iPadOS 元信息支持独立窗口显示。宽度 ≤1024px 时，左右侧栏改为互斥抽屉，≤768px 时右侧面板占满屏宽。界面适配安全区，并在 `pointer: coarse` 下扩大常用按钮的触控热区。
+
 ## 设置中心
 
-按 `Mod+,` 打开设置中心。28 页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
+按 `Mod+,` 打开设置中心。共 29 页，首次启动时 4 个 Phase 6 可选插件页隐藏，可见 25 项。各页共用一个双栏弹窗，窄屏改为单栏返回栈。搜索可直接定位控件，支持分项、分页和全部偏好重置。恢复偏好保留用户实体、提供商、密钥与自定义主题。其他页面通过 SSE 接收更新。
 
 | 导航 | 页面（按界面顺序） |
 | --- | --- |
-| 主导航（13） | 通用、聊天、外观、配色方案、语音、提供商、智能体团队、项目、技能、MCP、定时任务、快捷键、关于 Videcy |
+| 主导航（14） | 通用、聊天、外观、配色方案、语音、提供商、智能体团队、项目、远程主机、技能、MCP、定时任务、快捷键、关于 Videcy |
 | 更多（15） | 渠道桥、个人代理、联系人、图像生成、网络、数据、Token 节省、插件、网络搜索、Git、提示词模板、密钥、记忆、钩子、使用量 |
 
 按[设置中心路线图](docs/settings-roadmap.md)口径，Phase 1–5 合计 **206 项设置与能力**，包含运行时和桌面端能力。
@@ -125,7 +140,7 @@ flowchart TB
 | 5 | 24 | 凭据加密、代理、备份、存储与归档清理、更新检查、Windows 托盘与开机启动 |
 
 - **密钥存储**　Secret、Provider 与模型密钥、敏感请求头和 ACP 环境变量逐字段使用 AES-256-GCM。Windows 桌面壳用当前账户的 DPAPI 保护主密钥，通过私有 stdin 传给守护进程。CLI/Linux 使用独立的 `master.key`（权限 `0600`），需与数据库分开保管。密钥页可查看迁移和解密状态。
-- **网络**　支持直连、系统环境变量、HTTP(S) 代理、搜索独立代理、自定义 PEM CA、幂等重试与首响应、流空闲超时。回环地址直连。
+- **网络**　支持直连、系统环境变量、HTTP(S) 代理、搜索独立代理、自定义 PEM CA、幂等重试与首响应、流空闲超时。回环地址直连。「局域网 / Tailscale 远程访问」可编辑 `network.remoteAccessEnabled` 和 `network.bindHost`，查看当前监听状态、生成配对码和链接、管理已配对设备。
 - **数据**　可手动同步脱敏偏好、模板和主题，预览归档清理，回收 SQLite 空闲空间，选择备份内容与导入冲突策略。明文凭据导出需二次确认。导入的钩子和 MCP 默认停用。诊断包按需生成，排除聊天正文与原始日志输出。
 
 ## 快捷键
@@ -144,33 +159,34 @@ flowchart TB
 
 ## 前端分包（方向 C）
 
-Vite 生成 12 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，命令面板与检查器随入口加载。其余 10 个包按需加载，包括五个工作台面板、信息图和 Phase 6 的四个独立设置页。设置中心其余 24 页共用 `SettingsShell`。
+Vite 转换 92 个模块并生成 12 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，配对界面 `PairingGate`、命令面板与检查器随入口加载。其余 10 个包按需加载，包括五个工作台面板、信息图和 Phase 6 的四个独立设置页。设置中心其余 25 页共用 `SettingsShell`。
 
 `LazyPanelBoundary` 用 Suspense 显示加载状态，跟随系统减少动态效果的偏好。加载异常时可重试或关闭。代码块复制结果显示 2 秒。未选会话时禁用「在编辑器中打开」。
 
 | JS 模块 | 原始字节 | gzip kB |
 | --- | ---: | ---: |
-| index | 151,654 | 53.82 |
+| index | 173,591 | 61.62 |
 | vendor-react | 223,078 | 69.17 |
-| SettingsShell | 109,174 | 34.54 |
-| ArtifactPanel | 21,921 | 6.95 |
-| PluginStudio | 13,859 | 4.71 |
-| BoardModal | 6,413 | 2.61 |
+| SettingsShell | 118,360 | 37.28 |
+| ArtifactPanel | 28,430 | 9.15 |
+| PluginStudio | 15,279 | 5.09 |
+| BoardModal | 6,482 | 2.64 |
 | ChannelsSection | 5,813 | 2.72 |
 | PersonalAgentSection | 4,581 | 2.13 |
 | ImageGenSection | 3,832 | 1.59 |
-| SideChatPanel | 3,701 | 1.89 |
+| SideChatPanel | 3,785 | 1.92 |
 | InfographicBlock | 2,378 | 1.35 |
-| PeopleSection | 2,069 | 1.11 |
+| PeopleSection | 2,145 | 1.13 |
 
-首屏 JS 共 **374,732 字节**。打包脚本检查首屏合计及每个 JS 文件均小于 500,000 字节。gzip 体积取自 Vite 构建输出，使用十进制 kB。
+首屏 JS 共 **396,669 字节**，首屏合计及每个 JS 文件均小于 500,000 字节。含响应式样式的入口 CSS 为 75,683 字节（gzip 15.71 kB），另计。gzip 体积取自 Vite 构建输出，使用十进制 kB。
 
 ## HTTP API
 
-以下路径以 `/api` 为前缀。花括号表示并列的路径选项。
+以下路径以 `/api` 为前缀。花括号表示并列的路径选项。非回环监听时，远端可在配对前查询基本状态、配对或退出，访问其他 API 未认证返回 401。非安全方法的 CSRF 检查失败返回 403。
 
 | 功能 | 方法与路径 |
 | --- | --- |
+| 局域网配对与认证 | `GET /auth/status`、`POST /auth/{pair,logout,pairing-code,devices/revoke-all}`、`DELETE /auth/devices/:id` |
 | 服务与事件 | `GET /health`、`GET /backends`、`GET /stats`、`GET /runs`、`GET /events`（SSE） |
 | 会话 | `GET/POST /sessions`、`PATCH/DELETE /sessions/:id`、`GET /sessions/search`、`GET /sessions/:id/{messages,context,export}`、`POST /sessions/import`、`POST /sessions/:id/branch` |
 | 对话 | `POST /sessions/:id/{run,cancel,compact,side-chat}`、`GET /sessions/:id/stream`、`DELETE /sessions/:id/queue/:itemId` |
@@ -194,6 +210,7 @@ Vite 生成 12 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，�
 | 插件路径 | 方法与子路径 |
 | --- | --- |
 | workspace-artifacts | `GET /{tree,file,changes,git-info,branches,search}`、`POST /{checkout,commit-message,apply-ignore,stage,commit}` |
+| remote-hosts | `GET /{hosts,ssh-config,runs,stream,search,tree,file,changes,branches}`、`POST /{hosts,import-ssh-config,probe,run,stop}`、`PUT/DELETE /hosts` |
 | workspace-runner | `GET /{stream,list}`、`POST /{run,stop}` |
 | local-skills | `GET /{list,detail}`、`POST /{delete,open-folder,sync-external}` |
 | mcp-client | `GET /{servers,tools}`、`POST /{connect,disconnect,import-preview}` |
@@ -237,7 +254,8 @@ bun run dev:web
 #### 常用环境变量
 | 变量 | 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `PORT` / `VIDECY_PORT` | 守护进程监听端口（绑定 `127.0.0.1`） | `3840` |
+| `PORT` / `VIDECY_PORT` | 守护进程监听端口，优先使用 `PORT` | `3840` |
+| `VIDECY_HOST` | 守护进程监听的 IPv4 或 IPv6 地址，优先于 `settings.network`。非回环监听自动要求远程设备配对 | `127.0.0.1`（未启用远程访问时） |
 | `VIDECY_CWD` | 默认工作区根目录 | 当前启动目录 |
 | `VIDECY_PLUGINS_DIR` | 本地插件目录 | `<cwd>/plugins` |
 | `VIDECY_DB_PATH` | SQLite 数据库路径。设为 `:memory:` 时使用内存数据库，日志仍在 `<cwd>/.videcy/logs` | `<cwd>/.videcy/videcy.db` |
@@ -306,7 +324,7 @@ dist/release/
 
 ## 插件开发与 Self-Extending Plugin Forge
 
-### 22 个受保护内置插件
+### 23 个受保护内置插件
 
 Phase 6 的五个可选插件默认停用。搜索「联系人」「图像生成」「睡眠整理」「渠道桥」或「个人代理」可按需启用。渠道凭据先保存在「密钥」，配置中只选择键名。渠道会话默认隐藏，空白名单拒绝所有消息，工具默认关闭。邮箱只生成待审草稿。开启个人代理后，定时任务和显式路由共用后台审批及每日预算。
 
@@ -316,17 +334,18 @@ Phase 6 的五个可选插件默认停用。搜索「联系人」「图像生成
 | --- | --- |
 | `agent-presets.ts` | 工作模式与专家预设 |
 | `channel-bridge.ts` | 可选 · Telegram、Discord、飞书、Lark、钉钉与邮箱草稿 |
-| `image-gen.ts` | 可选 · 图像模型、画幅与生图工具 |
-| `memory-maintenance.ts` | 可选 · 向量检索、记忆整理与可逆归档 |
-| `people-notes.ts` | 可选 · 联系人笔记和跨渠道身份 |
-| `personal-agent.ts` | 可选 · 后台权限、审批、预算、汇报和审计 |
 | `command-compactor.ts` | 折叠命令输出、统计节省量 |
+| `image-gen.ts` | 可选 · 图像模型、画幅与生图工具 |
 | `lead-mode.ts` | Lead / Worker 派发、查询与追问 |
 | `local-skills.ts` | 本地技能发现、同步、选择与注入 |
 | `mcp-client.ts` | MCP 连接、工具发现与调用 |
+| `memory-maintenance.ts` | 可选 · 向量检索、记忆整理与可逆归档 |
 | `memory.ts` | 长期记忆管理与召回 |
 | `multi-opinion.ts` | 多模型比较、议事与工作流 |
+| `people-notes.ts` | 可选 · 联系人笔记和跨渠道身份 |
+| `personal-agent.ts` | 可选 · 后台权限、审批、预算、汇报和审计 |
 | `plugin-forge.ts` | 列出、读取、验证与安装插件 |
+| `remote-hosts.ts` | 原生 SSH 主机管理、远程工作区浏览、终端 SSE 与远程 Agent 派发 |
 | `scheduler.ts` | 定时任务管理与触发 |
 | `slash-commands.ts` | 斜杠命令分发、帮助和上下文压缩 |
 | `smart-router.ts` | 按规则选择后端 |
@@ -378,16 +397,25 @@ export default {
 - 保存时由 `PluginHost` 执行原子热重载，若加载出错则自动回滚到上一可用版本。
 
 ### Self-Extending Plugin Forge（`plugins/plugin-forge.ts`）
-内置 `user:plugin-forge` 插件向 Agent 与用户提供安全的自我扩展闭环：
-- **Agent 工具集**：`plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install`。
-- **斜杠命令**：`/forge` 查看当前用户插件与工坊状态。
-- **安全边界**：强制小写白名单文件名（`/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`）、符号链接逃逸校验、安装前强制隔离干跑验证、覆盖出错时自动回滚，并默认保护全部 22 个内置插件文件（含 `lead-mode.ts`、`memory.ts`、`web-tools.ts` 和 `command-compactor.ts`）不被覆写（`PROTECTED_BUILTIN_FILES`）。
+
+内置 `creator` 预设提供创造模式。用 `/forge` 查看插件与工坊状态，Agent 可调用以下 12 个工具。
+
+| 用途 | 工具 |
+| --- | --- |
+| 只读自省 | `videcy_inspect` |
+| 单文件 | `plugin_forge_list`、`plugin_forge_read`、`plugin_forge_verify`、`plugin_forge_install` |
+| 目录式插件 | `plugin_forge_dir_read`、`plugin_forge_dir_verify`、`plugin_forge_dir_install`、`plugin_forge_dir_delete` |
+| 个人插件 Git 仓库 | `plugin_forge_git_status`、`plugin_forge_git_rollback`、`plugin_forge_git_sync` |
+
+- 单文件写入要求文件名匹配 `/^[a-z0-9][a-z0-9-_]{0,60}\.ts$/`，检查符号链接，禁止覆写 `PROTECTED_BUILTIN_FILES` 中的 23 个内置文件（含 `remote-hosts.ts`）。
+- [目录式插件](src/core/plugin-host.ts)用 `manifest.json` 声明入口。提示词文件可注册为预设或工具，也支持 TS 模块及通过标准输入输出交换 JSON 的多语言脚本。
+- 安装前先隔离干跑，热重载失败时回滚。个人插件目录支持 Git 管理时，目录插件的安装、删除和版本回滚默认自动提交，可用 `gitAutoCommit` 关闭。
 
 ---
 
 ## 验证与质量基线（Verification）
 
-2026-12-30 基于 `main @ 816b471` 与方向 B 改动，在 Linux x86-64、Bun 1.5.0、Vite 6.4.6、Go 1.27.5 下采集。DOM 测试使用 `@mixmark-io/domino@2.3.0`，可将 `DOMINO_PATH` 指向已安装的包目录。CI 在临时目录安装该测试工具。完整集成测试需要允许监听本机临时端口和启动子进程。
+2027-01-01 基于 `main @ e97dbf7`，在 Linux x86-64、Bun 1.5.0、Vite 6.4.6 下采集。DOM 测试使用 `@mixmark-io/domino@2.3.0`，可将 `DOMINO_PATH` 指向已安装的包目录。CI 在临时目录安装该测试工具。完整集成测试需要允许监听本机临时端口和启动子进程。
 
 ```bash
 export DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino
@@ -395,25 +423,20 @@ bun run typecheck
 bun test
 bun run build
 bun run scripts/workbench-verify.ts
-(cd desktop && go test -race -v ./... && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...)
-bun run package:windows
 git diff --check
 ```
 
 | 命令 | 覆盖范围与构建基线 |
 | --- | --- |
 | `bun run typecheck` | 0 个 TypeScript 错误 |
-| `bun test` | 60 个文件、694 项测试，包含本地 HTTP、SSE 与子进程集成测试 |
-| `bun test tests/package-windows.test.ts` | 6 项通过、83 次断言，覆盖 ZIP、路径过滤、PE 头、重复打包数据保护和替换失败回滚 |
-| `bun run build` | 89 个模块、12 个 JS 包，首屏 374,732 字节，最大单包 223,078 字节 |
-| `bun run scripts/workbench-verify.ts` | 156 组通过，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
-| `go test -race -v ./...` | 29 个顶层测试，覆盖桌面桥、主密钥、回环健康检查、守护进程与 EOF 退出 |
-| `go vet ./...` | Linux 与 Windows amd64 静态检查通过 |
-| `bun run package:windows` | PE32+ x86-64 GUI，连续两次构建的 EXE 和 ZIP 分别具有相同 SHA-256 |
-| `unzip -tq`、`sha256sum -c` | ZIP 与解压后 69 个文件校验通过，清单自身除外 |
+| `bun test` | 67 个文件、803 项，791 通过。沙箱禁止本地端口监听，12 项既有测试因 `listen EPERM` 失败（退出码 1） |
+| `bun run build` | 92 个模块、12 个 JS 包，首屏 396,669 字节，最大单包 223,078 字节 |
+| `bun run scripts/workbench-verify.ts` | 输出 182 条 PASS，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
 | `git diff --check` | 通过 |
 
-新解压的便携包包含 22 个受保护插件。通过 `/api/plugins` 可区分文件插件与 6 个 `core:*` 服务，`/api/health` 的 `pluginsCount` 统计两者，合计 28。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
+[GitHub Actions CI 53057170952](https://github.com/Hentilix/Videcy/actions/runs/53057170952)（`e97dbf7`）全绿，含完整测试、构建、工作台验证、桌面壳检查、`bun run package:windows` 与便携包校验。详见[过夜报告](docs/overnight-report-2027-01-01.md)。
+
+新解压的便携包包含 23 个受保护插件。通过 `/api/plugins` 可区分文件插件与 6 个核心服务（`core:backends`、`core:memory`、`core:settings`、`core:plugin-host`、`core:runtime`、`core:lead`）。`/api/health` 的 `pluginsCount` 统计两者，合计 29。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
 
 ---
 
