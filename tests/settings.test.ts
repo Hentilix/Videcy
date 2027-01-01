@@ -456,7 +456,12 @@ test("provider usage excludes numeric credentials, fractions and unsafe integers
 });
 
 test("provider filters the final merged delta order during streaming and flush", async () => {
-  const [a, b, c] = ["a", "b", "c"].map((prefix) => prefix + crypto.randomUUID());
+  // Keep `a[0]` absent from `a.slice(1)`, `b`, `c`, and `[REDACTED]` so prefix buffering cannot collide at boundaries.
+  const [a, b, c] = [
+    "x-11111111-1111-4111-8111-111111111111",
+    "y-22222222-2222-4222-8222-222222222222",
+    "z-33333333-3333-4333-8333-333333333333",
+  ];
   for (const [credential, parts, expected] of [
     [a + b + c, [a, b, a + b, b + c], b + "[REDACTED]" + a + b],
     [a + b + c + a, [a + b, a, c], "[REDACTED]"],
