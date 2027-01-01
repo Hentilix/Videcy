@@ -1,4 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0066cc"/>
-  <path d="M14 17 30 48h4l16-31" fill="none" stroke="white" stroke-width="7" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a2b2f"/>
+      <stop offset="45%" stop-color="#17181b"/>
+      <stop offset="100%" stop-color="#0c0d0f"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60636a"/>
+      <stop offset="50%" stop-color="#303237"/>
+      <stop offset="100%" stop-color="#1e2024"/>
+    </linearGradient>
+    <linearGradient id="porcelain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="70%" stop-color="#f2f3f5"/>
+      <stop offset="100%" stop-color="#dcdde1"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fffaf0"/>
+      <stop offset="100%" stop-color="#ebe1cd"/>
+    </linearGradient>
+    <filter id="lift" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="1.4" stdDeviation="1.2" flood-color="#000000" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="url(#rim)" stroke-width="2"/>
+  <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" fill="none" stroke="#ffffff" stroke-opacity="0.06" stroke-width="0.75"/>
+  <g filter="url(#lift)">
+    <path fill="url(#porcelain)" d="M40.9 19.2c-1.8 0-3.1 1.4-3.1 3.1 0 1.2.6 2 1.5 2.7 1 .8 1.5 1.8 1.5 3.6 0 2.7-1.9 9-4.5 13.3-1.8 2.9-3.9 4.2-6 4.2-2.2 0-3.4-1.5-3.4-4.2 0-2.5.8-5.7 2.2-10.1.9-2.8 1.5-5.1 1.5-7 0-3.2-2-5.6-5.2-5.6-3.7 0-6.8 3.6-8.3 8.9-.2.7.1 1.3.8 1.5.7.2 1.3-.2 1.6-1 1.2-3.8 3.2-6.5 5.3-6.5 1.2 0 1.9.8 1.9 2.3 0 1.6-.6 3.7-1.5 6.6-1.5 4.7-2.4 8-2.4 10.9 0 4.5 2.6 7.4 7.1 7.4 4.1 0 7.7-2.9 10.4-7.9 2.6-4.8 4.4-11.5 4.4-15.8 0-3.8-1.5-6.4-3.8-6.4z"/>
+    <circle cx="46.2" cy="44.8" r="2.25" fill="url(#ivory)"/>
+  </g>
 </svg>

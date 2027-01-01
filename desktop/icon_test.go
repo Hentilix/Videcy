@@ -10,14 +10,31 @@ func TestDesktopIcons(t *testing.T) {
 	if bytes.Equal(appIconPNG("default"), appIconPNG("slate")) {
 		t.Fatal("identical variants")
 	}
+	if _, err := png.Decode(bytes.NewReader(trayIconPNG())); err != nil {
+		t.Fatal(err)
+	}
 	for _, v := range []string{"default", "slate"} {
+		appImg, err := png.Decode(bytes.NewReader(appIconPNG(v)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b := appImg.Bounds(); b.Dx() != 256 || b.Dy() != 256 {
+			t.Fatalf("%s app icon bounds = %v, want 256x256", v, b)
+		}
+		if _, _, _, a := appImg.At(0, 0).RGBA(); a != 0 {
+			t.Fatalf("%s app icon corner not transparent: alpha=%d", v, a)
+		}
 		for _, style := range []string{"original", "monochrome"} {
 			icon, template := trayIconPNGFor(v, style)
 			if template != (style == "monochrome") {
 				t.Fatal("wrong template")
 			}
-			if _, err := png.Decode(bytes.NewReader(icon)); err != nil {
+			trayImg, err := png.Decode(bytes.NewReader(icon))
+			if err != nil {
 				t.Fatal(err)
+			}
+			if b := trayImg.Bounds(); b.Dx() != 64 || b.Dy() != 64 {
+				t.Fatalf("%s/%s tray icon bounds = %v, want 64x64", v, style, b)
 			}
 		}
 	}

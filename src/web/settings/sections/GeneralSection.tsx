@@ -123,7 +123,7 @@ export function GeneralSection({
             <SettingToggle id="desktop.closeToTray" />
           </fieldset>
           <SettingToggle id="desktop.hideTrayIcon" hint="隐藏托盘时自动关闭隐藏启动和收起到托盘" />
-          <SettingSelect id="desktop.appIcon" options={{ default: "经典蓝", slate: "岩灰" }} />
+          <SettingSelect id="desktop.appIcon" options={{ default: "曜石黑", slate: "岩灰" }} />
           <SettingSelect id="desktop.trayIconStyle" options={{ original: "原色", monochrome: "单色" }} />
         </fieldset>
       </SettingGroup>
