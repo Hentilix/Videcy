@@ -20,7 +20,7 @@
 flowchart TB
   subgraph Clients["客户端层"]
     WebUI["Web Workbench (React 19 + Vite 6)<br/>Chat · Composer · Command Palette · Inspector"]
-    Lazy["按需加载<br/>设置中心 · Artifact · Plugin Studio · Board · Side Chat"]
+    Lazy["按需加载<br/>设置中心 · Artifact · Plugin Studio · Board · Side Chat · Branch Tree"]
     Desktop["Windows Desktop Shell (desktop/)<br/>纯 Go (CGO_ENABLED=0) egoist/mygo + Edge WebView2 + 系统托盘"]
   end
 
@@ -62,6 +62,12 @@ flowchart TB
 
 ### 1. 会话主权与高效检索
 - **跨订阅统一会话与分支**：所有对话与轨迹（思考过程、工具调用、Token 用量与耗时）持久化在本地 SQLite（`.videcy/videcy.db`），可从任意已完成回复创建分支并自由切换订阅后端。
+- **可视化分支树与跨订阅结论合流（Slice 3，`3265837`）**
+  - 点击根会话顶栏面包屑的「N 个分支」可打开按需加载的[分支树弹窗](src/web/BranchTreeModal.tsx)。**分支计数**只统计直接子分支，包括已归档分支，不含孙分支。JSON 导出时移除 `childBranchCount`。也可从顶栏「更多标签页」、子分支横幅（`.branch-origin`）或命令面板（`Mod+K`）进入。面板提供「分支树」（`action:branch-tree`），子分支另有「合流到父分支」（`action:merge-back`）。弹窗沿用 Slice 1.5 交互分级，不使用窗帘扫入。
+  - 从根、兄弟或孙节点均可查看**完整的跨订阅分支树**，包含已归档节点，排除 Lead Worker 派生会话。分叉摘录先脱敏，再截取最多 120 个字符。原消息删除后改用最后一条继承消息。遍历时跳过重复节点以防循环引用。父分支删除后，子节点标记为 `parentMissing`，合流区变为只读。
+  - **合流预览**跳过前 `inheritedCount` 条继承消息，提取最近一条已完成的助手回复，忽略中断或失败的回复。回复先脱敏，再默认截取最多 4,000 个字符，保留完整的 UTF-16 代理对。预览返回 `sourceMessageId` 和 `redactionVersion`，后者由服务进程使用独立密钥通过 HMAC 签发。可重新提取、手写或编辑结论（上限 16,000 字符），并选择合流后跳转到父分支。
+  - **确认合流**时，客户端通过 `authFetch` 复用 Slice 5 配对鉴权，设备被撤销后收到 401 会自动返回配对页。服务端在事务中向父会话追加一条以 `**[分支合流]**` 开头的消息（`role: "system"`、`meta.kind === "branch_merge"`）。结论进入父会话下一轮上下文，合流本身不调用模型，也不改变已读状态或用量统计。消息带「分支合流」徽标，可点击「查看源分支」跳转。脱敏保留消息类型、来源 ID 和时间等结构字段，也覆盖跨越 `分支 · …` 自动标题截断点的敏感内容。
+  - 父会话或子会话运行时，弹窗禁用提交，服务端拒绝写入并返回 **409**。脱敏配置变化时，弹窗收到 409 `redaction_changed` 后刷新预览，保留从空预览开始的纯手写草稿，重置基于旧预览的编辑，避免泄露截断的敏感前缀。直接使用预览合流时，若新增已完成回复，服务端返回 409 `source_changed`，需重新提取并确认。
 - **多会话并发与 FIFO 队列**：多会话互不阻塞运行，支持后台执行解耦、显式 `Stop` 取消、FIFO 排队、页面刷新/重连后的 SSE 流续订。
 - **跨会话消息全文检索**：`GET /api/sessions/search` 基于参数化 `LIKE ? ESCAPE '\'`（无额外表结构迁移，防 SQL 注入与通配符误匹配），通过命令面板 `Ctrl/Cmd+K` 或 **`Ctrl/Cmd+Shift+F`** 直达，支持 150ms 防抖与 `AbortController` 竞态取消、安全 `<mark>` 关键词高亮，点击一键跨分组/跨归档状态切换目标会话。
 - **安全渲染与便携导出**：支持安全 Markdown、Diff 代码块、GFM 表格（带 `MAX_TABLE_CELLS` 保护）与便携式会话 Markdown 导出。
@@ -155,30 +161,31 @@ Slice 5（`e97dbf7`）加入远程配对。默认只监听 `127.0.0.1`，本机�
 | 项目 | 6 | 找文件 `Mod+P`、项目搜索 `Mod+Alt+P`、编辑器 `Mod+O`、上个工作树 `Mod+Alt+W` |
 | 输入 | 6 | 聚焦 `Mod+L`、暂存草稿 `Mod+S`、模型选择 `Mod+Shift+M`、听写 `Mod+Shift+V` |
 
-输入框用 `@` 补全文件，`/` 补全模板或输入命令。运行中可用 `Mod+Shift+Enter` 插队。看板和灯箱内的 Tab / Shift+Tab 循环移动焦点。编辑卡片时，第一次 Esc 取消编辑，第二次关闭看板。灯箱关闭后焦点回到图片按钮。
+输入框用 `@` 补全文件，`/` 补全模板或输入命令。运行中可用 `Mod+Shift+Enter` 插队。看板和灯箱内的 Tab / Shift+Tab 循环移动焦点。编辑卡片时，第一次 Esc 取消编辑，第二次关闭看板。灯箱关闭后焦点回到图片按钮。分支树弹窗内用 `Tab / Shift+Tab` 循环移动焦点，`ArrowUp / ArrowDown` 在节点间移动，`Enter / Space` 切换分支，`Esc` 关闭弹窗（提交中拦截，关闭后焦点回到触发按钮）。
 
 ## 前端分包（方向 C）
 
-Vite 转换 92 个模块并生成 12 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，配对界面 `PairingGate`、命令面板与检查器随入口加载。其余 10 个包按需加载，包括五个工作台面板、信息图和 Phase 6 的四个独立设置页。设置中心其余 25 页共用 `SettingsShell`。
+Vite 转换 93 个模块并生成 13 个 JS 分包。首屏静态加载 `index` 和 `vendor-react`，配对界面 `PairingGate`、命令面板与检查器随入口加载。其余 11 个包按需加载，包括六个工作台面板（含新增的 `BranchTreeModal`）、信息图和 Phase 6 的四个独立设置页。设置中心其余 25 页共用 `SettingsShell`。
 
 `LazyPanelBoundary` 用 Suspense 显示加载状态，跟随系统减少动态效果的偏好。加载异常时可重试或关闭。代码块复制结果显示 2 秒。未选会话时禁用「在编辑器中打开」。
 
 | JS 模块 | 原始字节 | gzip kB |
 | --- | ---: | ---: |
-| index | 173,591 | 61.62 |
+| index | 176,549 | 62.39 |
 | vendor-react | 223,078 | 69.17 |
 | SettingsShell | 118,360 | 37.28 |
 | ArtifactPanel | 28,430 | 9.15 |
 | PluginStudio | 15,279 | 5.09 |
 | BoardModal | 6,482 | 2.64 |
+| BranchTreeModal | 6,066 | 2.69 |
 | ChannelsSection | 5,813 | 2.72 |
-| PersonalAgentSection | 4,581 | 2.13 |
+| PersonalAgentSection | 4,576 | 2.12 |
 | ImageGenSection | 3,832 | 1.59 |
 | SideChatPanel | 3,785 | 1.92 |
 | InfographicBlock | 2,378 | 1.35 |
 | PeopleSection | 2,145 | 1.13 |
 
-首屏 JS 共 **396,669 字节**，首屏合计及每个 JS 文件均小于 500,000 字节。含响应式样式的入口 CSS 为 75,683 字节（gzip 15.71 kB），另计。gzip 体积取自 Vite 构建输出，使用十进制 kB。
+首屏 JS 共 **399,627 字节**，首屏合计及每个 JS 文件均小于 500,000 字节。含响应式样式的入口 CSS 为 78,414 字节（gzip 16.20 kB），另计。gzip 体积取自 Vite 构建输出，使用十进制 kB。
 
 ## HTTP API
 
@@ -188,7 +195,7 @@ Vite 转换 92 个模块并生成 12 个 JS 分包。首屏静态加载 `index` 
 | --- | --- |
 | 局域网配对与认证 | `GET /auth/status`、`POST /auth/{pair,logout,pairing-code,devices/revoke-all}`、`DELETE /auth/devices/:id` |
 | 服务与事件 | `GET /health`、`GET /backends`、`GET /stats`、`GET /runs`、`GET /events`（SSE） |
-| 会话 | `GET/POST /sessions`、`PATCH/DELETE /sessions/:id`、`GET /sessions/search`、`GET /sessions/:id/{messages,context,export}`、`POST /sessions/import`、`POST /sessions/:id/branch` |
+| 会话 | `GET/POST /sessions`、`PATCH/DELETE /sessions/:id`、`GET /sessions/search`、`GET /sessions/:id/{messages,context,export,branch-tree,merge-preview}`、`POST /sessions/import`、`POST /sessions/:id/{branch,merge-back}` |
 | 对话 | `POST /sessions/:id/{run,cancel,compact,side-chat}`、`GET /sessions/:id/stream`、`DELETE /sessions/:id/queue/:itemId` |
 | 会话辅助 | `GET /sessions/groups`、`PUT/DELETE /sessions/groups/:name`、`POST /sessions/:id/{title,suggestions}`、`POST /approvals/:id` |
 | 偏好 | `GET /settings`、`PUT /settings/:namespace`、`POST /settings/{reset,test-proxy,tool-model/test}` |
@@ -415,7 +422,7 @@ export default {
 
 ## 验证与质量基线（Verification）
 
-2027-01-01 基于 `main @ e97dbf7`，在 Linux x86-64、Bun 1.5.0、Vite 6.4.6 下采集。DOM 测试使用 `@mixmark-io/domino@2.3.0`，可将 `DOMINO_PATH` 指向已安装的包目录。CI 在临时目录安装该测试工具。完整集成测试需要允许监听本机临时端口和启动子进程。
+2027-01-01 基于 `main @ 3265837`，在 Linux x86-64、Bun 1.5.0、Vite 6.4.6 下采集。DOM 测试使用 `@mixmark-io/domino@2.3.0`，可将 `DOMINO_PATH` 指向已安装的包目录。CI 在临时目录安装该测试工具。完整集成测试需要允许监听本机临时端口和启动子进程。
 
 ```bash
 export DOMINO_PATH=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/@mixmark-io/domino
@@ -429,12 +436,15 @@ git diff --check
 | 命令 | 覆盖范围与构建基线 |
 | --- | --- |
 | `bun run typecheck` | 0 个 TypeScript 错误 |
-| `bun test` | 67 个文件、803 项，791 通过。沙箱禁止本地端口监听，12 项既有测试因 `listen EPERM` 失败（退出码 1） |
-| `bun run build` | 92 个模块、12 个 JS 包，首屏 396,669 字节，最大单包 223,078 字节 |
-| `bun run scripts/workbench-verify.ts` | 输出 182 条 PASS，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
+| `bun test` | CI 全量覆盖 68 个文件、821 项，821 pass / 0 fail |
+| `bun test tests/branch-tree.test.ts tests/settings.test.ts` | 2 个文件在 CI 中共 33 pass / 0 fail。受限沙箱本地重跑为 32 pass / 1 fail，`tests/settings.test.ts:159` 的 SSE 测试监听回环端口时遇到 `EPERM` |
+| `bun run build` | 93 个模块、13 个 JS 包，首屏 399,627 字节，最大单包 `vendor-react` 223,078 字节，新增懒加载分包 `BranchTreeModal` 6,066 字节 |
+| `bun run scripts/workbench-verify.ts` | 输出 186 条 PASS，含 4 条新增的 Slice 3 验收用例，使用 React、Domino、内存 SQLite 和本地 SSE 流 |
 | `git diff --check` | 通过 |
 
-[GitHub Actions CI 53057170952](https://github.com/Hentilix/Videcy/actions/runs/53057170952)（`e97dbf7`）全绿，含完整测试、构建、工作台验证、桌面壳检查、`bun run package:windows` 与便携包校验。详见[过夜报告](docs/overnight-report-2027-01-01.md)。
+- [GitHub Actions CI 53096403156](https://github.com/Hentilix/Videcy/actions/runs/53096403156)（`3265837`，Slice 3）全部通过，821 pass / 0 fail。`tests/branch-tree.test.ts` 新增 17 项，`tests/lan-pairing-ui.test.ts` 新增 1 项设备撤销回归测试。
+- [GitHub Actions CI 53088556410](https://github.com/Hentilix/Videcy/actions/runs/53088556410)（`ca317ab`，Task 0）全部通过，67 个文件、803 pass / 0 fail。`tests/settings.test.ts` 的流式输出与 flush 脱敏顺序测试改用固定且互不重叠的分段，消除随机 UUID 引发的前缀边界碰撞。
+- [过夜报告](docs/overnight-report-2027-01-01.md)记录了此前 `e97dbf7` 的验证结果（[GitHub Actions CI 53057170952](https://github.com/Hentilix/Videcy/actions/runs/53057170952)）。
 
 新解压的便携包包含 23 个受保护插件。通过 `/api/plugins` 可区分文件插件与 6 个核心服务（`core:backends`、`core:memory`、`core:settings`、`core:plugin-host`、`core:runtime`、`core:lead`）。`/api/health` 的 `pluginsCount` 统计两者，合计 29。Linux 交叉编译验证覆盖二进制格式和包内容。Windows 真机检查清单见[桌面壳文档](desktop/README.md)。
 
