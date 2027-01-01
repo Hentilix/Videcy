@@ -77,14 +77,22 @@ function collect(files: Map<string, Buffer>, path: string) {
   }
 }
 
-function checkContents(files: Map<string, Buffer>) {
-  checkWindowsGUI(files.get("Videcy.exe")!);
+export function checkContents(files: Map<string, Buffer>) {
+  checkWindowsGUI(files.get("Videcy.exe") ?? Buffer.alloc(0));
   for (const path of ["src/server/index.ts", "dist/web/index.html"]) {
     if (!files.get(path)?.length) throw new Error(`Missing ${path}`);
   }
   const names = [...files.keys()];
-  if (names.filter(path => /^plugins\/[^/]+\.ts$/.test(path)).length !== BUILTIN_PLUGIN_FILES.size) {
-    throw new Error(`Expected ${BUILTIN_PLUGIN_FILES.size} built-in plugins`);
+  const expectedPlugins = new Set([...BUILTIN_PLUGIN_FILES].map(name => `plugins/${name}`));
+  const actualPlugins = new Set(names.filter(path => path.startsWith("plugins/")));
+  const missingPlugins = [...expectedPlugins].filter(path => !actualPlugins.has(path)).sort();
+  const extraPlugins = [...actualPlugins].filter(path => !expectedPlugins.has(path)).sort();
+  if (missingPlugins.length || extraPlugins.length) {
+    const details = [
+      missingPlugins.length ? `missing: ${missingPlugins.join(", ")}` : "",
+      extraPlugins.length ? `extra: ${extraPlugins.join(", ")}` : "",
+    ].filter(Boolean);
+    throw new Error(`Built-in plugin set mismatch (${details.join("; ")})`);
   }
   const scripts = names.filter(path => path.startsWith("dist/web/") && path.endsWith(".js"));
   for (const path of scripts) {
@@ -97,7 +105,7 @@ function checkContents(files: Map<string, Buffer>) {
     for (const path of entries) entryBytes += files.get(path)!.length;
   }
   if (entryBytes >= 500_000) throw new Error(`Entry exceeds budget: ${entryBytes}`);
-  console.log({ jsChunks: scripts.length, entryBytes });
+  return { jsChunks: scripts.length, entryBytes };
 }
 
 function checksum(path: string, data: Buffer) {
@@ -214,7 +222,7 @@ if (import.meta.main) {
     files.set(path, readFileSync(path));
   }
   files.set("Videcy.exe", readFileSync("dist/Videcy.exe"));
-  checkContents(files);
+  console.log(checkContents(files));
   writeRelease("dist/release", files);
   console.log("Created dist/release/videcy-win-x64.zip");
 }
