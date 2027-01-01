@@ -18,6 +18,7 @@ import { hostname } from "node:os";
 import {
   MAX_MEMORIES, MemoryValidationError, deriveMemoryTitle, normalizeMemoryInput, normalizeMemoryPatch, filterAndRankMemories,
   redactMemory, resolveSessionSystemPrompt,
+  extractMergeSource, formatBranchMergeContent, MAX_MERGE_SUMMARY_CHARS, redactHistoryText,
   buildExportDisposition,
   buildSessionContext, buildSideChatSystemPrompt, redactSessionTitle, redactSession, redactMessage, contextHistory, parseCompactArgs, validateCompactOptions,
   formatSessionExportJson,
@@ -27,6 +28,7 @@ import {
 import { HookRunner, HookError, hookEvent } from "../core/hooks";
 import type { MemoryInput, MemoryService, MemoryListFilter, LifecycleHookRecord } from "../core/types";
 import type { CompactSessionServiceResult,CompactSessionOptions, MessageRecord, UnifiedEvent, PluginHostService, RuntimeService, SecretsService, SessionUpdatePatch } from "../core/types";
+import { createHmac, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {realpathSync,lstatSync,mkdirSync, existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
@@ -205,6 +207,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   const remoteEventStreams = new Map<() => void, string>();
   const dataDir=options.dbPath===":memory:" ? resolve(options.cwd,".videcy") : dirname(resolve(options.dbPath));
   const getRedactionValues = () => settings.collectRedactionValues();
+  // Scope preview versions to this server without exposing a reusable digest of configured values.
+  const redactionVersionKey = randomBytes(32);
+  const redactionVersion = (values: readonly string[]) =>
+    createHmac("sha256", redactionVersionKey).update(JSON.stringify(values)).digest("hex");
   // Concurrent side chats share a session ID but may have different context permissions.
   const isolatedSideChat = new AsyncLocalStorage<boolean>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
@@ -1953,6 +1959,90 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (session === "missing") return json({error: "未找到原会话或指定消息"}, 404);
       if (session === "invalid") return json({error: "只能从已完成的回复创建分支"}, 400);
       return json({session:publicSession(session)}, 201);
+    }
+
+    const treeMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/branch-tree$/);
+    if (method === "GET" && treeMatch) {
+      const id = decodeSessionId(treeMatch[1]);
+      if (id === null) return json({error:"Invalid session ID"}, 400);
+      const values = getRedactionValues();
+      const tree = store.getBranchTree(id, values);
+      if (!tree) return json({error:"Session not found"}, 404);
+      const pending = [tree.root];
+      while (pending.length) {
+        const node = pending.pop()!;
+        const first = values.length && node.title.endsWith("...") ? store.firstUserPrompt(node.id) : undefined;
+        node.title = redactSessionTitle(node.title, values, first);
+        node.backendId = publicBackendId(node.backendId, values, hasBackend);
+        if (node.model) node.model = redactText(node.model, values);
+        for (const child of node.children) pending.push(child);
+      }
+      return json(tree);
+    }
+
+    const mergeMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(merge-preview|merge-back)$/);
+    if (mergeMatch && ((method === "GET" && mergeMatch[2] === "merge-preview") ||
+        (method === "POST" && mergeMatch[2] === "merge-back"))) {
+      const id = decodeSessionId(mergeMatch[1]);
+      if (id === null) return json({error:"Invalid session ID"}, 400);
+      const body = method === "GET" ? {} : await readObjectBody(req);
+      if (closing) return unavailable();
+      if (!body) return json({error:"Invalid JSON"}, 400);
+      const errors = {
+        missing: () => json({error:"Session not found"}, 404),
+        root: () => json({error:"当前会话是根会话，没有可合流的父分支"}, 400),
+        invalid_parent: () => json({error:"分支父级引用无效"}, 400),
+        parent_missing: () => json({error:"父分支会话不存在或已被删除"}, 404),
+      };
+      const child = store.getSession(id);
+      if (!child) return errors.missing();
+      if (!child.branch) return errors.root();
+      if (child.branch.parentId === id) return errors.invalid_parent();
+      const parent = store.getSession(child.branch.parentId);
+      if (!parent) return errors.parent_missing();
+      if (method === "POST") {
+        if (runManager.isRunning(parent.id)) return json({error:"父分支会话正在运行"}, 409);
+        if (runManager.isRunning(id)) return conflict();
+      }
+
+      const values = getRedactionValues();
+      const version = redactionVersion(values);
+      const inheritedCount = child.branch.inheritedCount;
+      const preview = () => ({
+        redactionVersion: version,
+        ...extractMergeSource(store.listMessages(id), inheritedCount, values),
+      });
+      if (method === "GET") return json(preview());
+      if (body.expectedRedactionVersion !== undefined && body.expectedRedactionVersion !== version)
+        return json({code:"redaction_changed", error:"脱敏配置已变化，已刷新摘要，请重新确认", preview:preview()}, 409);
+      let summary: string;
+      if (body.summary === undefined) {
+        const current = preview();
+        if (body.expectedSourceMessageId !== undefined && body.expectedSourceMessageId !== current.sourceMessageId)
+          return json({code:"source_changed", error:"子分支回复已变化，请重新提取最近回复后确认"}, 409);
+        if (!current.summary) return json({error:"子分支暂无可提取的助手回复，请手动填写合流结论"}, 400);
+        summary = current.summary;
+      } else {
+        if (typeof body.summary !== "string") return json({error:"合流结论必须是字符串"}, 400);
+        if (!body.summary.trim()) return json({error:"合流结论不能为空"}, 400);
+        if (body.summary.length > MAX_MERGE_SUMMARY_CHARS)
+          return json({error:`合流结论不能超过 ${MAX_MERGE_SUMMARY_CHARS} 字符`}, 400);
+        summary = redactHistoryText(body.summary, values).trim();
+      }
+      const source = publicSession(child, values);
+      const mergedAt = Date.now();
+      const result = store.mergeBackBranch(id, {
+        content: formatBranchMergeContent(source, summary),
+        meta: {
+          kind:"branch_merge", mergedAt, mergedFromSessionId:id, mergedFromTitle:source.title,
+          mergedFromBackendId:source.backendId, mergedFromModel:source.model,
+        },
+      });
+      if (typeof result === "string") return errors[result]();
+      kernel.emitEvent("settings:updated", {namespaces:["sessions"], updatedAt:mergedAt});
+      kernel.emitEvent("agent:report", {sessionId:parent.id});
+      return json({parentSession:publicSession(result.parentSession, values),
+        message:redactMessage(result.message, values, hasBackend)}, 201);
     }
 
     const groupsMatch = pathname.match(/^\/api\/sessions\/groups(?:\/([^/]+))?$/);

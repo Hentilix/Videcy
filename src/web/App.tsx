@@ -21,7 +21,7 @@ import { getSpeechRecognitionCtor, getSpeechSynthesisApi, readImageFiles, stripM
 import { Markdown } from "./Markdown";
 import { DEFAULT_GENERAL_SETTINGS, isThemeMode } from "../core/settings-schema";
 import { MessageMetrics, MessageTrace } from "./MessageTrace";
-import { applyToolEvent, contextHistory, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
+import { applyToolEvent, contextHistory, isBranchMergeMessage, isCompactionMessage, parseCompactArgs, mergeUsage, withQuote } from "../core/context";
 import {
   isCompletedReply,
   type LeadService,
@@ -58,6 +58,7 @@ import {
 const LazyArtifactPanel = createLazy(async () => ({ default: (await import("./ArtifactPanel")).ArtifactPanel }));
 const LazySideChatPanel = createLazy(async () => ({ default: (await import("./SideChatPanel")).SideChatPanel }));
 const LazyPluginStudio = createLazy(async () => ({ default: (await import("./PluginStudio")).PluginStudio }));
+const LazyBranchTreeModal = createLazy(async () => ({ default: (await import("./BranchTreeModal")).BranchTreeModal }));
 const LazyBoardModal = createLazy(async () => ({ default: (await import("./BoardModal")).BoardModal }));
 
 const DRAFTS_STORAGE_KEY = "videcy:drafts";
@@ -923,6 +924,7 @@ function Workbench() {
   const [branchDraft, setBranchDraft] = useState<{ messageId: string; backendId: string } | null>(null);
   const [isBranching, setIsBranching] = useState(false);
   const branch = activeSession?.branch;
+  const childBranchCount = branch ? 0 : activeSession?.childBranchCount ?? 0;
   const listedParent = sessions.find(s => s.id === branch?.parentId);
   const hiddenParentId = listedParent ? undefined : branch?.parentId;
   const [parentLookup, setParentLookup] = useState<{id: string; session: SessionRecord | null}>();
@@ -2276,6 +2278,23 @@ function Workbench() {
   useEffect(()=>{if(!paletteOpen)setQuickItems(undefined)},[paletteOpen]);
   const boardEscapeRef = useRef<(() => boolean) | null>(null);
   const [boardOpen, setBoardOpen] = useState(false);
+  const [branchTreeOpen, setBranchTreeOpen] = useState(false);
+  const [branchTreeMode, setBranchTreeMode] = useState<"tree" | "merge">("tree");
+  const [branchTreeRevision, setBranchTreeRevision] = useState(0);
+  const branchTreeEscapeRef = useRef<(() => boolean) | null>(null);
+  function openBranchTree(mode: "tree" | "merge" = "tree") {
+    setDialog(null);
+    setBoardOpen(false);
+    setPaletteOpen(false);
+    setBranchTreeMode(mode);
+    setBranchTreeRevision(n => n+1);
+    setBranchTreeOpen(true);
+  }
+  useEffect(() => { setBranchTreeOpen(false); }, [activeSessionId]);
+  useEffect(() => {
+    if (settingsOpen || paletteOpen || boardOpen) setBranchTreeOpen(false);
+  }, [settingsOpen, paletteOpen, boardOpen]);
+
   const [boardRevision, setBoardRevision] = useState(0);
   const boardWrites = useRef<Promise<unknown>>(Promise.resolve());
   function writeBoard(method: string, path: string, body?: object) {
@@ -2323,6 +2342,14 @@ function Workbench() {
     function shortcut(e: KeyboardEvent) {
       if (settingsOpen && document.querySelector('[data-binding] [data-action="record"][aria-pressed="true"]')) return;
       if (e.isComposing || e.keyCode===229) return;
+      if (branchTreeOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!branchTreeEscapeRef.current?.()) setBranchTreeOpen(false);
+        }
+        return;
+      }
       if (e.key==="Escape" && !lightboxImage && !paletteOpen && !settingsOpen && !boardOpen &&
           !mentionState && !promptPopoverState && (drawerOpen || rightPanelVisible) &&
           !document.querySelector(".composer-menu") && !(window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open"))) {
@@ -2737,6 +2764,10 @@ function Workbench() {
       disabled:!activeSession,onSelect:toggleArtifacts},
     {id:"action:sidebar",group:"action",label:sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏",keywords:"sidebar toggle",badge:bindingLabel("toggleSidebar"),
       onSelect:toggleSidebar},
+    {id:"action:branch-tree",group:"action",label:"分支树",keywords:"branch tree",disabled:!activeSession || sessionBusy,
+      onSelect:()=>openBranchTree()},
+    ...(branch ? [{id:"action:merge-back",group:"action" as const,label:"合流到父分支",keywords:"merge back",
+      disabled:composerDisabled,onSelect:()=>openBranchTree("merge")}] : []),
     {id:"action:board",group:"action",label:"任务看板 (Board)",keywords:"kanban board cards tasks dispatch 看板",badge:bindingLabel("toggleBoard"),onSelect:openBoard},
     {id:"action:settings",group:"action",label:"设置中心",keywords:"settings preferences providers prompts secrets memory hooks 记忆 钩子 keybindings",badge:bindingLabel("openSettings"),
       onSelect:() => setDialog("settings")},
@@ -2870,10 +2901,13 @@ function Workbench() {
         <TopBar remoteHostName={activeHost?.name} remoteHostStatus={activeHost?.status} features={features} lang={lang} session={activeSession} count={messages.length} locked={locked} collapsed={sidebarCollapsed}
           toggleSidebar={toggleSidebar} panel={rightPanel} setPanel={panel=>{setTab("chat");setRightPanel(panel)}}
           patch={patch=>activeSession&&void patchSession(activeSession.id,patch)} reportError={reportError}
+          branchBadge={childBranchCount > 0 && <button className="btn btn-ghost branch-count-pill" data-action="open-branch-tree"
+            title="分支树" disabled={sessionBusy} onClick={()=>openBranchTree()}><Icon name="branch"/>{childBranchCount} 个分支</button>}
           extras={<>
             {features.inspector&&<button className="inspector-toggle" aria-expanded={inspectorOpen} disabled={!activeSession} onClick={toggleInspector}>上下文检查器</button>}
             <button className="command-palette-trigger" aria-haspopup="dialog" aria-expanded={paletteOpen} onClick={()=>setPaletteOpen(open=>!open)}>命令面板 {bindingLabel("commandPalette")}</button>
             {activeSession&&<>
+                    <button data-action="open-branch-tree" disabled={sessionBusy} onClick={()=>openBranchTree()}>分支树</button>
                     <button className="btn workspace-export-btn" data-action="export-md" disabled={sessionBusy || exporting}
                       onClick={() => void exportSession(activeSession.id, "md")}>导出 MD</button>
                     <button className="btn workspace-export-btn" data-action="export-json" disabled={sessionBusy || exporting}
@@ -2934,10 +2968,13 @@ function Workbench() {
             {branch && (
               <div className="branch-origin">
                 <span>{parentSession ? `分支自「${parentSession.title}」` : parentSession === null ? "原会话已删除" : "原会话待确认"} · 继承 {branch.inheritedCount} 条消息</span>
-                <button className="btn" disabled={!parentSession || sessionBusy}
-                  onClick={openParent}>
-                  回到原会话
-                </button>
+                <div className="branch-origin-actions">
+                  <button className="btn" disabled={!parentSession || sessionBusy} onClick={openParent}>回到原会话</button>
+                  <button className="btn btn-ghost" data-action="open-branch-tree" disabled={sessionBusy}
+                    onClick={()=>openBranchTree()}><Icon name="branch"/>分支树</button>
+                  <button className="btn btn-ghost" data-action="open-merge-back" disabled={composerDisabled}
+                    onClick={()=>openBranchTree("merge")}>合流到父分支</button>
+                </div>
               </div>
             )}
             <div className="messages" ref={messagesRef}>
@@ -2962,12 +2999,19 @@ function Workbench() {
 
               {messages.map((m, idx) => {
                 const summary = isCompactionMessage(m);
+                const merge = isBranchMergeMessage(m) ? m.meta : null;
                 const prefix = branchDraft?.messageId === m.id ? messages.slice(0, idx + 1) : null;
                 return (
-                  <div key={m.id} id={"msg-"+m.id} className={`msg msg-${m.role}${summary ? " msg-compaction" : ""}`}>
+                  <div key={m.id} id={"msg-"+m.id} className={`msg msg-${m.role}${summary ? " msg-compaction" : ""}${merge ? " msg-merge-back" : ""}`}>
                     <div className="msg-head">
                       <span className="msg-role">{m.role === "user" ? "你" : m.role === "system" ? "系统" : "助手"}</span>
                       {summary && <span className="msg-meta-badge">上下文摘要</span>}
+                      {merge && <>
+                        <span className="msg-meta-badge msg-branch-badge">分支合流</span>
+                        <span className="msg-backend">{merge.mergedFromBackendId}{merge.mergedFromModel && " · "+merge.mergedFromModel}</span>
+                        <button className="btn btn-ghost" data-action="open-merged-source" title={merge.mergedFromTitle}
+                          disabled={sessionBusy} onClick={()=>void openLinkedSession(merge.mergedFromSessionId)}>查看源分支</button>
+                      </>}
                       {m.backendId && <span className="msg-backend">{m.backendId}</span>}
                       {m.model && <span className="msg-model">{m.model}</span>}
                       {m.meta?.finishReason === "time_limit" || m.meta?.finishReason === "cost_limit" ? (
@@ -3309,6 +3353,20 @@ function Workbench() {
             <button ref={lightboxCloseRef} className="btn" data-action="close-lightbox" onClick={() => setDialog(null)}>关闭</button>
           </div>
         </div>
+      )}
+      {branchTreeOpen && activeSession && (
+        <LazyPanelBoundary variant="modal" backdropClass="branch-tree-backdrop" label="正在加载分支树…"
+          onClose={()=>setBranchTreeOpen(false)} onRetry={LazyBranchTreeModal.reset}>
+          <LazyBranchTreeModal.Component key={branchTreeRevision} initialMode={branchTreeMode} escapeHandlerRef={branchTreeEscapeRef}
+            activeSession={activeSession} backends={backends ?? []} api={api}
+            isRunning={id=>!!runsBySession[id]?.running || sending.has(id) || reading===id}
+            onClose={()=>setBranchTreeOpen(false)} onSelectSession={openLinkedSession}
+            onMerged={({parentSession}, jump)=>{
+              setBranchTreeOpen(false);
+              void refreshSessions();
+              if (jump) void openLinkedSession(parentSession.id);
+            }}/>
+        </LazyPanelBoundary>
       )}
       {boardOpen && (
         <LazyPanelBoundary variant="modal" backdropClass="board-backdrop" label="正在加载任务看板…"

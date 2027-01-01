@@ -208,6 +208,7 @@ const background = Promise.withResolvers<void>();
 const queuedTurn = Promise.withResolvers<void>();
 const traceResult = Promise.withResolvers<void>();
 const traceEnd = Promise.withResolvers<void>();
+const mergeTurn = Promise.withResolvers<void>();
 const firstStatsTurn = Promise.withResolvers<void>();
 const secondStatsTurn = Promise.withResolvers<void>();
 const provider = await app.kernel.mountPlugin({
@@ -235,6 +236,7 @@ const provider = await app.kernel.mountPlugin({
           return;
         }
         if (req.prompt !== "empty reply") emit({ type: "text_delta", text: "response " + req.prompt });
+        if (req.prompt === "merge race") await mergeTurn.promise;
         if (req.prompt === "stats first") await firstStatsTurn.promise;
         if (req.prompt === "stats second") await secondStatsTurn.promise;
         if (req.prompt === "background") await background.promise;
@@ -320,6 +322,220 @@ for (const delay of ["request", "response"]) {
     app.store.deleteSession(id);
   }
   console.log("PASS · delayed read " + delay + " acknowledges only the displayed message");
+}
+{
+  const parent = app.store.createSession({title:"Tree origin",backendId:"test:b",cwd:process.cwd()});
+  const point = app.store.appendMessage({sessionId:parent.id,role:"assistant",content:"fork point"});
+  const sibling = app.store.branchSession(parent.id,point.id,"cli:codex");
+  const child = app.store.branchSession(parent.id,point.id,"local:harness");
+  assert.ok(typeof child !== "string" && typeof sibling !== "string");
+  app.store.appendMessage({sessionId:sibling.id,role:"assistant",content:"sibling answer"});
+  app.store.appendMessage({sessionId:child.id,role:"assistant",content:"child answer"});
+  const reader = mount();
+  const selected = (id:string) => document.querySelector(".session-item.active")?.getAttribute("data-session-id")===id;
+  const node = (id:string) => get(`[role=treeitem][data-branch-id="${id}"]`);
+  const openTree = async (selector = ".branch-origin [data-action=open-branch-tree]") => {
+    get(selector).click();
+    await wait(()=>all(".branch-tree-modal [role=treeitem]").length===3,"complete branch tree");
+    await wait(()=>!document.querySelector('[data-merge-summary][aria-busy="true"]'),"merge preview loaded");
+    assertNoCurtain(".branch-tree-modal button");
+  };
+  const editor = () => get<HTMLTextAreaElement>("[data-merge-summary]");
+  const submit = () => get<HTMLButtonElement>(".branch-merge-box .btn-primary");
+  const openMerge = () => openTree(".branch-origin [data-action=open-merge-back]");
+  let running: Response | undefined;
+  try {
+    await wait(()=>selected(child.id) && !area().disabled,"branch selected");
+    assert.ok(!document.querySelector(".branch-tree-modal"));
+    await openTree();
+    assert.match(node(parent.id).querySelector(".branch-backend-badge")!.textContent!,/Offline B · test:b/);
+    assert.match(node(sibling.id).textContent!,/cli:codex/);
+    assert.match(node(child.id).textContent!,/起点 · fork point/);
+    node(sibling.id).click();
+    await wait(()=>selected(sibling.id) && lastReply()?.textContent?.includes("sibling answer") && !area().disabled,"sibling history");
+    assert.ok(!document.querySelector(".branch-tree-modal"));
+    await openTree();
+    const enter = new window.Event("keydown",{bubbles:true,cancelable:true});
+    Object.assign(enter,{key:"Enter"});
+    node(parent.id).dispatchEvent(enter);
+    await wait(()=>selected(parent.id) && all(".msg").length===1 && !area().disabled,"keyboard parent jump");
+    assert.equal(get(".breadcrumb .branch-count-pill").textContent,"2 个分支");
+    assert.ok(!document.querySelector(".branch-origin"));
+    await openTree(".branch-count-pill");
+    assert.match(get(".branch-merge-box").textContent!,/根会话/);
+    node(child.id).click();
+    await wait(()=>selected(child.id) && !area().disabled,"back to child");
+    await openMerge();
+    assert.equal(editor().value,"child answer");
+    await editStudio("[data-merge-summary]","edited answer");
+    submit().click();
+    await wait(()=>selected(parent.id) && document.querySelector(".msg-merge-back") && !area().disabled,"merged parent");
+    assert.equal(get(".msg-merge-back .msg-branch-badge").textContent,"分支合流");
+    assert.match(get(".msg-merge-back .msg-body").textContent!,/edited answer/);
+    assert.ok(!document.querySelector(".msg-merge-back .msg-actions"));
+    get("[data-action=open-merged-source]").click();
+    await wait(()=>selected(child.id) && !area().disabled,"source link");
+    get(".command-palette-trigger").click();
+    const mergeAction = '[data-item-id="action:merge-back"]';
+    await wait(()=>document.querySelector(mergeAction),"merge palette action");
+    assert.ok(document.querySelector('[data-item-id="action:branch-tree"]'));
+    await openTree(mergeAction);
+    assert.ok(!document.querySelector(".command-palette"));
+    await editStudio("[data-merge-summary]","discard this");
+    buttons("重新提取最近回复")[0].click();
+    await wait(()=>editor().value==="child answer","restore latest completed answer");
+    await editStudio("[data-merge-summary]","retain me");
+    // Another client starts the parent after the button was enabled but before the POST reaches the route.
+    intercept = (url,init) => {
+      if (url.endsWith("/merge-back")) return (async () => {
+        running = await request("/api/sessions/"+parent.id+"/run",{method:"POST",body:JSON.stringify({prompt:"merge race"})});
+        return request(url,init);
+      })();
+    };
+    submit().click();
+    await wait(()=>document.querySelector(".branch-merge-box [role=alert]")?.textContent?.includes("409"),"merge conflict");
+    assert.equal(editor().value,"retain me");
+    assert.equal(running?.status,200);
+    intercept = undefined;
+    get('[aria-label="关闭分支树"]').click();
+    await wait(()=>!document.querySelector(".branch-tree-modal"),"dismiss merge");
+    await openMerge();
+    await wait(()=>submit().disabled && get(".branch-merge-box").textContent?.includes("父分支会话正在运行"),"parent run lock");
+    assert.equal(app.store.listMessages(parent.id).filter(m=>m.meta?.kind==="branch_merge").length,1);
+    console.log("PASS · S3 branch tree · sibling/parent navigation · merge attribution · 409 draft and live lock");
+  } finally {
+    intercept = undefined;
+    mergeTurn.resolve();
+    await running?.text();
+    reader.unmount();
+    for (const s of [child,sibling,parent]) app.store.deleteSession(s.id);
+  }
+}
+{
+  const parent = app.store.createSession({title:"Merge origin",backendId:"local:harness",cwd:process.cwd()});
+  const point = app.store.appendMessage({sessionId:parent.id,role:"assistant",content:"fork point"});
+  const sibling = app.store.branchSession(parent.id,point.id,"test:b");
+  const child = app.store.branchSession(parent.id,point.id,"local:harness");
+  assert.ok(typeof child !== "string" && typeof sibling !== "string");
+  const value = "fixture-sensitive-boundary";
+  const prefix = "x".repeat(3993);
+  const firstReply = app.store.appendMessage({sessionId:child.id,role:"assistant",content:prefix+value});
+  const reader = mount();
+  const secretPath = "/api/settings/secrets/BRANCH_BOUNDARY";
+  const editor = () => document.querySelector<HTMLTextAreaElement>("[data-merge-summary]");
+  const bodies: Array<{expectedRedactionVersion:string; expectedSourceMessageId?:string; summary?:string}> = [];
+  try {
+    await wait(()=>lastReply()?.textContent?.includes(value) && !area().disabled,"history before secret change");
+    assert.equal((await request(secretPath,{method:"PUT",body:JSON.stringify({value})})).status,200);
+    intercept = (url,init) => {
+      if (url.endsWith("/merge-back")) bodies.push(JSON.parse(String(init?.body)));
+    };
+    get(".branch-origin [data-action=open-merge-back]").click();
+    await wait(()=>editor()?.value.length===4000,"default merge preview");
+    get(".branch-merge-box .btn-primary").click();
+    await wait(()=>document.querySelector(".msg-merge-back") && !area().disabled,"default merge after secret change");
+    const stored = app.store.listMessages(parent.id).at(-1)!;
+    assert.ok(!stored.content.includes("fixture"),"stale secret prefix persisted");
+    assert.ok(stored.content.endsWith(prefix+"[REDACT"));
+    assert.ok(bodies[0].expectedRedactionVersion);
+    const version = bodies[0].expectedRedactionVersion;
+    assert.deepEqual(bodies,[{expectedRedactionVersion:version,expectedSourceMessageId:firstReply.id}]);
+    get("[data-action=open-merged-source]").click();
+    await wait(()=>document.querySelector(".branch-origin") && !area().disabled,"reopen source");
+    get(".branch-origin [data-action=open-merge-back]").click();
+    await wait(()=>editor()?.value.endsWith("[REDACT"),"masked preview");
+    await editStudio("[data-merge-summary]","draft");
+    const latest = app.store.appendMessage({sessionId:child.id,role:"assistant",content:"latest "+value});
+    buttons("重新提取最近回复")[0].click();
+    await wait(()=>editor()?.value==="latest [REDACTED]","re-extract latest redacted history");
+    get(".branch-merge-box .btn-primary").click();
+    await wait(()=>all(".msg-merge-back").length===2 && !area().disabled,"merge refreshed reply");
+    assert.deepEqual(bodies,[{expectedRedactionVersion:version,expectedSourceMessageId:firstReply.id},
+      {expectedRedactionVersion:version,expectedSourceMessageId:latest.id}]);
+    assert.ok(app.store.listMessages(parent.id).at(-1)!.content.endsWith("latest [REDACTED]"));
+    get("[data-action=open-merged-source]").click();
+    await wait(()=>document.querySelector(".branch-origin") && !area().disabled,"return for stale preview");
+    const changed = "changing-sensitive-boundary";
+    app.store.appendMessage({sessionId:child.id,role:"assistant",content:prefix+changed});
+    get(".branch-origin [data-action=open-merge-back]").click();
+    await wait(()=>editor()?.value.endsWith("changin"),"preview before redaction change");
+    await editStudio("[data-merge-summary]","edited "+editor()!.value);
+    assert.equal((await request(secretPath,{method:"PUT",body:JSON.stringify({value:changed})})).status,200);
+    const confirm = () => get(".branch-merge-box .btn-primary").click();
+    const alert = () => document.querySelector(".branch-merge-box [role=alert]")?.textContent;
+    const merged = () => app.store.listMessages(parent.id).filter(m=>m.meta?.kind==="branch_merge");
+    confirm();
+    await wait(()=>alert()?.includes("409") && editor()?.value.endsWith("[REDACT"),"redaction conflict refreshes preview");
+    assert.ok(alert()?.includes("重新确认"));
+    assert.ok(!editor()!.value.includes("changin"));
+    assert.equal(merged().length,2);
+    const next = app.store.appendMessage({sessionId:child.id,role:"assistant",content:"new completed answer"});
+    confirm();
+    await wait(()=>alert()?.includes("重新提取") && alert()?.includes("409"),"new source requires re-extraction");
+    assert.equal(merged().length,2);
+    assert.equal(editor()!.value,prefix+"[REDACT");
+    buttons("重新提取最近回复")[0].click();
+    await wait(()=>editor()?.value===next.content,"new source preview");
+    confirm();
+    await wait(()=>all(".msg-merge-back").length===3 && !area().disabled,"confirm new source explicitly");
+    assert.equal(merged().length,3);
+    assert.ok(merged()[2].content.endsWith("\n\n"+next.content));
+    assert.ok(!JSON.stringify(merged()).includes("changin"));
+    assert.deepEqual(bodies[4],{expectedSourceMessageId:next.id,expectedRedactionVersion:bodies[3].expectedRedactionVersion});
+    assert.notEqual(bodies[2].expectedRedactionVersion,bodies[3].expectedRedactionVersion);
+    console.log("PASS · S3 stale manual and automatic merges require explicit reconfirmation");
+
+    row(sibling.id).click();
+    await wait(()=>row(sibling.id).classList.contains("active") && !area().disabled,"branch with inherited replies only");
+    get(".branch-origin [data-action=open-merge-back]").click();
+    await wait(()=>editor()?.getAttribute("aria-busy")==="false","empty merge preview loaded");
+    assert.equal(editor()!.value,"");
+    const handwritten = "纯手写结论\n保留第二行与标点。";
+    await editStudio("[data-merge-summary]",handwritten);
+    assert.equal((await request(secretPath,{method:"PUT",body:JSON.stringify({value:"unrelated-change"})})).status,200);
+    const statuses: number[] = [];
+    let refreshedVersion: string | undefined;
+    intercept = (url,init) => {
+      if (url !== `/api/sessions/${sibling.id}/merge-back`) return;
+      bodies.push(JSON.parse(String(init?.body)));
+      return request(url,init).then(async response=>{
+        statuses.push(response.status);
+        if (response.status===409) refreshedVersion = (await response.clone().json()).preview.redactionVersion;
+        return response;
+      });
+    };
+    confirm();
+    await wait(()=>alert()?.includes("409") && alert()?.includes("脱敏配置"),"manual draft revision conflict");
+    assert.deepEqual(statuses,[409]);
+    assert.equal(merged().length,3);
+    assert.equal(editor()!.value,handwritten);
+    assert.equal(get<HTMLButtonElement>(".branch-merge-box .btn-primary").disabled,false);
+    confirm();
+    await wait(()=>all(".msg-merge-back").length===4 && !area().disabled,"retry handwritten merge");
+    assert.deepEqual(statuses,[409,201]);
+    assert.ok(refreshedVersion);
+    assert.notEqual(refreshedVersion,bodies.at(-2)!.expectedRedactionVersion);
+    assert.equal(bodies.at(-2)!.summary,handwritten);
+    assert.deepEqual(bodies.at(-1),{summary:handwritten,expectedRedactionVersion:refreshedVersion});
+    assert.equal(merged().length,4);
+    assert.equal(merged()[3].meta?.mergedFromSessionId,sibling.id);
+    assert.ok(merged()[3].content.endsWith("\n\n"+handwritten));
+    console.log("PASS · S3 empty preview retains handwritten draft across redaction 409 and retry");
+    for (const session of [sibling,child]) {
+      const selector = `.session-item[data-session-id="${session.id}"]`;
+      get(selector+' [data-action="archive"]').click();
+      await wait(()=>!document.querySelector(selector) && !area().disabled,"archive child");
+      assert.equal(get(".breadcrumb .branch-count-pill").textContent,"2 个分支");
+    }
+    get(".branch-count-pill").click();
+    await wait(()=>all(".branch-tree-node").filter(n=>n.textContent?.includes("已归档")).length===2,"both archived children visible");
+    console.log("PASS · S3 late secret masking, fresh re-extraction and archived child counts");
+  } finally {
+    intercept = undefined;
+    reader.unmount();
+    await request(secretPath,{method:"DELETE"});
+    for (const s of [child,sibling,parent]) app.store.deleteSession(s.id);
+  }
 }
 const a = app.store.createSession({ title: "A", backendId: "local:harness", cwd: process.cwd() });
 app.store.appendMessage({ sessionId: a.id, role: "assistant", content: "A only" });
@@ -6236,6 +6452,20 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"remote rep
   try {
     const preview = '[data-action="preview-image"]';
     await wait(() => document.querySelector(preview), "image trigger");
+    const treeTrigger = get("#more-tabs [data-action=open-branch-tree]");
+    treeTrigger.focus();
+    treeTrigger.click();
+    await wait(()=>document.querySelector(".branch-tree-node"),"branch tree focus");
+    single();
+    key("Tab");
+    assert.ok(document.activeElement === get('[aria-label="关闭分支树"]'),"first branch control");
+    key("Tab",true);
+    assert.ok(document.activeElement === get(".branch-tree-node"),"reverse branch wrap");
+    key("Tab");
+    assert.ok(document.activeElement === get('[aria-label="关闭分支树"]'),"forward branch wrap");
+    key("Escape");
+    await wait(()=>!document.querySelector(".branch-tree-modal"),"close branch tree");
+    assert.ok(document.activeElement === treeTrigger,"branch trigger restored");
     get(".board-toggle").click();
     await wait(() => document.querySelector(".board-modal"), "board");
     get('[data-action="new-card"]').click();

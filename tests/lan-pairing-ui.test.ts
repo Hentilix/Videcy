@@ -12,7 +12,7 @@ let root: Root;
 const local = "127.0.0.1";
 const post = (path: string) => app.fetch(new Request("http://localhost/api/auth/" + path, { method: "POST" }), local);
 
-async function mount(width: number, delayHealth?: (response: Response) => Promise<void>) {
+async function mount(width: number, onRemoteResponse?: (response: Response, path: string) => void | Promise<void>) {
   app = await createVidecyApp({ cwd: process.cwd(), pluginsDir: "plugins", dbPath: ":memory:", bindHost: "0.0.0.0" });
   app.store.createSession({ title: "Drawer test", backendId: "local:harness", cwd: process.cwd() });
   const win = domino.createWindow('<div id="root"></div>', "http://localhost/");
@@ -26,10 +26,10 @@ async function mount(width: number, delayHealth?: (response: Response) => Promis
   async function request(path: string, init?: RequestInit) {
     const headers = new Headers(init?.headers);
     if (cookie) headers.set("cookie", cookie);
-    const res = await app.fetch(new Request("http://localhost" + path, { ...init, headers }), delayHealth ? "100.64.0.9" : local);
+    const res = await app.fetch(new Request("http://localhost" + path, { ...init, headers }), onRemoteResponse ? "100.64.0.9" : local);
     const set = res.headers.get("set-cookie");
     if (set) cookie = set.split(";")[0];
-    if (path === "/api/health" && res.status === 401) await delayHealth?.(res);
+    if (onRemoteResponse) await onRemoteResponse(res, path);
     return res;
   }
   for (const [name, value] of Object.entries({
@@ -72,7 +72,9 @@ const sidebar = ".topbar .sidebar-toggle";
 test("a delayed pre-pair 401 cannot relock the workbench, a new 401 still does", async () => {
   const release = Promise.withResolvers<void>();
   let stale: Response | undefined;
-  await mount(1024, async response => { stale = response; await release.promise; });
+  await mount(1024, async (response, path) => {
+    if (path === "/api/health" && response.status === 401) { stale = response; await release.promise; }
+  });
   expect(stale?.status).toBe(401);
   const { code } = await (await post("pairing-code")).json();
   await input(".pairing-gate input", code);
@@ -88,6 +90,33 @@ test("a delayed pre-pair 401 cannot relock the workbench, a new 401 still does",
   await click(sidebar);
   await click(".session-item.active");
   expect(find(".pairing-gate")).toBeTruthy();
+});
+
+test("a revoked LAN device returns to pairing when an open merge is submitted", async () => {
+  const statuses: number[] = [];
+  await mount(1280, (response, path) => {
+    if (path.endsWith("/merge-back")) statuses.push(response.status);
+  });
+  const [parent] = app.store.listSessions();
+  const point = app.store.appendMessage({ sessionId: parent.id, role: "assistant", content: "fork" });
+  const child = app.store.branchSession(parent.id, point.id, "local:harness");
+  if (typeof child === "string") throw new Error(child);
+  app.store.appendMessage({ sessionId: child.id, role: "assistant", content: "ready to merge" });
+  const { code } = await (await post("pairing-code")).json();
+  await input(".pairing-gate input", code);
+  await act(async () => {
+    find(".pairing-gate form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await click(`.session-item[data-session-id="${child.id}"]`);
+  await click(".branch-origin [data-action=open-merge-back]");
+  expect(document.querySelector<HTMLTextAreaElement>("[data-merge-summary]")?.value).toBe("ready to merge");
+  expect((await post("devices/revoke-all")).status).toBe(200);
+  expect(find(".pairing-gate")).toBeNull();
+  await click(".branch-merge-box .btn-primary");
+  expect(statuses).toEqual([401]);
+  expect(find(".pairing-gate")).toBeTruthy();
+  expect(find(".branch-tree-modal")).toBeNull();
+  expect(app.store.listMessages(parent.id)).toHaveLength(1);
 });
 
 test("dismissing a sidebar rename leaves Escape available to Outline", async () => {

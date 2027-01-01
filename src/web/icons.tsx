@@ -1,4 +1,5 @@
 const paths = {
+  branch: "M6 8v8m0 0c0-5 12-1 12-8 M8 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
   sidebar: "M3 4h18v16H3z M9 4v16",
   back: "M15 5l-7 7 7 7",
   forward: "M9 5l7 7-7 7",

@@ -1,3 +1,4 @@
+import { isCompletedReply, type BranchMergeMeta } from "./types";
 import { publicBackendId, redactText, redactToolOutput, snapshotToolInput } from "./redaction";
 import type { MemoryRecord, MemoryListFilter } from "./types";
 import type {
@@ -88,6 +89,39 @@ export function isCompactionMeta(value: unknown): value is CompactionMeta {
     (value.focus === undefined || typeof value.focus === "string") &&
     (value.excludedMessageIds === undefined || Array.isArray(value.excludedMessageIds) &&
       value.excludedMessageIds.every(id => typeof id === "string"));
+}
+
+export const DEFAULT_MERGE_SUMMARY_MAX_CHARS = 4000;
+export const MAX_MERGE_SUMMARY_CHARS = 16000;
+
+export function extractMergeSource(messages: readonly MessageRecord[], inheritedCount: number, values: readonly string[] = []) {
+  for (let i = messages.length - 1; i >= inheritedCount; i--) {
+    const message = messages[i];
+    if (isCompletedReply(message)) {
+      const summary = redactHistoryText(message.content, values).trim()
+        .slice(0, DEFAULT_MERGE_SUMMARY_MAX_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+      return {sourceMessageId:message.id, summary};
+    }
+  }
+  return {sourceMessageId:null, summary:null};
+}
+
+export function extractDefaultMergeSummary(messages: readonly MessageRecord[], inheritedCount: number): string | null {
+  return extractMergeSource(messages, inheritedCount).summary;
+}
+
+export function formatBranchMergeContent(source: { title: string; backendId: string; model?: string }, summary: string) {
+  const backend = source.backendId + (source.model ? " · " + source.model : "");
+  return `**[分支合流]** 来自「${source.title}」（${backend}）\n\n${summary}`;
+}
+
+export function isBranchMergeMessage(m: MessageRecord | undefined): m is MessageRecord & { meta: BranchMergeMeta } {
+  const meta = m?.meta;
+  return m?.role === "system" && meta?.kind === "branch_merge" &&
+    typeof meta.mergedFromSessionId === "string" && !!meta.mergedFromSessionId &&
+    typeof meta.mergedFromTitle === "string" && typeof meta.mergedFromBackendId === "string" &&
+    (meta.mergedFromModel === undefined || typeof meta.mergedFromModel === "string") &&
+    isNonNegativeSafeInt(meta.mergedAt);
 }
 
 export function isCompactionMessage(m: MessageRecord | undefined): m is MessageRecord & {meta: {compaction: CompactionMeta}} {
@@ -219,8 +253,13 @@ export function initialSessionTitle(prompt:string, attachments?: readonly ImageA
 
 export function redactSessionTitle(title: string, values: readonly string[], first?: string) {
   // A late secret can straddle the auto-title cutoff. Redact the source before deriving the preview.
-  return first && title === initialSessionTitle(first)
-    ? initialSessionTitle(redactHistoryText(first,values)) : redactText(title,values);
+  if (first) {
+    const original = initialSessionTitle(first);
+    const prefix = title.slice(0, -original.length);
+    if (title.endsWith(original) && /^(?:分支 · )*$/.test(prefix))
+      return redactText(prefix + initialSessionTitle(redactHistoryText(first, values)), values);
+  }
+  return redactText(title, values);
 }
 
 export const REMOTE_AGENT_KINDS = ["codex", "claude", "agy"] as const;
@@ -286,7 +325,15 @@ export function redactMessage(message: MessageRecord, values: readonly string[],
   const normalized = normalizeStoredMessageMeta(message.meta);
   if (!values.length) return normalized === message.meta ? message : {...message,meta:normalized};
   const {attachments,...rest} = normalized ?? {};
-  const meta = normalized && snapshotToolInput(rest,values) as MessageRecord["meta"];
+  const merge = isBranchMergeMessage(message) ? message.meta : undefined;
+  const meta: MessageRecord["meta"] = merge ? {
+    kind: merge.kind,
+    mergedFromSessionId: merge.mergedFromSessionId,
+    mergedAt: merge.mergedAt,
+    mergedFromTitle: redactText(merge.mergedFromTitle, values),
+    mergedFromBackendId: publicBackendId(merge.mergedFromBackendId, values, hasBackend),
+    mergedFromModel: merge.mergedFromModel && redactText(merge.mergedFromModel, values),
+  } : normalized && snapshotToolInput(rest,values) as MessageRecord["meta"];
   if (meta && typeof normalized?.fallbackFrom === "string")
     meta.fallbackFrom = publicBackendId(normalized.fallbackFrom, values, hasBackend);
   if (meta && attachments) meta.attachments = attachments.map(a => ({
@@ -743,7 +790,7 @@ export function formatSessionExportJson(
 ): SessionExportPayload {
   const includeTrace = options.includeTrace !== false;
   // Worker relationships and isolation are local to this installation, outside the v1 payload.
-  const {parentSessionId, workerRole, isolated, ...exported} = session;
+  const {parentSessionId, workerRole, isolated, childBranchCount, ...exported} = session;
   return {
     schemaVersion: 1,
     exportedAt: Date.now(),

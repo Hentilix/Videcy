@@ -62,6 +62,7 @@ type Props = {
   patch: (patch: SessionUpdatePatch) => void;
   actions: ReactNode;
   extras: ReactNode;
+  branchBadge?: ReactNode;
   reportError: (err: unknown) => void;
 };
 export function TopBar({
@@ -75,6 +76,7 @@ export function TopBar({
   patch,
   actions,
   extras,
+  branchBadge,
   reportError,
 }: Props) {
   const desktop = window.__VIDECY_DESKTOP__;
@@ -185,6 +187,7 @@ export function TopBar({
           {s?.remoteHostId ? (remoteHostName ?? "远程")+" · "+s.remoteCwd : s ? projectName(s) : "对话"}
         </span> /{" "}
         <strong title={s?.title}>{s?.title ?? "新建聊天"}</strong>
+        {branchBadge}
       </div>
       {hidden ? (
         <>

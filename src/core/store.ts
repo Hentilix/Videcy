@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { redactText } from "./redaction";
 import { MAX_MEMORIES, MemoryValidationError, mergeUsage,normalizeStoredMessageMeta, redactHistoryText, redactSessionTitle, isCompactionMeta, planSessionCompaction, usageTotals, type ValidatedSessionImport } from "./context";
 import { isCompletedReply, type CompactSessionOptions, type MessageTraceMeta, type UsageStatsSummary, type MessageRecord, type SessionRecord,
+  type BranchTreeResponse, type BranchTreeNode, type BranchMergeMeta, type MergeBackResult,
   type SessionListFilter, type SessionArchiveFilter, type SessionUpdatePatch,
   type SessionSearchOptions, type SessionSearchHit } from "./types";
 
@@ -36,6 +37,7 @@ function hookRecord(row: HookRow): LifecycleHookRecord {
 }
 
 const SESSION_QUERY = `SELECT s.*,
+  (SELECT count(*) FROM branches child WHERE child.parent_id=s.id) AS child_branch_count,
   (SELECT m.id FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS last_message_id,
   EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id
     AND m.created_at>s.last_read_at AND m.role='assistant') AS unread, b.parent_id, b.message_id, b.inherited_count
@@ -121,6 +123,7 @@ function mapHost({probeJson, ...host}: HostRow): RemoteHostRecord {
 }
 
 interface SessionRow {
+  child_branch_count: number;
   remote_host_id: string | null;
   remote_cwd: string | null;
   last_message_id: string | null;
@@ -282,6 +285,8 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         message_id TEXT NOT NULL,
         inherited_count INTEGER NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_branches_parent ON branches(parent_id);
 
       CREATE TABLE IF NOT EXISTS people_notes (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases_json TEXT NOT NULL, role TEXT NOT NULL,
@@ -1311,6 +1316,77 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
     )`).run(parentId).changes;
   }
 
+  getBranchTree(sessionId: string, redactionValues: readonly string[] = []): BranchTreeResponse | null {
+    let root = this.getSession(sessionId);
+    if (!root) return null;
+    const visited = new Set([sessionId]);
+    while (root.branch && !visited.has(root.branch.parentId)) {
+      const parent = this.getSession(root.branch.parentId);
+      if (!parent) break;
+      visited.add(parent.id);
+      root = parent;
+    }
+
+    const rootId = root.id;
+    const collected = new Set([rootId]);
+    const children = this.db.query<{ session_id: string }, [string]>(
+      "SELECT session_id FROM branches WHERE parent_id IN (SELECT value FROM json_each(?))"
+    );
+    let level = [rootId];
+    while (level.length) {
+      const next: string[] = [];
+      for (const {session_id: id} of children.all(JSON.stringify(level))) {
+        if (collected.has(id)) continue;
+        collected.add(id);
+        next.push(id);
+      }
+      level = next;
+    }
+
+    const rows = this.db.query<SessionRow & { message_count: number; excerpt: string | null }, [string]>(`
+      SELECT t.*, (SELECT count(*) FROM messages WHERE session_id=t.id) AS message_count,
+        (SELECT content FROM messages WHERE session_id=t.parent_id AND id=t.message_id) AS excerpt
+      FROM (${SESSION_QUERY} WHERE s.id IN (SELECT value FROM json_each(?))) t
+      ORDER BY t.created_at, t.id
+    `).all(JSON.stringify([...collected]));
+    const inherited = this.db.query<{content: string}, [string, number]>(`
+      SELECT content FROM messages WHERE session_id=? ORDER BY created_at, rowid LIMIT 1 OFFSET ?
+    `);
+    const nodes = new Map<string, BranchTreeNode>();
+    for (const row of rows) {
+      const {id, title, branch, backendId, model, archivedAt, createdAt, updatedAt} = this.mapSession(row);
+      const inheritedCount = branch?.inheritedCount ?? 0;
+      const excerpt = row.excerpt ?? (inheritedCount > 0 ? inherited.get(id, inheritedCount - 1)?.content : null);
+      nodes.set(id, {
+        id, title, backendId, model, archivedAt, createdAt, updatedAt, inheritedCount,
+        parentSessionId: branch?.parentId ?? null, branchMessageId: branch?.messageId ?? null,
+        branchExcerpt: excerpt == null ? null : buildSearchSnippet(redactHistoryText(excerpt, redactionValues), "", 120),
+        messageCount: row.message_count, children: [],
+      });
+    }
+    // Each id has at most one parent. Cutting the root's incoming edge also breaks a corrupt cycle.
+    for (const node of nodes.values()) {
+      if (node.parentSessionId === null) continue;
+      const parent = nodes.get(node.parentSessionId);
+      if (!parent) node.parentMissing = true;
+      else if (node.id !== rootId) parent.children.push(node);
+    }
+    return { sessionId, rootId, totalNodes: nodes.size, root: nodes.get(rootId)! };
+  }
+
+  mergeBackBranch(childId: string, input: { content: string; meta: BranchMergeMeta }) {
+    return this.db.transaction((): MergeBackResult | "missing" | "root" | "invalid_parent" | "parent_missing" => {
+      const child = this.getSession(childId);
+      if (!child) return "missing";
+      if (!child.branch) return "root";
+      const parentId = child.branch.parentId;
+      if (parentId === childId) return "invalid_parent";
+      if (!this.getSession(parentId)) return "parent_missing";
+      const message = this.appendMessage({sessionId: parentId, role: "system", content: input.content, meta: {...input.meta}});
+      return {parentSession: this.getSession(parentId)!, message};
+    })();
+  }
+
   importSession(input: {
     session: Omit<ValidatedSessionImport["session"], "cwd"> & { cwd: string };
     messages: ValidatedSessionImport["messages"];
@@ -1693,6 +1769,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
       reasoningEffort: row.reasoning_effort ?? undefined,
       keepWorking: row.keep_working ? true : undefined,
       isolated: row.isolated ? true : undefined,
+      childBranchCount: row.child_branch_count || undefined,
       branch: row.parent_id ? {
         parentId: row.parent_id, messageId: row.message_id, inheritedCount: row.inherited_count,
       } : undefined,

@@ -71,7 +71,16 @@ export interface ImageAttachment extends ImageAttachmentMeta {
   dataUrl: string;
 }
 
-export interface MessageTraceMeta {
+export interface BranchMergeMeta {
+  kind: "branch_merge";
+  mergedFromSessionId: string;
+  mergedFromTitle: string;
+  mergedFromBackendId: string;
+  mergedFromModel?: string;
+  mergedAt: number;
+}
+
+export interface MessageTraceMeta extends Partial<BranchMergeMeta> {
   isolated?: boolean;
   attachments?: ImageAttachment[];
   thinking?: string;
@@ -188,6 +197,41 @@ export interface MessageRecord {
   meta?: Record<string, unknown> & MessageTraceMeta;
 }
 
+export interface BranchMergePreview {
+  redactionVersion: string;
+  sourceMessageId: string | null;
+  summary: string | null;
+}
+
+export interface MergeBackResult {
+  parentSession: SessionRecord;
+  message: MessageRecord;
+}
+
+export interface BranchTreeNode {
+  id: string;
+  title: string;
+  parentSessionId: string | null;
+  parentMissing?: boolean;
+  branchMessageId: string | null;
+  branchExcerpt: string | null;
+  inheritedCount: number;
+  backendId: string;
+  model?: string;
+  messageCount: number;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  children: BranchTreeNode[];
+}
+
+export interface BranchTreeResponse {
+  sessionId: string;
+  rootId: string;
+  totalNodes: number;
+  root: BranchTreeNode;
+}
+
 export interface BranchOrigin {
   parentId: string;
   messageId: string;
@@ -287,6 +331,7 @@ export interface SessionUpdatePatch {
 }
 
 export interface SessionRecord {
+  childBranchCount?: number;
   remoteHostId?: string;
   remoteCwd?: string;
   lastMessageId?: string;

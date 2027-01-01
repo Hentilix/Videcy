@@ -1850,6 +1850,91 @@ details[open] > summary .trace-chevron { transform: rotate(90deg); }
   background: var(--surface-active);
   color: var(--text-secondary);
 }
+.branch-origin > span { min-width: 0; overflow-wrap: anywhere; }
+.branch-origin-actions, .branch-count-pill, .branch-origin-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.breadcrumb .branch-count-pill { flex: none; padding: 3px 6px; font-size: 12px; }
+.msg-merge-back .msg-head { flex-wrap: wrap; overflow-wrap: anywhere; }
+.msg-merge-back .msg-branch-badge, .branch-backend-badge {
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  border-radius: var(--radius-xs);
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.msg-merge-back .btn { padding: 3px 6px; font-size: inherit; }
+
+.branch-tree-modal, .branch-tree-backdrop .lazy-modal-loading { width: min(680px, 94vw); max-height: 88dvh; }
+.branch-tree-modal {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  border-radius: var(--radius-lg);
+  background: var(--surface-main);
+  box-shadow: var(--shadow-popover);
+  outline: none;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.branch-tree-modal > header, .branch-merge-box > div, .branch-merge-box label, .branch-tree-node > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.branch-tree-modal > header, .branch-tree-modal > [role="status"], .branch-tree-modal > [role="alert"] { padding: 12px 18px; }
+.branch-tree-modal > header { border-bottom: 1px solid var(--border); }
+.branch-tree-modal > header strong { font-size: 16px; color: var(--text); }
+.branch-tree-modal > header button, .branch-merge-box button:last-child { margin-inline-start: auto; }
+.branch-tree-modal [role="alert"] { color: var(--err); overflow-wrap: anywhere; }
+.branch-tree-list {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  min-height: 96px;
+  padding: 10px 12px;
+}
+.branch-tree-node {
+  position: relative;
+  flex: none;
+  padding: 10px 12px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  text-align: start;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.branch-tree-node:not([aria-level="1"])::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 -6px;
+  border-inline-start: 1px solid var(--border);
+}
+.branch-tree-node:hover:enabled { background: var(--surface-hover); }
+.branch-tree-node[aria-selected="true"] { background: var(--surface-active); cursor: default; }
+.branch-tree-node strong { font-size: 14px; font-weight: 550; color: var(--text); }
+.branch-tree-node b { color: var(--text-secondary); font-weight: 500; }
+.branch-tree-node i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+.branch-tree-node > span + span { margin-top: 4px; }
+.branch-tree-node .branch-excerpt { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.branch-merge-box {
+  display: grid;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.branch-merge-box textarea { width: 100%; height: min(160px, 22dvh); padding: 10px; resize: vertical; line-height: 1.6; }
+.branch-merge-box .btn-ghost { display: inline-flex; align-items: center; gap: 6px; }
+
+.branch-tree-backdrop,
 .board-backdrop {
   position: fixed;
   inset: 0;
