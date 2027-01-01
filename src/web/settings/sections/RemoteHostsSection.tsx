@@ -21,14 +21,17 @@ function ImportHosts({ save }: { save: (aliases?: string[]) => void }) {
   return (
     <SettingGroup title="从 ~/.ssh/config 导入">
       {error && <p role="alert">{error}</p>}
-      {data && !data.entries.length && <p>{data.exists ? "没有可导入的主机别名" : "未找到 SSH 配置文件"}</p>}
+      {data && !data.entries.length && (
+        <p className="settings-empty">{data.exists ? "没有可导入的主机别名" : "未找到 SSH 配置文件"}</p>
+      )}
       {data?.entries.map((entry) => (
         <label key={entry.alias} className="setting-row">
-          <span>
-            {entry.alias} <small>{target(entry)}</small>
-          </span>
+          <div>
+            <code>{entry.alias}</code>
+            {target(entry) && <small className="settings-mono">{target(entry)}</small>}
+          </div>
           {entry.alreadyImported ? (
-            <small>已导入</small>
+            <small className="settings-row-meta">已导入</small>
           ) : (
             <input
               type="checkbox"
@@ -40,8 +43,8 @@ function ImportHosts({ save }: { save: (aliases?: string[]) => void }) {
           )}
         </label>
       ))}
-      <div className="setting-row">
-        <button className="btn" disabled={!selected.length} onClick={() => save(selected)}>
+      <div className="settings-toolbar" style={{ marginTop: 12 }}>
+        <button className="btn btn-primary" disabled={!selected.length} onClick={() => save(selected)}>
           导入所选
         </button>
         <button className="btn" disabled={!data?.entries.some((e) => !e.alreadyImported)} onClick={() => save()}>
@@ -79,80 +82,89 @@ export function RemoteHostsSection({
   if (path.length)
     return (
       <SettingGroup title="SSH 连接">
-        <p>仅支持 SSH 密钥路径或 ~/.ssh/config，不存储密码。使用别名时请先在本机确认主机指纹。</p>
-        {(Object.keys(fields) as (keyof typeof fields)[]).map((key) => (
-          <label className="setting-row" key={key}>
-            {fields[key]}
-            <input
-              name={key}
-              type={key === "port" ? "number" : "text"}
-              min={key === "port" ? 1 : undefined}
-              max={key === "port" ? 65535 : undefined}
-              value={draft[key] ?? ""}
-              onChange={(e) =>
-                set({
-                  ...draft,
-                  [key]: key === "port" ? (e.target.value ? Number(e.target.value) : undefined) : e.target.value,
-                })
-              }
-            />
-          </label>
-        ))}
-        <div className="setting-row">
-          <button className="btn btn-ghost" onClick={() => open()}>
-            取消
-          </button>
-          <button
-            className="btn"
-            data-action="save-remote-host"
-            onClick={() => {
-              const { id, name, host, sshConfigAlias, port, user, identityFile, defaultCwd } = draft;
-              const empty = id ? null : undefined;
-              write("hosts", id ? "PUT" : "POST", {
-                id,
-                name,
-                host: host || empty,
-                sshConfigAlias: sshConfigAlias || empty,
-                port: port ?? empty,
-                user: user || empty,
-                identityFile: identityFile || empty,
-                defaultCwd: defaultCwd || "~",
-              });
-            }}
-          >
-            保存
-          </button>
+        <div className="settings-stack">
+          <p>仅支持 SSH 密钥路径或 ~/.ssh/config，不存储密码。使用别名时请先在本机确认主机指纹。</p>
+          <div className="settings-grid">
+            {(Object.keys(fields) as (keyof typeof fields)[]).map((key) => (
+              <label key={key}>
+                {fields[key]}
+                <input
+                  className={key === "name" || key === "port" ? undefined : "settings-mono"}
+                  name={key}
+                  type={key === "port" ? "number" : "text"}
+                  min={key === "port" ? 1 : undefined}
+                  max={key === "port" ? 65535 : undefined}
+                  value={draft[key] ?? ""}
+                  onChange={(e) =>
+                    set({
+                      ...draft,
+                      [key]: key === "port" ? (e.target.value ? Number(e.target.value) : undefined) : e.target.value,
+                    })
+                  }
+                />
+              </label>
+            ))}
+          </div>
+          <div className="settings-toolbar">
+            <button
+              className="btn btn-primary"
+              data-action="save-remote-host"
+              onClick={() => {
+                const { id, name, host, sshConfigAlias, port, user, identityFile, defaultCwd } = draft;
+                const empty = id ? null : undefined;
+                write("hosts", id ? "PUT" : "POST", {
+                  id,
+                  name,
+                  host: host || empty,
+                  sshConfigAlias: sshConfigAlias || empty,
+                  port: port ?? empty,
+                  user: user || empty,
+                  identityFile: identityFile || empty,
+                  defaultCwd: defaultCwd || "~",
+                });
+              }}
+            >
+              保存
+            </button>
+            <button className="btn btn-ghost" onClick={() => open()}>
+              取消
+            </button>
+          </div>
         </div>
       </SettingGroup>
     );
   return (
-    <SettingGroup title="远程主机">
-      <div className="setting-row">
-        <button className="btn" data-action="add-remote-host" onClick={() => edit()}>
-          新增主机
-        </button>
-        <button
-          className="btn"
-          onClick={() => {
-            setImporting(true);
-            open("导入主机");
-          }}
-        >
-          从 ~/.ssh/config 导入
-        </button>
-        <button
-          className="btn btn-ghost"
-          onClick={() => {
-            reload();
-            onChanged?.();
-          }}
-        >
-          刷新
-        </button>
-      </div>
+    <SettingGroup
+      title="远程主机"
+      actions={
+        <div className="settings-toolbar">
+          <button className="btn" data-action="add-remote-host" onClick={() => edit()}>
+            新增主机
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              setImporting(true);
+              open("导入主机");
+            }}
+          >
+            从 ~/.ssh/config 导入
+          </button>
+          <button
+            className="btn btn-ghost"
+            onClick={() => {
+              reload();
+              onChanged?.();
+            }}
+          >
+            刷新
+          </button>
+        </div>
+      }
+    >
       {error && <p role="alert">{error}</p>}
       {data && !data.hosts.length && (
-        <div className="artifact-empty">暂无远程主机。选择「新增主机」或从 ~/.ssh/config 导入。</div>
+        <p className="settings-empty artifact-empty">暂无远程主机。选择「新增主机」或从 ~/.ssh/config 导入。</p>
       )}
       {data?.hosts.map((h) => (
         <div className="setting-row" key={h.id}>
@@ -165,7 +177,7 @@ export function RemoteHostsSection({
               />
               {h.name}
             </button>
-            <small>
+            <small className="settings-mono">
               {[h.sshConfigAlias, target(h)].filter(Boolean).join(" / ")} · {h.defaultCwd}
             </small>
             {h.probe && (
@@ -174,27 +186,31 @@ export function RemoteHostsSection({
                 {Object.entries(h.probe.tools)
                   .filter(([, ok]) => ok)
                   .map(([tool]) => (
-                    <span key={tool}>{tool}</span>
+                    <span className="settings-mono" key={tool}>
+                      {tool}
+                    </span>
                   ))}
                 {h.probe.error}
                 {h.probe.cwdExists === false && "工作目录不存在"}
               </small>
             )}
           </div>
-          <button className="btn" onClick={() => write("probe", "POST", { id: h.id })}>
-            测试连接
-          </button>
-          <button
-            className="btn btn-ghost"
-            data-action="delete-remote-host"
-            onClick={() =>
-              ask("删除 " + h.name + "？已有会话将保留并切回本机。", () =>
-                write("hosts?id=" + encodeURIComponent(h.id), "DELETE"),
-              )
-            }
-          >
-            删除
-          </button>
+          <div className="settings-toolbar">
+            <button className="btn" onClick={() => write("probe", "POST", { id: h.id })}>
+              测试连接
+            </button>
+            <button
+              className="btn btn-ghost"
+              data-action="delete-remote-host"
+              onClick={() =>
+                ask("删除 " + h.name + "？已有会话将保留并切回本机。", () =>
+                  write("hosts?id=" + encodeURIComponent(h.id), "DELETE"),
+                )
+              }
+            >
+              删除
+            </button>
+          </div>
         </div>
       ))}
     </SettingGroup>

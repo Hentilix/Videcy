@@ -39,7 +39,7 @@ export function UsageSection({
   const usd = (v: number) => "$" + v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
   return (
     <div className="usage-panel">
-      <div className="settings-row">
+      <div className="settings-toolbar">
         <select name="range" aria-label="时间范围" value={range} onChange={(e) => setRange(e.target.value)}>
           {Object.entries({
             today: "今天",
@@ -116,17 +116,17 @@ export function UsageSection({
                 </svg>
               </SettingGroup>
             </div>
-            {!days.length && <p>该范围内没有回复</p>}
+            {!days.length && <p className="settings-empty">该范围内没有回复</p>}
             {data.unpricedModels.length > 0 && (
               <SettingGroup title="未定价">
                 {data.unpricedModels.map((m) => (
                   <div key={m.backendId + m.model} className="setting-row">
-                    <span>
+                    <code className="settings-mono">
                       {m.backendId} · {m.model}
-                    </span>
+                    </code>
                     {providers.some((p) => p.id === m.backendId) && (
                       <button className="btn" data-action="price-model" onClick={() => open(m.backendId, m.model)}>
-                        设置单价 ›
+                        设置单价
                       </button>
                     )}
                   </div>

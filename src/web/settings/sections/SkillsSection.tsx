@@ -43,15 +43,17 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
         <SettingToggle id="skills.extractionEnabled" />
         <SettingNumber id="skills.minToolCalls" min={3} max={20} step={1}/>
         <SettingToggle id="skills.autoSave" hint="直接写入工作区，同名技能仍保留为草稿"/>
-        {queue.error}
-        {queue.data?.drafts.map(d=><details key={d.id}><summary>{d.name}</summary>
-          <pre style={{whiteSpace:"pre-wrap"}}>{d.sourceText}</pre>
-          <button className="btn" onClick={()=>post("drafts/approve",{id:d.id})}>批准写入</button>
-          <button className="btn" onClick={()=>ask("丢弃草稿？",()=>post("drafts/dismiss",{id:d.id}))}>丢弃</button>
+        {queue.error && <p role="alert">{queue.error}</p>}
+        {queue.data?.drafts.map(d=><details className="settings-details" key={d.id}><summary>{d.name}</summary>
+          <pre className="settings-pre">{d.sourceText}</pre>
+          <div className="settings-toolbar" style={{ marginTop: 8 }}>
+            <button className="btn" onClick={()=>post("drafts/approve",{id:d.id})}>批准写入</button>
+            <button className="btn" onClick={()=>ask("丢弃草稿？",()=>post("drafts/dismiss",{id:d.id}))}>丢弃</button>
+          </div>
         </details>)}
       </SettingGroup>
       <SettingGroup title="技能目录">
-        {error || configs.error}
+        {(error || configs.error) && <p role="alert">{error || configs.error}</p>}
         <form
           key={JSON.stringify(config.dirs)}
           onSubmit={(e) => {
@@ -86,7 +88,7 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
         </button>
         {info}
       </SettingGroup>
-      <div className="settings-row">
+      <div className="settings-toolbar">
         <input placeholder="搜索技能" value={q} onChange={(e) => search(e.target.value)} />
         <button
           className="btn"
@@ -98,13 +100,15 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
           刷新
         </button>
       </div>
-      {["workspace", "external"].map((source) => (
-        <SettingGroup key={source} title={source === "workspace" ? "工作区" : "外部"}>
-          {data?.skills
-            .filter(
-              (s) => s.source === source && (s.name + " " + s.description).toLowerCase().includes(q.toLowerCase()),
-            )
-            .map((s) => (
+      {["workspace", "external"].map((source) => {
+        const list =
+          data?.skills.filter(
+            (s) => s.source === source && (s.name + " " + s.description).toLowerCase().includes(q.toLowerCase()),
+          ) ?? [];
+        return (
+          <SettingGroup key={source} title={source === "workspace" ? "工作区" : "外部"}>
+            {data && !list.length && <p className="settings-empty">暂无{source === "workspace" ? "工作区" : "外部"}技能</p>}
+            {list.map((s) => (
               <div className="setting-row" key={s.name}>
                 <button
                   className="btn btn-ghost row-title-btn"
@@ -140,8 +144,9 @@ export function SkillsSection({ path, open, ask, submit, sessionId }: SectionPro
                 )}
               </div>
             ))}
-        </SettingGroup>
-      ))}
+          </SettingGroup>
+        );
+      })}
     </>
   );
 }

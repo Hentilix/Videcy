@@ -105,6 +105,7 @@ export function SettingToggle({ id, hint }: RowProps) {
   );
 }
 type TextProps = AriaAttributes & {
+  className?: string;
   multiline?: boolean;
   placeholder?: string;
   disabled?: boolean;

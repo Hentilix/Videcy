@@ -178,12 +178,14 @@ export default function ChannelsSection({ ask, submit }: SectionProps) {
             </label>
             <button className="btn">保存渠道配置</button>
           </form>
-          {["test", "detect", "connect", "disconnect"].map((path, i) => (
-            <button key={path} className="btn" disabled={!c.enabled} onClick={() => post(path, { channel: k })}>
-              {["测试", "探测", "连接", "断开"][i]}
-            </button>
-          ))}
-          <p>{notice || error}</p>
+          <div className="settings-toolbar" style={{ marginTop: 12 }}>
+            {["test", "detect", "connect", "disconnect"].map((path, i) => (
+              <button key={path} className="btn" disabled={!c.enabled} onClick={() => post(path, { channel: k })}>
+                {["测试", "探测", "连接", "断开"][i]}
+              </button>
+            ))}
+          </div>
+          {(notice || error) && <p role="status">{notice || error}</p>}
         </SettingGroup>
         {k === "telegram" && (
           <SettingGroup title="清理 Telegram 会话">
@@ -209,25 +211,32 @@ export default function ChannelsSection({ ask, submit }: SectionProps) {
           </SettingGroup>
         )}
         {k === "email" && (
-          <SettingGroup title="邮件草稿">
-            <button className="btn" onClick={drafts.reload}>
-              刷新草稿
-            </button>
-            {drafts.error}
+          <SettingGroup
+            title="邮件草稿"
+            actions={
+              <button className="btn" onClick={drafts.reload}>
+                刷新草稿
+              </button>
+            }
+          >
+            {drafts.error && <p role="alert">{drafts.error}</p>}
+            {drafts.data && !drafts.data.drafts.length && <p className="settings-empty">暂无邮件草稿</p>}
             {drafts.data?.drafts.map((d) => (
-              <article key={d.id}>
-                <strong>{d.to}</strong>
+              <div className="setting-row settings-entry" key={d.id}>
+                <div className="settings-row">
+                  <strong className="settings-mono">{d.to}</strong>
+                  <button
+                    className="btn"
+                    onClick={() => ask("发送至 " + d.to + "？", () => post("email/drafts/approve", { id: d.id }))}
+                  >
+                    批准发送
+                  </button>
+                  <button className="btn" onClick={() => post("email/drafts/discard", { id: d.id })}>
+                    丢弃
+                  </button>
+                </div>
                 <pre>{d.text}</pre>
-                <button
-                  className="btn"
-                  onClick={() => ask("发送至 " + d.to + "？", () => post("email/drafts/approve", { id: d.id }))}
-                >
-                  批准发送
-                </button>
-                <button className="btn" onClick={() => post("email/drafts/discard", { id: d.id })}>
-                  丢弃
-                </button>
-              </article>
+              </div>
             ))}
           </SettingGroup>
         )}

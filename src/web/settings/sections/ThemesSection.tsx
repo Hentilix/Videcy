@@ -19,6 +19,7 @@ export function ThemesSection({
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<Draft>();
   const [json, setJson] = useState("");
+  const [jsonOpen, setJsonOpen] = useState(false);
   const [error, setError] = useState("");
   function edit(theme: Draft, existing = false) {
     setError("");
@@ -48,9 +49,12 @@ export function ThemesSection({
         </label>
         {colorKeys.map((key) => (
           <label key={key} className="setting-row">
-            {key}
-            <i className="swatch" style={{ backgroundColor: isSafeCssColor(colors[key]) ? colors[key] : undefined }} />
+            <span className="settings-toolbar">
+              <i className="swatch" style={{ backgroundColor: isSafeCssColor(colors[key]) ? colors[key] : undefined }} />
+              <code>{key}</code>
+            </span>
             <input
+              className="settings-mono"
               name={key}
               placeholder="继承基础色"
               value={colors[key] ?? ""}
@@ -64,26 +68,28 @@ export function ThemesSection({
             />
           </label>
         ))}
-        <button
-          className="btn"
-          disabled={!validTheme(draft)}
-          onClick={() =>
-            void submit(async () => {
-              await write("custom-themes", existing ? "PUT" : "POST", existing?.id, {
-                name,
-                base,
-                colors,
-                ...(!existing && { id }),
-              });
-              open();
-            })
-          }
-        >
-          保存
-        </button>
-        <button className="btn" onClick={() => open()}>
-          取消
-        </button>
+        <div className="settings-toolbar" style={{ marginTop: 12 }}>
+          <button
+            className="btn btn-primary"
+            disabled={!validTheme(draft)}
+            onClick={() =>
+              void submit(async () => {
+                await write("custom-themes", existing ? "PUT" : "POST", existing?.id, {
+                  name,
+                  base,
+                  colors,
+                  ...(!existing && { id }),
+                });
+                open();
+              })
+            }
+          >
+            保存
+          </button>
+          <button className="btn" onClick={() => open()}>
+            取消
+          </button>
+        </div>
       </SettingGroup>
     );
   }
@@ -102,12 +108,16 @@ export function ThemesSection({
           </SettingSelect>
         ))}
       </SettingGroup>
-      <SettingGroup title="配色方案">
-        <div className="settings-row">
-          <input type="search" placeholder="搜索配色" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <SettingGroup
+        title="配色方案"
+        actions={
           <button className="btn" onClick={() => edit({ id: crypto.randomUUID(), name: "", base: "light", colors: {} })}>
             新建
           </button>
+        }
+      >
+        <div className="settings-toolbar">
+          <input type="search" placeholder="搜索配色" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         {all
           .filter((t) => (t.name + " " + t.id).toLowerCase().includes(query.toLowerCase()))
@@ -125,15 +135,21 @@ export function ThemesSection({
                   {themes[field] === t.id ? "✓" : ""}
                 </button>
                 {custom && (
-                  <>
+                  <div className="settings-toolbar">
                     <button className="btn" onClick={() => edit(custom, true)}>
                       编辑
                     </button>
-                    <button className="btn" onClick={() => setJson(JSON.stringify(custom, null, 2))}>
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        setJson(JSON.stringify(custom, null, 2));
+                        setJsonOpen(true);
+                      }}
+                    >
                       导出 JSON
                     </button>
                     <button
-                      className="btn"
+                      className="btn btn-danger"
                       onClick={() =>
                         ask(
                           "删除 " + t.name + "？",
@@ -143,34 +159,48 @@ export function ThemesSection({
                     >
                       删除
                     </button>
-                  </>
+                  </div>
                 )}
               </div>
             );
           })}
-        <textarea
-          aria-label="主题 JSON"
-          placeholder="粘贴或复制主题 JSON"
-          value={json}
-          onChange={(e) => setJson(e.target.value)}
-        />
-        <button
-          className="btn"
-          onClick={() => {
-            let parsed;
-            try {
-              parsed = JSON.parse(json);
-            } catch (e) {
-              if (!(e instanceof SyntaxError)) throw e;
-              return setError("JSON 格式错误");
-            }
-            if (!validTheme(parsed)) return setError("主题字段或色值不合法");
-            edit({ ...parsed, id: all.some((t) => t.id === parsed.id) ? crypto.randomUUID() : parsed.id });
-          }}
+        <details
+          className="settings-details"
+          style={{ marginTop: 12 }}
+          open={jsonOpen || !!error}
+          onToggle={(e) => setJsonOpen(e.currentTarget.open)}
         >
-          导入 JSON
-        </button>
-        {error && <p role="alert">{error}</p>}
+          <summary>导入 / 导出 JSON</summary>
+          <div className="settings-stack" style={{ marginTop: 8 }}>
+            <textarea
+              className="settings-mono"
+              rows={6}
+              aria-label="主题 JSON"
+              placeholder="粘贴或复制主题 JSON"
+              value={json}
+              onChange={(e) => setJson(e.target.value)}
+            />
+            <div className="settings-toolbar">
+              <button
+                className="btn"
+                onClick={() => {
+                  let parsed;
+                  try {
+                    parsed = JSON.parse(json);
+                  } catch (e) {
+                    if (!(e instanceof SyntaxError)) throw e;
+                    return setError("JSON 格式错误");
+                  }
+                  if (!validTheme(parsed)) return setError("主题字段或色值不合法");
+                  edit({ ...parsed, id: all.some((t) => t.id === parsed.id) ? crypto.randomUUID() : parsed.id });
+                }}
+              >
+                导入 JSON
+              </button>
+            </div>
+            {error && <p role="alert">{error}</p>}
+          </div>
+        </details>
       </SettingGroup>
     </>
   );

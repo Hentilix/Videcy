@@ -64,7 +64,7 @@ export function SchedulerSection({
               onChange={(e) => set({ ...job, intervalSeconds: e.target.valueAsNumber })}
             />
           ) : mode === "cron" ? (
-            <input value={job.cron ?? ""} onChange={(e) => set({ ...job, cron: e.target.value })} />
+            <input className="settings-mono" value={job.cron ?? ""} onChange={(e) => set({ ...job, cron: e.target.value })} />
           ) : (
             <input
               type={mode === "once" ? "datetime-local" : "time"}
@@ -152,6 +152,7 @@ export function SchedulerSection({
           刷新
         </button>
       </div>
+      {data && !data.jobs.length && <p className="settings-empty">暂无定时任务</p>}
       {data?.jobs.map((j) => (
         <div className="setting-row" key={j.id}>
           <button

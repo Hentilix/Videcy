@@ -117,8 +117,8 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
         {notice}
       </SettingGroup>
       <SettingGroup title="本地项目">
-        {error}
-        <div className="settings-row">
+        {error && <p role="alert">{error}</p>}
+        <div className="settings-toolbar">
           <input placeholder="搜索项目" value={query} onChange={(e) => search(e.target.value)} />
           <button className="btn" onClick={reload}>
             刷新
@@ -131,6 +131,9 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
           显示隐藏项目
           <input type="checkbox" checked={showHidden} onChange={(e) => toggleHidden(e.target.checked)} />
         </label>
+        {data && !data.projects.filter((p) => p.visible || showHidden).length && (
+          <p className="settings-empty">暂无已注册项目</p>
+        )}
         {data?.projects
           .filter((p) => p.visible || showHidden)
           .map((p) => (
@@ -138,7 +141,9 @@ export function ProjectsSection({ open, path, ask, submit }: SectionProps) {
               <button className="btn btn-ghost row-title-btn" onClick={() => edit(p)}>
                 {p.name}
               </button>{" "}
-              {p.path} {!p.exists && "目录不存在"}
+              <small className="settings-mono">
+                {p.path} {!p.exists && "· 目录不存在"}
+              </small>
               <div className="setting-row">
                 {(["isDefault", "visible", "trusted"] as const).map((key, i) => (
                   <label key={key}>

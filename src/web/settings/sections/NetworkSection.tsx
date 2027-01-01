@@ -13,7 +13,7 @@ import {
   resource,
 } from "../controls";
 
-export function NetworkSection() {
+export function NetworkSection({ resetEpoch = 0 }: { resetEpoch?: number }) {
   const { settings, change } = useContext(PreferenceContext)!;
   const [status, setStatus] = useState("");
   const saved = settings.network.proxy;
@@ -22,7 +22,7 @@ export function NetworkSection() {
   useEffect(() => {
     setProxy(JSON.parse(revision));
     setStatus("");
-  }, [revision]);
+  }, [revision, resetEpoch]);
   async function test() {
     setStatus("正在连接…");
     try {
@@ -44,19 +44,21 @@ export function NetworkSection() {
   }
   const custom = proxy.type === "http" || proxy.type === "https";
   return (
-    <>
+    <div className="settings-stack">
       <SettingGroup title="出站代理">
         <SettingRow id="network.proxy" hint="使用本地代理工具的 HTTP 端口。回环地址始终直连。">
-          <input
-            type="checkbox"
-            name="enabled"
-            id="setting-proxy"
-            role="switch"
-            checked={proxy.enabled}
-            onChange={(e) => setProxy({ ...proxy, enabled: e.target.checked })}
-          />
+          <span className="settings-toolbar" data-setting="network.proxy.enabled">
+            <input
+              type="checkbox"
+              name="enabled"
+              id="setting-proxy"
+              role="switch"
+              checked={proxy.enabled}
+              onChange={(e) => setProxy({ ...proxy, enabled: e.target.checked })}
+            />
+          </span>
         </SettingRow>
-        <label className="setting-row">
+        <label className="setting-row" data-setting="network.proxy.type">
           代理类型
           <select
             name="type"
@@ -71,15 +73,16 @@ export function NetworkSection() {
         </label>
         {custom && (
           <>
-            <label className="setting-row">
+            <label className="setting-row" data-setting="network.proxy.host">
               代理主机
               <input
+                className="settings-mono"
                 name="host"
                 value={proxy.host}
                 onChange={(e) => setProxy({ ...proxy, host: e.target.value })}
               />
             </label>
-            <label className="setting-row">
+            <label className="setting-row" data-setting="network.proxy.port">
               端口
               <input
                 name="port"
@@ -90,15 +93,16 @@ export function NetworkSection() {
                 onChange={(e) => setProxy({ ...proxy, port: e.target.value ? Number(e.target.value) : null })}
               />
             </label>
-            <label className="setting-row">
+            <label className="setting-row" data-setting="network.proxy.username">
               用户名
               <input
+                className="settings-mono"
                 name="username"
                 value={proxy.username}
                 onChange={(e) => setProxy({ ...proxy, username: e.target.value })}
               />
             </label>
-            <label className="setting-row">
+            <label className="setting-row" data-setting="network.proxy.passwordSecret">
               密码密钥
               <select
                 name="passwordSecret"
@@ -113,23 +117,24 @@ export function NetworkSection() {
             </label>
           </>
         )}
-        <label className="setting-row">
+        <label className="setting-row" data-setting="network.proxy.noProxy">
           绕过代理
           <input
+            className="settings-mono"
             name="noProxy"
             placeholder="域名、主机:端口、CIDR"
             value={proxy.noProxy}
             onChange={(e) => setProxy({ ...proxy, noProxy: e.target.value })}
           />
         </label>
-        <div className="settings-row">
+        <div className="settings-toolbar" style={{ marginTop: 12 }}>
           <button className="btn" data-action="test-proxy" onClick={test}>
             测试连接
           </button>
           <button className="btn btn-primary" data-action="save-proxy" onClick={() => change("network", { proxy })}>
             保存代理
           </button>
-          <small role="status">{status}</small>
+          {status && <small role="status">{status}</small>}
         </div>
       </SettingGroup>
       <SettingGroup title="请求超时（毫秒）与重试">
@@ -144,12 +149,12 @@ export function NetworkSection() {
       </SettingGroup>
       <SettingGroup title="高级">
         <SettingToggle id="network.requestLog" hint="记录请求路径、状态和耗时，不记录查询参数或正文" />
-        <SettingText id="network.customUserAgent" />
+        <SettingText id="network.customUserAgent" className="settings-mono" />
         <SettingToggle id="network.preferIpv4" />
-        <SettingText id="network.caCertPath" placeholder="本机 PEM 证书路径" />
+        <SettingText id="network.caCertPath" className="settings-mono" placeholder="本机 PEM 证书路径" />
       </SettingGroup>
       <RemoteAccess />
-    </>
+    </div>
   );
 }
 
@@ -204,47 +209,98 @@ function RemoteAccess() {
   return (
     <SettingGroup title="局域网 / Tailscale 远程访问">
       <SettingToggle id="network.remoteAccessEnabled" hint="修改后重启生效。仅在可信网络上开启，HTTP 连接未加密。" />
-      <SettingText id="network.bindHost" placeholder="0.0.0.0" hint="留空监听全部 IPv4 接口。首次配对请保留回环访问，配对后再指定局域网或 Tailscale IP。" />
-      {network.remoteAccessEnabled && network.bindHost && network.bindHost !== "0.0.0.0" &&
-        <small>桌面端需要连接 127.0.0.1，仅监听其他地址可能导致桌面端无法启动。</small>}
-      {status && <>
-        <div className="settings-row" role="status">
-          <strong>正在监听 {status.bindHost}</strong>
-          <span>{status.remoteAccessActive ? "远程设备需配对" : "仅本机"}</span>
-        </div>
-        {status.source === "env" && <small>VIDECY_HOST 优先于已保存的监听地址。</small>}
-        {status.restartRequired && <p>已保存 {status.configuredBindHost}，{status.source === "env" ? "取消环境变量覆盖并" : ""}重启后生效。</p>}
-        {status.remoteAccessActive && <>
-          <div className="settings-row">
-            <button className="btn" disabled={busy} onClick={() => action("pairing-code")}>
-              {status.hasActivePairingCode ? "重新生成配对码" : "生成配对码"}
-            </button>
-            {status.pairingExpiresAt && <small>单次有效，{new Date(status.pairingExpiresAt).toLocaleTimeString()} 到期</small>}
-          </div>
-          {issued && link && <>
-            <div className="settings-row"><code>{issued.code}</code>
-              <button className="btn" onClick={() => copy(issued.code)}>复制配对码</button>
+      <SettingText
+        id="network.bindHost"
+        className="settings-mono"
+        placeholder="0.0.0.0"
+        hint="留空监听全部 IPv4 接口。首次配对请保留回环访问，配对后再指定局域网或 Tailscale IP。"
+      />
+      {network.remoteAccessEnabled && network.bindHost && network.bindHost !== "0.0.0.0" && (
+        <small>桌面端需要连接 127.0.0.1，仅监听其他地址可能导致桌面端无法启动。</small>
+      )}
+      {status && (
+        <>
+          <div className="setting-row" role="status">
+            <div>
+              正在监听 <code className="settings-mono">{status.bindHost}</code>
+              {status.source === "env" && <small>VIDECY_HOST 优先于已保存的监听地址。</small>}
+              {status.restartRequired && (
+                <small>
+                  已保存 <code className="settings-mono">{status.configuredBindHost}</code>，
+                  {status.source === "env" ? "取消环境变量覆盖并" : ""}重启后生效。
+                </small>
+              )}
             </div>
-            <div className="settings-row">
-              <input aria-label="配对链接" readOnly value={link} onFocus={e => e.target.select()} />
-              <button className="btn" onClick={() => copy(link)}>复制链接</button>
-            </div>
-            <small>仅分享给可信设备。若链接使用本机回环地址，请在目标设备打开主机的局域网地址并输入配对码。</small>
-          </>}
-        </>}
-        <div className="settings-row">
-          <strong>已配对设备 · {status.pairedDevices.length}</strong>
-          {!!status.pairedDevices.length && !confirm && <button className="btn btn-danger" disabled={busy} onClick={() => setConfirm(true)}>撤销全部设备</button>}
-        </div>
-        {confirm && <InlineConfirm message="所有远程设备将立即断开，未使用的配对码也会失效。" label="全部撤销"
-          onConfirm={() => action("devices/revoke-all")} onCancel={() => setConfirm(false)} />}
-        {status.pairedDevices.map(device => <div className="setting-row" key={device.id}>
-          <div>{device.name}{status.currentDeviceId === device.id && "（当前设备）"}
-            <small>上次访问 {new Date(device.lastSeenAt).toLocaleString()}</small>
+            <span className="settings-status" data-status={status.remoteAccessActive ? "ok" : undefined}>
+              {status.remoteAccessActive ? "远程设备需配对" : "仅本机"}
+            </span>
           </div>
-          <button className="btn btn-danger" disabled={busy} onClick={() => action("devices/" + device.id, "DELETE")}>撤销</button>
-        </div>)}
-      </>}
+          {status.remoteAccessActive && (
+            <div className="settings-stack" style={{ marginTop: 12 }}>
+              <div className="settings-toolbar">
+                <button className="btn" disabled={busy} onClick={() => action("pairing-code")}>
+                  {status.hasActivePairingCode ? "重新生成配对码" : "生成配对码"}
+                </button>
+                {status.pairingExpiresAt && (
+                  <small>单次有效，{new Date(status.pairingExpiresAt).toLocaleTimeString()} 到期</small>
+                )}
+              </div>
+              {issued && link && (
+                <>
+                  <div className="settings-toolbar">
+                    <code className="settings-status settings-mono">{issued.code}</code>
+                    <button className="btn" onClick={() => copy(issued.code)}>
+                      复制配对码
+                    </button>
+                  </div>
+                  <div className="settings-toolbar">
+                    <input
+                      className="settings-mono"
+                      aria-label="配对链接"
+                      readOnly
+                      value={link}
+                      onFocus={(e) => e.target.select()}
+                    />
+                    <button className="btn" onClick={() => copy(link)}>
+                      复制链接
+                    </button>
+                  </div>
+                  <small>仅分享给可信设备。若链接使用本机回环地址，请在目标设备打开主机的局域网地址并输入配对码。</small>
+                </>
+              )}
+            </div>
+          )}
+          <div className="setting-row">
+            <strong>已配对设备 · {status.pairedDevices.length}</strong>
+            {!!status.pairedDevices.length && !confirm && (
+              <button className="btn btn-danger" disabled={busy} onClick={() => setConfirm(true)}>
+                撤销全部设备
+              </button>
+            )}
+          </div>
+          {confirm && (
+            <InlineConfirm
+              message="所有远程设备将立即断开，未使用的配对码也会失效。"
+              label="全部撤销"
+              onConfirm={() => action("devices/revoke-all")}
+              onCancel={() => setConfirm(false)}
+            />
+          )}
+          {!status.pairedDevices.length && <p className="settings-empty">暂无已配对设备</p>}
+          {status.pairedDevices.map((device) => (
+            <div className="setting-row" key={device.id}>
+              <div>
+                {device.name}
+                {status.currentDeviceId === device.id && "（当前设备）"}
+                <small>上次访问 {new Date(device.lastSeenAt).toLocaleString()}</small>
+              </div>
+              <button className="btn btn-danger" disabled={busy} onClick={() => action("devices/" + device.id, "DELETE")}>
+                撤销
+              </button>
+            </div>
+          ))}
+        </>
+      )}
       {(notice || error) && <p role="status">{error || notice}</p>}
     </SettingGroup>
   );

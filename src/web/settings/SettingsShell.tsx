@@ -121,6 +121,7 @@ export function SettingsShell(props: SettingsModalProps) {
   const [template, setTemplate] = useState<PromptTemplate>();
   const [confirm, setConfirm] = useState<"page" | "all">();
   const [focusItem, setFocusItem] = useState("");
+  const [resetEpoch, setResetEpoch] = useState(0);
   const searching = !!query.trim();
   const results = searching ? searchSettingItems(query) : [];
   const matchesMore = results.some((item) => MORE_TABS.has(item.tab));
@@ -129,11 +130,15 @@ export function SettingsShell(props: SettingsModalProps) {
   }, [tab, query, matchesMore]);
   const targets =
     tab === "keybindings"
-      ? [{namespace:"keybindings" as const},{ namespace: "chat" as const, field: "sendShortcut" }]
-      : SETTINGS_ITEM_REGISTRY.filter((item) => item.tab === tab && item.id.includes(".")).map((item) => {
-          const [namespace, field] = item.id.split(".");
-          return { namespace: namespace as SettingsNamespace, field };
-        });
+      ? [{ namespace: "keybindings" as const }, { namespace: "chat" as const, field: "sendShortcut" }]
+      : Array.from(
+          new Map(
+            SETTINGS_ITEM_REGISTRY.filter((item) => item.tab === tab && item.id.includes(".")).map((item) => {
+              const [namespace, field] = item.id.split(".");
+              return [namespace + "." + field, { namespace: namespace as SettingsNamespace, field }] as const;
+            }),
+          ).values(),
+        );
   const [saving, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(resourceVersions);
   const busy =
@@ -175,7 +180,14 @@ export function SettingsShell(props: SettingsModalProps) {
   }
   function reset(request: SettingsResetRequest) {
     setConfirm(undefined);
-    void submit(() => onResetSettings(request));
+    const resetsProxy =
+      ("scope" in request && request.scope === "all") ||
+      ("namespace" in request && request.namespace === "network" && (!request.field || request.field === "proxy")) ||
+      ("targets" in request && request.targets.some((t) => t.namespace === "network" && (!t.field || t.field === "proxy")));
+    void submit(async () => {
+      await onResetSettings(request);
+      if (resetsProxy) setResetEpoch((n) => n + 1);
+    });
   }
   useLayoutEffect(() => {
     escapeHandlerRef.current = () => {
@@ -193,11 +205,17 @@ export function SettingsShell(props: SettingsModalProps) {
     };
   }, [danger, path, filter, confirm, template, query, escapeHandlerRef]);
   useLayoutEffect(() => {
-    if (focusItem) {
-      const row = dialog.current?.querySelector<HTMLElement>('[data-setting="' + focusItem + '"]');
-      row?.scrollIntoView({ block: "center" });
-      row?.querySelector<HTMLElement>("input,select,textarea")?.focus();
+    if (!focusItem) return;
+    const find = (id: string) => dialog.current?.querySelector<HTMLElement>('[data-setting="' + id + '"]');
+    let row = find(focusItem);
+    if (!row && focusItem.startsWith("network.proxy.")) row = find("network.proxy.type") ?? find("network.proxy");
+    if (!row) {
+      for (let cut = focusItem.lastIndexOf("."); !row && cut > 0; cut = focusItem.lastIndexOf(".", cut - 1)) {
+        row = find(focusItem.slice(0, cut));
+      }
     }
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector<HTMLElement>("input,select,textarea")?.focus();
   }, [focusItem]);
 
   const section = { path, open, submit, ask, sessionId: activeSessionId };
@@ -437,7 +455,7 @@ export function SettingsShell(props: SettingsModalProps) {
                         .map((m) => <option key={p.id + m.id} value={p.id + "::" + m.id} />),
                     )}
                   </datalist>
-                  {tab==="network"&&<NetworkSection/>}
+                  {tab==="network"&&<NetworkSection resetEpoch={resetEpoch}/>}
                   {tab==="data"&&<DataSection/>}
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
                   {tab==="channels"&&gate("channel-bridge",<LazyPanelBoundary variant="pane" label="加载渠道桥" onRetry={Channels.reset}>

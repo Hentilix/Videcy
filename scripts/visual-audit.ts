@@ -736,6 +736,23 @@ try {
       await settingsPage(name + "-hooks", "[data-hook-logs]");
       await click('[data-action="add-hook"]');
       await settingsPage(name + "-hook-editor", '[data-action="save-hook"]', '.settings-body [name="matcher"]');
+      await click('[data-settings-tab="themes"]');
+      await settingsPage(name + "-themes", "[data-preset]");
+      await click('[data-settings-tab="remoteHosts"]');
+      await settingsPage(name + "-remote-hosts", '[data-action="add-remote-host"]');
+      await click('[data-settings-tab="keybindings"]');
+      await settingsPage(name + "-keybindings", '[data-setting="keybindings.overrides"]', "[data-binding] kbd");
+      await click('[data-settings-tab="about"]');
+      await settingsPage(name + "-about", '[data-action="copy-version"]', '[data-section="about"] .settings-mono');
+      if (!(await evaluate(q(".settings-nav-more") + ".open"))) await click(".settings-nav-more summary");
+      await click('[data-settings-tab="network"]');
+      await settingsPage(name + "-network", '[data-setting="network.proxy.type"]', '[data-setting="network.proxy.noProxy"] input');
+      await click('[data-settings-tab="data"]');
+      await settingsPage(name + "-data", "[data-storage]", '[data-section="data"] code');
+      await click('[data-settings-tab="memory"]');
+      await settingsPage(name + "-memory", '[data-action="save-memory"]');
+      await click('[data-settings-tab="prompts"]');
+      await settingsPage(name + "-prompts", '[data-action="save-prompt"]', '.settings-body [name="name"]');
     }
     await click('.settings-content [aria-label="关闭设置"]');
   }

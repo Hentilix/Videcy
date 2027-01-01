@@ -52,6 +52,7 @@ export default function PeopleSection({ submit, ask }: SectionProps) {
           <label className="setting-row">
             渠道身份（每行 渠道=用户 ID）
             <textarea
+              className="settings-mono"
               defaultValue={Object.entries(draft.identities ?? {})
                 .map((pair) => pair.join("="))
                 .join("\n")}
@@ -77,13 +78,14 @@ export default function PeopleSection({ submit, ask }: SectionProps) {
     );
   return (
     <SettingGroup title="本地联系人">
-      {error}
-      <div className="settings-row">
+      {error && <p role="alert">{error}</p>}
+      <div className="settings-toolbar">
         <input placeholder="搜索姓名、角色或渠道身份" value={q} onChange={(e) => search(e.target.value)} />
         <button className="btn" onClick={() => set({})}>
           新建联系人
         </button>
       </div>
+      {data && !data.people.length && <p className="settings-empty">暂无联系人</p>}
       {data?.people.map((p) => (
         <div className="setting-row" key={p.id}>
           <button className="btn btn-ghost row-title-btn" onClick={() => set(p)}>
