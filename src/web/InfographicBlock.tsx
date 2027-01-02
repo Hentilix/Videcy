@@ -9,7 +9,7 @@ const attributes = new Set(
 // Parse a restricted grammar and rebuild React elements. Never insert raw markup.
 function svg(source: string) {
   if (/javascript:|url\s*\(|[&\\]/i.test(source)) return null;
-  type Node = { tag: string; props: Record<string, string | number>; children: ReactNode[] };
+  type Node = { tag: string; props: Record<string, unknown>; children: ReactNode[] };
   const stack: Node[] = [{ tag: "", props: {}, children: [] }];
   let index = 0,
     count = 0;
@@ -33,7 +33,10 @@ function svg(source: string) {
       continue;
     }
     if ((stack.length === 1) !== (tag === "svg")) return null;
-    const props: Node["props"] = { key: count };
+    const props: Record<string, unknown> = {
+      key: count,
+      ...(tag === "svg" && { style: { fontFamily: "var(--font-ui)", fontVariantNumeric: "tabular-nums" } }),
+    };
     for (const [, name, , value] of attrs.matchAll(/([\w-]+)\s*=\s*(["'])(.*?)\2/gs)) {
       if (!attributes.has(name) || !/^[\w\s.,:+%#()/-]+$/.test(value)) return null;
       if (name === "xmlns" && value !== "http://www.w3.org/2000/svg") return null;
@@ -65,10 +68,15 @@ function graphic(source: string) {
     return null;
   const max = Math.max(1, ...items.map((i) => Math.abs(i.value ?? 0)));
   return (
-    <svg viewBox={"0 0 500 " + items.length * 44} role="img" fill="currentColor">
+    <svg
+      viewBox={"0 0 500 " + items.length * 44}
+      role="img"
+      fill="currentColor"
+      style={{ fontFamily: "var(--font-ui)", fontVariantNumeric: "tabular-nums" }}
+    >
       {items.map((item, i) => (
         <g key={i} transform={"translate(0 " + i * 44 + ")"}>
-          <text x="4" y="22">
+          <text x="4" y="22" fontSize={14}>
             {item.label.slice(0, 20)}
           </text>
           {type === "bar" && (
@@ -83,12 +91,18 @@ function graphic(source: string) {
           )}
           {type === "flow" ? (
             i + 1 < items.length && (
-              <text x="14" y="42">
+              <text x="14" y="42" fontSize={14}>
                 ↓
               </text>
             )
           ) : (
-            <text x="492" y="24" textAnchor="end" fontSize={type === "kpi" ? 24 : 14}>
+            <text
+              x="492"
+              y="24"
+              textAnchor="end"
+              fontSize={type === "kpi" ? 22 : 14}
+              style={{ fontFamily: "var(--font-code)", fontVariantNumeric: "tabular-nums" }}
+            >
               {item.value}
             </text>
           )}

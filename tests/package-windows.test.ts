@@ -3,8 +3,8 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { BUILTIN_PLUGIN_FILES } from "../src/core/plugin-host";
 import { assertPackagePath, checkContents, checkWindowsGUI, makeZip, writeRelease } from "../scripts/package-windows";
+import { BUILTIN_PLUGIN_FILES } from "../src/core/plugin-host";
 
 test("ZIP uses sorted UTF-8 names, fixed DOS date, raw DEFLATE and matching central records", () => {
   const files = new Map([["资料.txt", Buffer.from("hello")], ["a.txt", Buffer.from("123456789")]]);
@@ -63,37 +63,57 @@ test("only x64 PE32+ GUI executables are accepted", () => {
   expect(() => checkWindowsGUI(exe.subarray(0, 100))).toThrow();
 });
 
-test("checkContents verifies exact built-in plugin set against BUILTIN_PLUGIN_FILES", () => {
-  const exe = Buffer.alloc(512);
-  exe.write("MZ");
-  exe.writeUInt32LE(128, 60);
-  exe.write("PE\0\0", 128);
-  exe.writeUInt16LE(0x8664, 132);
-  exe.writeUInt16LE(240, 148);
-  exe.writeUInt16LE(0x20b, 152);
-  exe.writeUInt16LE(2, 220);
-  const makeManifest = (plugins: Iterable<string>) => {
+test("checkContents enforces exact built-in plugin filename set", () => {
+  const makeValidReleaseFiles = () => {
+    const exe = Buffer.alloc(512);
+    exe.write("MZ");
+    exe.writeUInt32LE(128, 60);
+    exe.write("PE\0\0", 128);
+    exe.writeUInt16LE(0x8664, 132);
+    exe.writeUInt16LE(240, 148);
+    exe.writeUInt16LE(0x20b, 152);
+    exe.writeUInt16LE(2, 220);
     const files = new Map<string, Buffer>([
       ["Videcy.exe", exe],
       ["src/server/index.ts", Buffer.from("export {};\n")],
       ["dist/web/index.html", Buffer.from("<!doctype html>")],
       ["dist/web/assets/index-abc.js", Buffer.from("console.log(1);")],
-      ["dist/web/assets/vendor-react-def.js", Buffer.from("console.log(2);")],
+      ["dist/web/assets/vendor-react-abc.js", Buffer.from("console.log(2);")],
     ]);
-    for (const name of plugins) files.set("plugins/" + name, Buffer.from("export default {};\n"));
+    for (const name of BUILTIN_PLUGIN_FILES) {
+      files.set(`plugins/${name}`, Buffer.from("export default {};\n"));
+    }
     return files;
   };
-  const all = [...BUILTIN_PLUGIN_FILES];
-  checkContents(makeManifest(all));
-  expect(() => checkContents(makeManifest(all.slice(1)))).toThrow(/missing:/);
-  expect(() => checkContents(makeManifest([...all, "extra-user.ts"]))).toThrow(/unexpected:/);
-  // Equal-count substitution must fail even though length matches BUILTIN_PLUGIN_FILES.size
-  expect(() => checkContents(makeManifest([...all.slice(1), "rogue-replacement.ts"]))).toThrow(
-    /missing:.*unexpected:.*rogue-replacement\.ts/,
+
+  const valid = makeValidReleaseFiles();
+  expect(checkContents(valid)).toEqual({ jsChunks: 2, entryBytes: 30 });
+
+  const [target] = [...BUILTIN_PLUGIN_FILES].sort();
+
+  const replaced = makeValidReleaseFiles();
+  replaced.delete(`plugins/${target}`);
+  replaced.set("plugins/replacement.ts", Buffer.from("export default {};\n"));
+  expect(replaced.size).toBe(valid.size);
+  expect(() => checkContents(replaced)).toThrow(
+    `Built-in plugin set mismatch (missing: plugins/${target}; extra: plugins/replacement.ts)`,
   );
-  // Non-.ts and nested paths under plugins/ must also be rejected as unexpected
-  expect(() => checkContents(makeManifest([...all, "extra.js"]))).toThrow(/unexpected:.*extra\.js/);
-  expect(() => checkContents(makeManifest([...all, "nested/rogue.ts"]))).toThrow(/unexpected:.*nested\/rogue\.ts/);
+
+  const missing = makeValidReleaseFiles();
+  missing.delete(`plugins/${target}`);
+  expect(() => checkContents(missing)).toThrow(`Built-in plugin set mismatch (missing: plugins/${target})`);
+
+  const extra = makeValidReleaseFiles();
+  extra.set("plugins/extra-plugin.ts", Buffer.from("export default {};\n"));
+  expect(() => checkContents(extra)).toThrow("Built-in plugin set mismatch (extra: plugins/extra-plugin.ts)");
+
+  const nested = makeValidReleaseFiles();
+  nested.set("plugins/nested/extra.ts", Buffer.from("export default {};\n"));
+  expect(() => checkContents(nested)).toThrow("Built-in plugin set mismatch (extra: plugins/nested/extra.ts)");
+
+  const nonTs = makeValidReleaseFiles();
+  nonTs.set("plugins/extra.js", Buffer.from("export default {};\n"));
+  expect(() => checkContents(nonTs)).toThrow("Built-in plugin set mismatch (extra: plugins/extra.js)");
 });
 
 test("repack replaces clean outputs but preserves user data and the last archive on refusal", () => {

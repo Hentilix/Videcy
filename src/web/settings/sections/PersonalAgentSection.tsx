@@ -89,20 +89,22 @@ export default function PersonalAgentSection({ ask, submit }: SectionProps) {
             刷新
           </button>
         </SettingRow>
-        {queue.data?.approvals.length === 0 && <p>没有待审批操作</p>}
+        {queue.data?.approvals.length === 0 && <p className="settings-empty">没有待审批操作</p>}
         {queue.data?.approvals.map((a) => (
-          <article key={a.id}>
-            <strong>
-              {a.source} · {a.toolName}
-            </strong>
+          <div className="setting-row settings-entry" key={a.id}>
+            <div className="settings-row">
+              <strong>
+                {a.source} · <code>{a.toolName}</code>
+              </strong>
+              <button className="btn" onClick={() => resolve(a.id, true)}>
+                同意继续
+              </button>
+              <button className="btn btn-danger" onClick={() => resolve(a.id, false)}>
+                拒绝中止
+              </button>
+            </div>
             <pre>{a.summary}</pre>
-            <button className="btn" onClick={() => resolve(a.id, true)}>
-              同意继续
-            </button>
-            <button className="btn" onClick={() => resolve(a.id, false)}>
-              拒绝中止
-            </button>
-          </article>
+          </div>
         ))}
         {(Object.keys(abilities) as AgentAbility[]).map((k) => (
           <label className="setting-row" key={k}>
@@ -178,14 +180,15 @@ export default function PersonalAgentSection({ ask, submit }: SectionProps) {
         </button>
       </SettingGroup>
       <SettingGroup title="后台运行审计">
+        {audit.data && !audit.data.runs.length && <p className="settings-empty">暂无后台运行记录</p>}
         {audit.data?.runs.map((row) => (
-          <details key={row.id}>
+          <details className="settings-details" key={row.id}>
             <summary>
               {new Date(row.startedAt).toLocaleString()} · {row.source} · {row.status}{" "}
               {row.costUsd !== undefined && "$" + row.costUsd.toFixed(4)}
             </summary>
             <p>{row.triggerLabel}</p>
-            <pre>{row.error || row.summary}</pre>
+            <pre className="settings-pre">{row.error || row.summary}</pre>
           </details>
         ))}
       </SettingGroup>

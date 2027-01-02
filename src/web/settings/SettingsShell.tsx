@@ -121,6 +121,7 @@ export function SettingsShell(props: SettingsModalProps) {
   const [template, setTemplate] = useState<PromptTemplate>();
   const [confirm, setConfirm] = useState<"page" | "all">();
   const [focusItem, setFocusItem] = useState("");
+  const [resetEpoch, setResetEpoch] = useState(0);
   const searching = !!query.trim();
   const results = searching ? searchSettingItems(query) : [];
   const matchesMore = results.some((item) => MORE_TABS.has(item.tab));
@@ -129,11 +130,15 @@ export function SettingsShell(props: SettingsModalProps) {
   }, [tab, query, matchesMore]);
   const targets =
     tab === "keybindings"
-      ? [{namespace:"keybindings" as const},{ namespace: "chat" as const, field: "sendShortcut" }]
-      : SETTINGS_ITEM_REGISTRY.filter((item) => item.tab === tab && item.id.includes(".")).map((item) => {
-          const [namespace, field] = item.id.split(".");
-          return { namespace: namespace as SettingsNamespace, field };
-        });
+      ? [{ namespace: "keybindings" as const }, { namespace: "chat" as const, field: "sendShortcut" }]
+      : Array.from(
+          new Map(
+            SETTINGS_ITEM_REGISTRY.filter((item) => item.tab === tab && item.id.includes(".")).map((item) => {
+              const [namespace, field] = item.id.split(".");
+              return [namespace + "." + field, { namespace: namespace as SettingsNamespace, field }] as const;
+            }),
+          ).values(),
+        );
   const [saving, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(resourceVersions);
   const busy =
@@ -175,7 +180,14 @@ export function SettingsShell(props: SettingsModalProps) {
   }
   function reset(request: SettingsResetRequest) {
     setConfirm(undefined);
-    void submit(() => onResetSettings(request));
+    const resetsProxy =
+      ("scope" in request && request.scope === "all") ||
+      ("namespace" in request && request.namespace === "network" && (!request.field || request.field === "proxy")) ||
+      ("targets" in request && request.targets.some((t) => t.namespace === "network" && (!t.field || t.field === "proxy")));
+    void submit(async () => {
+      await onResetSettings(request);
+      if (resetsProxy) setResetEpoch((n) => n + 1);
+    });
   }
   useLayoutEffect(() => {
     escapeHandlerRef.current = () => {
@@ -193,11 +205,17 @@ export function SettingsShell(props: SettingsModalProps) {
     };
   }, [danger, path, filter, confirm, template, query, escapeHandlerRef]);
   useLayoutEffect(() => {
-    if (focusItem) {
-      const row = dialog.current?.querySelector<HTMLElement>('[data-setting="' + focusItem + '"]');
-      row?.scrollIntoView({ block: "center" });
-      row?.querySelector<HTMLElement>("input,select,textarea")?.focus();
+    if (!focusItem) return;
+    const find = (id: string) => dialog.current?.querySelector<HTMLElement>('[data-setting="' + id + '"]');
+    let row = find(focusItem);
+    if (!row && focusItem.startsWith("network.proxy.")) row = find("network.proxy.type") ?? find("network.proxy");
+    if (!row) {
+      for (let cut = focusItem.lastIndexOf("."); !row && cut > 0; cut = focusItem.lastIndexOf(".", cut - 1)) {
+        row = find(focusItem.slice(0, cut));
+      }
     }
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector<HTMLElement>("input,select,textarea")?.focus();
   }, [focusItem]);
 
   const section = { path, open, submit, ask, sessionId: activeSessionId };
@@ -239,15 +257,15 @@ export function SettingsShell(props: SettingsModalProps) {
           className="setting-row"
           onClick={() => navigate(item.tab, item.id)}
         >
-          {item.label}
-          <small>{tabs[item.tab]} ›</small>
+          <span>{item.label}</span>
+          <span className="settings-row-meta">{tabs[item.tab]}<Icon name="forward" /></span>
         </button>
       ))}
-      {!results.length && <p>未找到匹配的设置</p>}
+      {!results.length && <p className="settings-empty">{t(lang, "emptySearch")}</p>}
     </>
   );
   const close = (
-    <button className="icon-btn" aria-label="关闭设置" onClick={onClose}>
+    <button className="icon-btn" aria-label={t(lang, "closeSettings")} onClick={onClose}>
       <Icon name="close" />
     </button>
   );
@@ -285,12 +303,12 @@ export function SettingsShell(props: SettingsModalProps) {
           }
         }}
       >
-        <nav className="settings-nav" aria-label="设置分区">
+        <nav className="settings-nav" aria-label={t(lang, "settingsSections")}>
           <div className="settings-nav-search">
             <h2>{t(lang,"settings")}{close}</h2>
             <input
               data-action="settings-search"
-              aria-label="搜索设置"
+              aria-label={t(lang, "search")}
               placeholder={t(lang,"search")}
               value={query}
               disabled={busy}
@@ -306,7 +324,7 @@ export function SettingsShell(props: SettingsModalProps) {
           </div>
           {names.filter((t) => !MORE_TABS.has(t)).map(nav)}
           <details className="settings-nav-more" open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
-            <summary>更多</summary>
+            <summary>{t(lang, "more")}</summary>
             {names.filter((t) => MORE_TABS.has(t)).map(nav)}
           </details>
         </nav>
@@ -323,36 +341,37 @@ export function SettingsShell(props: SettingsModalProps) {
                 }
               }}
             >
-              ‹ 返回
+              <Icon name="back" />{t(lang, "back")}
             </button>
             <h2>
               {searching ? (
-                "搜索结果"
+                t(lang, "searchResults")
               ) : path.length ? (
                 <span data-breadcrumb="">
                   <button className="btn btn-ghost" onClick={() => open()}>
                     {tabs[tab]}
-                  </button>{" "}
-                  ›{" "}
+                  </button>
+                  <Icon name="forward" />
                   {path.length > 1 ? (
                     <>
                       <button className="btn btn-ghost" onClick={() => open(path[0])}>
                         {provider?.name}
-                      </button>{" "}
-                      › {path[1]}
+                      </button>
+                      <Icon name="forward" />
+                      <code>{path[1]}</code>
                     </>
                   ) : tab !== "providers" ? (
                     path[0]
                   ) : (
-                    (provider?.name ?? "新建提供商")
+                    (provider?.name ?? t(lang, "newProvider"))
                   )}
                 </span>
               ) : template ? (
                 <>
                   <button className="btn btn-ghost" onClick={() => setTemplate(undefined)}>
                     {tabs[tab]}
-                  </button>{" "}
-                  › 填写变量
+                  </button>
+                  <Icon name="forward" />{t(lang, "fillVariables")}
                 </>
               ) : (
                 tabs[tab]
@@ -365,18 +384,19 @@ export function SettingsShell(props: SettingsModalProps) {
                 data-action="reset-page"
                 onClick={() => setConfirm("page")}
               >
-                恢复本页默认
+                {t(lang, "resetPage")}
               </button>
             )}
             {close}
           </header>
           {readOnly && <div role="alert" data-settings-locked="">
-            只读模式 · {settings.secretStorage.error}。部分设置显示默认值。
-            <button className="btn" onClick={onRetry}>重新读取</button>
+            <span>{t(lang, "readOnly", { error: settings.secretStorage.error ?? "" })}</span>
+            <button className="btn" onClick={onRetry}>{t(lang, "reloadSettings")}</button>
           </div>}
           {danger && (
             <InlineConfirm
-              label="确认"
+              lang={lang}
+              label={t(lang, "confirm")}
               message={danger.message}
               onCancel={() => setDanger(undefined)}
               onConfirm={() => {
@@ -387,7 +407,8 @@ export function SettingsShell(props: SettingsModalProps) {
           )}
           {confirm && (
             <InlineConfirm
-              message={confirm === "all" ? "恢复全部偏好？将保留密钥、提供商、模板和会话。" : "恢复本页所有默认设置？"}
+              lang={lang}
+              message={t(lang, confirm === "all" ? "resetAllPrompt" : "resetPagePrompt")}
               onCancel={() => setConfirm(undefined)}
               onConfirm={() => reset(confirm === "all" ? { scope: "all" } : { targets })}
             />
@@ -434,7 +455,7 @@ export function SettingsShell(props: SettingsModalProps) {
                         .map((m) => <option key={p.id + m.id} value={p.id + "::" + m.id} />),
                     )}
                   </datalist>
-                  {tab==="network"&&<NetworkSection/>}
+                  {tab==="network"&&<NetworkSection resetEpoch={resetEpoch}/>}
                   {tab==="data"&&<DataSection/>}
                   {tab === "general" && <GeneralSection backends={backends} resetAll={() => setConfirm("all")} />}
                   {tab==="channels"&&gate("channel-bridge",<LazyPanelBoundary variant="pane" label="加载渠道桥" onRetry={Channels.reset}>

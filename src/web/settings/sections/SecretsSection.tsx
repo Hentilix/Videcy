@@ -1,4 +1,5 @@
-import { PreferenceContext } from "../controls";
+import { t } from "../../i18n";
+import { PreferenceContext, SettingGroup } from "../controls";
 import { useContext, useRef, useState } from "react";
 import type { SecretMetadata } from "../../../core/types";
 import type { SettingsModalProps } from "../../SettingsModal";
@@ -13,54 +14,64 @@ export function SecretsSection({
   submit: Submit;
 }) {
   const {
-    settings: { secretStorage: storage },
+    settings: {
+      secretStorage: storage,
+      general: { language: lang },
+    },
   } = useContext(PreferenceContext)!;
   const [secretKey, setSecretKey] = useState("");
   const [note, setNote] = useState("");
   const secretValue = useRef<HTMLInputElement>(null);
   return (
     <>
-      <section className="settings-card" data-secret-backend={storage.backend}>
-        <h3>本机密钥 · {storage.backend}</h3>
-        <p>
-          AES-256-GCM · 已加密 {storage.encryptedCount} · 明文 {storage.plaintextCount}
-        </p>
-        {storage.keyFilePath && <small>{storage.keyFilePath}</small>}
-        {storage.keyFileModeWarning && <p role="alert">{storage.keyFileModeWarning}</p>}
-        {storage.error && (
-          <p role="alert">
-            {storage.error} {storage.decryptErrors.join("、")}
+      <SettingGroup title={t(lang, "storage")} data-secret-backend={storage.backend}>
+        <div className="settings-stack">
+          <p>
+            <code>{storage.backend}</code> · AES-256-GCM · 已加密 {storage.encryptedCount} · 明文{" "}
+            {storage.plaintextCount}
           </p>
-        )}
-        <button
-          className="btn"
-          data-action="migrate-secrets"
-          disabled={!storage.ready || !storage.plaintextCount}
-          onClick={() => void submit(() => onSectionChange("secrets", "POST", "migrate", {}))}
-        >
-          加密迁移
-        </button>
-      </section>
-      <section className="settings-card">
-        <label>
-          环境变量名
-          <input
-            name="key"
-            placeholder="MY_DEPLOY_TOKEN"
-            value={secretKey}
-            maxLength={64}
-            onChange={(e) => setSecretKey(e.target.value)}
-          />
-        </label>
-        <label>
-          密钥值
-          <input name="value" ref={secretValue} type="password" autoComplete="off" />
-        </label>
-        <label>
-          备注（可选）
-          <input name="note" value={note} maxLength={160} onChange={(e) => setNote(e.target.value)} />
-        </label>
-        <div className="settings-row">
+          {storage.keyFilePath && (
+            <small>
+              <code>{storage.keyFilePath}</code>
+            </small>
+          )}
+          {storage.keyFileModeWarning && <p role="alert">{storage.keyFileModeWarning}</p>}
+          {storage.error && (
+            <p role="alert">
+              {storage.error} {storage.decryptErrors.join("、")}
+            </p>
+          )}
+          <button
+            className="btn"
+            data-action="migrate-secrets"
+            disabled={!storage.ready || !storage.plaintextCount}
+            onClick={() => void submit(() => onSectionChange("secrets", "POST", "migrate", {}))}
+          >
+            加密迁移
+          </button>
+        </div>
+      </SettingGroup>
+      <SettingGroup title={t(lang, "editSecret")}>
+        <div className="settings-grid">
+          <label>
+            环境变量名
+            <input
+              className="settings-mono"
+              name="key"
+              placeholder="MY_DEPLOY_TOKEN"
+              value={secretKey}
+              maxLength={64}
+              onChange={(e) => setSecretKey(e.target.value)}
+            />
+          </label>
+          <label>
+            密钥值
+            <input name="value" ref={secretValue} type="password" autoComplete="off" />
+          </label>
+          <label>
+            备注（可选）
+            <input name="note" value={note} maxLength={160} onChange={(e) => setNote(e.target.value)} />
+          </label>
           <button
             className="btn btn-primary"
             disabled={!secretKey || !storage.ready}
@@ -78,13 +89,18 @@ export function SecretsSection({
             新增或更新
           </button>
         </div>
-      </section>
-      {secrets.map((s) => (
-        <div key={s.key} className="settings-card" data-secret={s.key}>
-          <div className="settings-row">
-            <strong>{s.key}</strong>
-            {s.note && <span>{s.note}</span>}
-            <small>{new Date(s.updatedAt).toLocaleString()}</small>
+      </SettingGroup>
+      <SettingGroup title={t(lang, "savedSecrets")}>
+        {!secrets.length && <p className="settings-empty">{t(lang, "emptySecrets")}</p>}
+        {secrets.map((s) => (
+          <div key={s.key} className="setting-row" data-secret={s.key}>
+            <div>
+              <code>{s.key}</code>
+              <small>
+                {s.note && <>{s.note} · </>}
+                {new Date(s.updatedAt).toLocaleString()}
+              </small>
+            </div>
             <button
               className="btn btn-danger"
               disabled={!storage.ready}
@@ -94,8 +110,8 @@ export function SecretsSection({
               删除
             </button>
           </div>
-        </div>
-      ))}
+        ))}
+      </SettingGroup>
     </>
   );
 }

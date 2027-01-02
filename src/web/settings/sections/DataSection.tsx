@@ -31,12 +31,14 @@ export function LogFolder() {
     }
   }
   return (
-    <div className="settings-row">
+    <div className="settings-toolbar">
       <button className="btn" data-action="log-folder" onClick={open}>
         {bridge?.openPath ? "打开日志目录" : "复制日志目录"}
       </button>
       <small role="status">
-        {path} {message}
+        {path && <code>{path}</code>}
+        {path && message ? " " : ""}
+        {message}
       </small>
     </div>
   );
@@ -105,7 +107,7 @@ export function DataSection() {
   return (
     <>
       {status && (
-        <div role="status" className="settings-card">
+        <div role="status" className="settings-status">
           {status}
         </div>
       )}
@@ -120,143 +122,160 @@ export function DataSection() {
           }}
         />
       )}
-      <fieldset disabled={busy || !!confirm} style={{ border: 0, padding: 0, minWidth: 0 }}>
-        <SettingGroup title="本机存储">
+      <fieldset disabled={busy || !!confirm} className="settings-stack" style={{ border: 0, padding: 0, minWidth: 0 }}>
+        <SettingGroup
+          title="本机存储"
+          actions={
+            <button
+              className="btn"
+              data-action="reclaim"
+              onClick={() =>
+                run(async () => {
+                  const result = await post<{ reclaimedBytes: number }>("data/reclaim");
+                  reload();
+                  return "已回收 " + result.reclaimedBytes + " 字节";
+                })
+              }
+            >
+              回收空间
+            </button>
+          }
+        >
           {error && <p role="alert">{error}</p>}
           {data && (
             <>
               <div className="setting-row" data-storage={data.totalBytes}>
-                总计 {(data.totalBytes / 1048576).toFixed(2)} MiB · 可回收 {data.freelistBytes} 字节
+                <span>
+                  总计 <code>{(data.totalBytes / 1048576).toFixed(2)} MiB</code>
+                </span>
+                <span className="settings-row-meta">可回收 {data.freelistBytes} 字节</span>
               </div>
-              <details>
+              <details className="settings-details">
                 <summary>数据库与表明细</summary>
-                <p>
+                <p className="settings-mono">
                   DB {data.dbBytes} · WAL {data.walBytes} · SHM {data.shmBytes} 字节
                 </p>
                 {Object.entries(data.tables).map(([name, count]) => (
                   <div className="setting-row" key={name}>
-                    {name}
-                    <span>{count} 行</span>
+                    <code>{name}</code>
+                    <span className="settings-row-meta">{count} 行</span>
                   </div>
                 ))}
               </details>
             </>
           )}
-          <button
-            className="btn"
-            data-action="reclaim"
-            onClick={() =>
-              run(async () => {
-                const result = await post<{ reclaimedBytes: number }>("data/reclaim");
-                reload();
-                return "已回收 " + result.reclaimedBytes + " 字节";
-              })
-            }
-          >
-            回收空间
-          </button>
         </SettingGroup>
-        <SettingGroup title="归档历史">
+        <SettingGroup
+          title="归档历史"
+          actions={
+            <button className="btn" data-action="prune-preview" onClick={() => run(preview)}>
+              预览清理
+            </button>
+          }
+        >
           <p>{days ? "保留 " + days + " 天" : "永久保留"} · 在「聊天」页调整。置顶、收藏、运行中的会话会保留。</p>
-          <button className="btn" data-action="prune-preview" onClick={() => run(preview)}>
-            预览清理
-          </button>
         </SettingGroup>
         <SettingGroup title="选择备份和恢复范围">
-          <div className="settings-row">
-            {Object.entries(labels).map(([id, name]) => (
-              <label key={id}>
+          <div className="settings-stack">
+            <div className="settings-grid" data-columns="3">
+              {Object.entries(labels).map(([id, name]) => (
+                <label className="settings-check" key={id}>
+                  <input
+                    type="checkbox"
+                    checked={sections.includes(id)}
+                    onChange={(e) =>
+                      setSections(e.target.checked ? [...sections, id] : sections.filter((v) => v !== id))
+                    }
+                  />
+                  {name}
+                </label>
+              ))}
+            </div>
+            <div>
+              <label className="setting-row">
+                包含明文密钥
                 <input
+                  name="includeSecrets"
                   type="checkbox"
-                  checked={sections.includes(id)}
-                  onChange={(e) =>
-                    setSections(e.target.checked ? [...sections, id] : sections.filter((v) => v !== id))
-                  }
+                  checked={include}
+                  onChange={(e) => setInclude(e.target.checked)}
                 />
-                {name}
               </label>
-            ))}
-          </div>
-          <label className="setting-row">
-            包含明文密钥
-            <input
-              name="includeSecrets"
-              type="checkbox"
-              checked={include}
-              onChange={(e) => setInclude(e.target.checked)}
-            />
-          </label>
-          <button
-            className="btn"
-            data-action="export-backup"
-            disabled={!sections.length && !include}
-            onClick={() =>
-              include
-                ? setConfirm({
-                    message: "导出文件将包含明文密钥。确认已准备安全的存储位置？",
-                    action: () => run(backup),
-                  })
-                : run(backup)
-            }
-          >
-            导出备份
-          </button>
-          <label className="setting-row">
-            冲突处理
-            <select value={mode} onChange={(e) => setMode(e.target.value)}>
-              <option value="merge">合并并跳过已有项</option>
-              <option value="overwrite">覆盖冲突项</option>
-            </select>
-          </label>
-          <label className="setting-row">
-            导入备份
-            <input
-              type="file"
-              accept=".json"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                e.target.value = "";
-                if (!file) return;
-                if (file.size > 20 * 1024 * 1024) {
-                  setStatus("文件超过 20 MiB");
-                  return;
+              <label className="setting-row">
+                冲突处理
+                <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                  <option value="merge">合并并跳过已有项</option>
+                  <option value="overwrite">覆盖冲突项</option>
+                </select>
+              </label>
+              <label className="setting-row">
+                导入备份
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!file) return;
+                    if (file.size > 20 * 1024 * 1024) {
+                      setStatus("文件超过 20 MiB");
+                      return;
+                    }
+                    setConfirm({
+                      message: "仅导入可信文件。确认按当前选项恢复 " + file.name + "？",
+                      action: () =>
+                        run(async () => {
+                          const result = await post("data/import", {
+                            payload: JSON.parse(await file.text()),
+                            mode,
+                            sections: include ? [...sections, "secrets"] : sections,
+                          });
+                          reload();
+                          return "恢复报告 " + JSON.stringify(result);
+                        }),
+                    });
+                  }}
+                />
+              </label>
+            </div>
+            <div className="settings-toolbar">
+              <button
+                className="btn btn-primary"
+                data-action="export-backup"
+                disabled={!sections.length && !include}
+                onClick={() =>
+                  include
+                    ? setConfirm({
+                        message: "导出文件将包含明文密钥。确认已准备安全的存储位置？",
+                        action: () => run(backup),
+                      })
+                    : run(backup)
                 }
-                setConfirm({
-                  message: "仅导入可信文件。确认按当前选项恢复 " + file.name + "？",
-                  action: () =>
-                    run(async () => {
-                      const result = await post("data/import", {
-                        payload: JSON.parse(await file.text()),
-                        mode,
-                        sections: include ? [...sections, "secrets"] : sections,
-                      });
-                      reload();
-                      return "恢复报告 " + JSON.stringify(result);
-                    }),
-                });
-              }}
-            />
-          </label>
+              >
+                导出备份
+              </button>
+            </div>
+          </div>
         </SettingGroup>
         <SettingGroup title="网盘目录同步">
-          <small>手动同步偏好、主题和提示词。保留本机已有项，快照不含密钥。</small>
-          <SettingText id="data.syncDir" />
-          {bridge?.pickDirectory && (
-            <button
-              className="btn"
-              onClick={() =>
-                run(async () => {
-                  const path = await bridge.pickDirectory!();
-                  if (path) change("data", { syncDir: path });
-                  return "";
-                })
-              }
-            >
-              选择目录
-            </button>
-          )}
+          <p>手动同步偏好、主题和提示词。保留本机已有项，快照不含密钥。</p>
+          <SettingText id="data.syncDir" className="settings-mono" />
           <SettingToggle id="data.syncEnabled" />
-          <div className="settings-row">
+          <div className="settings-toolbar" style={{ marginTop: 12 }}>
+            {bridge?.pickDirectory && (
+              <button
+                className="btn"
+                onClick={() =>
+                  run(async () => {
+                    const path = await bridge.pickDirectory!();
+                    if (path) change("data", { syncDir: path });
+                    return "";
+                  })
+                }
+              >
+                选择目录
+              </button>
+            )}
             <select value={direction} onChange={(e) => setDirection(e.target.value)}>
               <option value="both">先拉取再推送</option>
               <option value="push">仅推送</option>
@@ -275,25 +294,29 @@ export function DataSection() {
             >
               立即同步
             </button>
+            {settings.data.lastSyncedAt && (
+              <small>上次同步 {new Date(settings.data.lastSyncedAt).toLocaleString()}</small>
+            )}
           </div>
-          {settings.data.lastSyncedAt && (
-            <small>上次同步 {new Date(settings.data.lastSyncedAt).toLocaleString()}</small>
-          )}
         </SettingGroup>
         <SettingGroup title="排障">
-          <LogFolder />
-          <button
-            className="btn"
-            data-action="diagnostics"
-            onClick={() =>
-              run(async () => {
-                download(await post("data/diagnostics"), "diagnostics");
-                return "已导出脱敏诊断包";
-              })
-            }
-          >
-            导出脱敏诊断包
-          </button>
+          <div className="settings-stack">
+            <LogFolder />
+            <div className="settings-toolbar">
+              <button
+                className="btn"
+                data-action="diagnostics"
+                onClick={() =>
+                  run(async () => {
+                    download(await post("data/diagnostics"), "diagnostics");
+                    return "已导出脱敏诊断包";
+                  })
+                }
+              >
+                导出脱敏诊断包
+              </button>
+            </div>
+          </div>
         </SettingGroup>
       </fieldset>
     </>

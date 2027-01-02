@@ -40,7 +40,7 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
     if (path[0] === "JSON 导入")
       return (
         <SettingGroup title="标准 mcpServers 配置">
-          <textarea style={{ width: "100%" }} rows={14} value={raw} onChange={(e) => setRaw(e.target.value)} />
+          <textarea className="settings-mono" style={{ width: "100%" }} rows={14} value={raw} onChange={(e) => setRaw(e.target.value)} />
           <button
             className="btn"
             onClick={() =>
@@ -81,28 +81,30 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
         {http ? (
           <label className="setting-row">
             URL
-            <input value={draft.url} onChange={(e) => set({ ...draft, url: e.target.value })} />
+            <input className="settings-mono" value={draft.url} onChange={(e) => set({ ...draft, url: e.target.value })} />
           </label>
         ) : (
           <>
             <label className="setting-row">
               命令
-              <input value={draft.command ?? ""} onChange={(e) => set({ ...draft, command: e.target.value })} />
+              <input className="settings-mono" value={draft.command ?? ""} onChange={(e) => set({ ...draft, command: e.target.value })} />
             </label>
             <label className="setting-row">
               参数 · 每行一个
               <textarea
+                className="settings-mono"
                 value={draft.args?.join("\n") ?? ""}
                 onChange={(e) => set({ ...draft, args: e.target.value ? e.target.value.split("\n") : [] })}
               />
             </label>
             <label className="setting-row">
               工作目录
-              <input value={draft.cwd ?? ""} onChange={(e) => set({ ...draft, cwd: e.target.value || undefined })} />
+              <input className="settings-mono" value={draft.cwd ?? ""} onChange={(e) => set({ ...draft, cwd: e.target.value || undefined })} />
             </label>
             <label className="setting-row">
               Secrets 键名 · 逗号分隔
               <input
+                className="settings-mono"
                 value={draft.secretKeys?.join(",") ?? ""}
                 onChange={(e) => set({ ...draft, secretKeys: e.target.value.split(",") })}
               />
@@ -111,7 +113,7 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
         )}
         <label className="setting-row">
           {http ? "请求头" : "环境变量"} JSON
-          <textarea value={values} onChange={(e) => editValues(e.target.value)} />
+          <textarea className="settings-mono" value={values} onChange={(e) => editValues(e.target.value)} />
         </label>
         <label className="setting-row">
           自动连接
@@ -165,6 +167,7 @@ export function McpSection({ path, open, ask, submit }: SectionProps) {
           JSON 导入
         </button>
       </div>
+      {!templates && !Object.keys(servers).length && <p className="settings-empty">暂无已安装的 MCP 服务器</p>}
       {templates
         ? Object.entries(data?.templates ?? {}).map(([k, v]) => (
             <button key={k} className="btn btn-ghost row-title-btn" onClick={() => edit(k, v)}>

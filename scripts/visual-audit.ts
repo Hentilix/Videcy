@@ -71,7 +71,7 @@ const six = group("主界面 UI/UX 极简重构", 6);
 const id = six.id;
 const paragraph = "正文使用 640px 的阅读宽度，保留中英文之间的自然间距。较长的代码、表格和 Git Diff 可以向两侧展开。";
 const table =
-  "| 模块 | 最小宽度 | 默认宽度 | 间距 | 行高 | 英文字体 | 中文字体 | 渲染状态 | 检查结果 |\n|---|---|---|---|---|---|---|---|---|\n| 阅读区 | 320 | 640 | 24 | 1.6 | SF Pro Text | 苹方 | 已渲染 | 通过 |";
+  "| 模块 | 最小宽度 | 默认宽度 | 间距 | 行高 | 英文字体 | 中文字体 | 渲染状态 | 检查结果 |\n|---|---|---|---|---|---|---|---|---|\n| 阅读区 | 320 | `640` | 24 | 1.6 | SF Pro Text | 苹方 | 已渲染 | 通过 |";
 const code = (lang: string, text: string) => ["```" + lang, text, "```"].join("\n");
 function append(role: "user" | "assistant", content: string) {
   app.store.appendMessage({ sessionId: id, role, content, backendId: "local:harness" });
@@ -319,9 +319,11 @@ try {
       await call("Animation.setPlaybackRate", { playbackRate: 0 });
       const mid = await inspectCurtain(selector, true);
       assert(mid.scaleX > 0.05 && mid.scaleX < 0.95, JSON.stringify(mid));
-      for (const [index, [properties, ...timing]] of mid.timing.entries()) {
+      for (const [index, [properties, duration, delay, easing]] of mid.timing.entries()) {
         assert(properties.split(", ").includes(index === 0 ? "transform" : "color"), selector + " 过渡属性 " + properties);
-        assert.deepEqual(timing, ["0.24s", "0s", "cubic-bezier(0.22, 1, 0.36, 1)"], selector + " 窗帘与文字/图标时序");
+        assert.equal(duration, "0.24s", selector + " 窗帘与文字/图标时长");
+        assert(delay.split(",").every((x: string) => x.trim() === "0s"), selector + " 过渡延迟 " + delay);
+        assert.equal(easing, "cubic-bezier(0.22, 1, 0.36, 1)", selector + " 窗帘与文字/图标曲线");
       }
       assert.notEqual(mid.color, initial.color, selector + " 文字反色滞后");
       assert.notEqual(mid.color, "rgb(255, 255, 255)", selector + " 文字提前反白");
@@ -417,6 +419,11 @@ try {
     ),
   );
   await shot("03-reading");
+  // The legacy .kbd style has no permanent instance in the workbench.
+  await evaluate('document.body.append(Object.assign(document.createElement("span"), {id:"audit-kbd", className:"kbd"}))');
+  await checkTypography("body");
+  for (const selector of [".code-block pre", ".md-table code", ".kbd"]) await checkTypography(selector, true);
+  await evaluate('document.getElementById("audit-kbd").remove()');
   const release = Promise.withResolvers<void>();
   await app.kernel.mountPlugin({
     name: "audit:stream",
@@ -506,6 +513,7 @@ try {
       ) + "!==null",
     );
     await shot("05-" + name);
+    if (name === "terminal") await checkTypography(".artifact-term-output", true);
     assert.deepEqual(await snapshot(), before, name);
   }
   await toolbar("sidechat");
@@ -528,16 +536,15 @@ try {
   await wait('document.documentElement.dataset.theme==="dark"');
   await shot("07-dark");
   await click(".theme-toggle");
-  await resize(960, 760);
+  await resize(720, 760);
   await wait(q('[data-overflow-item="artifacts"]') + "!==null");
   await toolbar("outline");
   await wait(q(".outline-panel") + "!==null");
   assert(await evaluate(`(() => {
     const el = document.querySelector(".outline-panel");
     const rect = el.getBoundingClientRect();
-    return getComputedStyle(el).position === "absolute" && rect.width <= window.innerWidth
-      && rect.width === Math.min(400, el.offsetParent.clientWidth);
-  })()`), "960px 对话目录应使用宽度受限的悬浮抽屉");
+    return getComputedStyle(el).position === "fixed" && rect.width <= window.innerWidth;
+  })()`), "窄屏对话目录应使用不超视口宽度的悬浮抽屉");
   await shot("08-narrow-outline");
   await toolbar("outline");
   await toolbar("more-tabs");
@@ -680,15 +687,73 @@ try {
     });
     assert.equal(response.status, 201, await response.text());
   }
-  async function settings(name: string) {
+  async function checkTypography(selector: string, mono = false) {
+    const fonts: string[] = await evaluate(`[...new Set([...document.querySelectorAll(${JSON.stringify(selector)})]
+      .map(el => getComputedStyle(el).fontFamily))]`);
+    assert(fonts.length, selector + " 未命中字体检查元素");
+    for (const font of fonts) {
+      assert.doesNotMatch(font, /Songti|SimSun|STSong|Noto Serif/i, selector + " 字体 " + font);
+      if (mono) assert.match(font, /ui-monospace/i, selector + " 缺少等宽回退 " + font);
+    }
+  }
+  async function settingsPage(name: string, ready: string, mono?: string) {
+    await wait(q(ready) + " !== null && " + q('.settings-body[aria-busy="false"]') + " !== null");
+    await evaluate('document.querySelector(".settings-body").scrollTop = 0');
+    await checkTypography(".settings-modal :is(input, select, textarea, button, code, pre, kbd, samp)");
+    if (mono) await checkTypography(mono, true);
+    assert(await evaluate(`[...document.querySelectorAll('[role="dialog"] button')].every(el =>
+      !el.matches(".btn-curtain, .btn-curtain-danger") && getComputedStyle(el, "::before").content === "none")`),
+      name + " 对话框按钮出现窗帘");
+    await shot(name, [".settings-modal", ".settings-nav", ".settings-content", ".settings-body"]);
+  }
+  async function settings(name: string, drill = false) {
     await click(".settings-toggle");
     const active = '.settings-nav [aria-pressed="true"]';
     await wait(q(active + ":enabled") + " && " + q(".settings-body") + " !== null");
     await neutral(active);
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".settings-modal")).outlineStyle'), "none");
-    await shot(name, [".settings-modal", ".settings-nav", ".settings-content", ".settings-body"]);
+    await settingsPage(name, active);
     await checkNoCurtain(active);
     await moveMouseAway();
+    if (drill) {
+      const provider = '[data-open-provider="api:deepseek"]';
+      await click('[data-settings-tab="providers"]');
+      await settingsPage(name + "-providers", provider, ".provider-row code");
+      await click(provider);
+      await settingsPage(name + "-provider", '[name="manualModel"]', "[data-provider] .settings-mono");
+      await evaluate(`(() => {
+        const input = document.querySelector('[name="manualModel"]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "audit-model");
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+      })()`);
+      await click('[data-action="add-model"]:enabled');
+      await click('[data-model="audit-model"] [data-action="model-options"]');
+      await settingsPage(name + "-model", '[data-model-options="audit-model"]', '[name="extraBody"]');
+      if (!(await evaluate(q(".settings-nav-more") + ".open"))) await click(".settings-nav-more summary");
+      await click('[data-settings-tab="secrets"]');
+      await settingsPage(name + "-secrets", "[data-secret-backend]", '.settings-body [name="key"]');
+      await click('[data-settings-tab="hooks"]');
+      await settingsPage(name + "-hooks", "[data-hook-logs]");
+      await click('[data-action="add-hook"]');
+      await settingsPage(name + "-hook-editor", '[data-action="save-hook"]', '.settings-body [name="matcher"]');
+      await click('[data-settings-tab="themes"]');
+      await settingsPage(name + "-themes", "[data-preset]");
+      await click('[data-settings-tab="remoteHosts"]');
+      await settingsPage(name + "-remote-hosts", '[data-action="add-remote-host"]');
+      await click('[data-settings-tab="keybindings"]');
+      await settingsPage(name + "-keybindings", '[data-setting="keybindings.overrides"]', "[data-binding] kbd");
+      await click('[data-settings-tab="about"]');
+      await settingsPage(name + "-about", '[data-action="copy-version"]', '[data-section="about"] .settings-mono');
+      if (!(await evaluate(q(".settings-nav-more") + ".open"))) await click(".settings-nav-more summary");
+      await click('[data-settings-tab="network"]');
+      await settingsPage(name + "-network", '[data-setting="network.proxy.type"]', '[data-setting="network.proxy.noProxy"] input');
+      await click('[data-settings-tab="data"]');
+      await settingsPage(name + "-data", "[data-storage]", '[data-section="data"] code');
+      await click('[data-settings-tab="memory"]');
+      await settingsPage(name + "-memory", '[data-action="save-memory"]');
+      await click('[data-settings-tab="prompts"]');
+      await settingsPage(name + "-prompts", '[data-action="save-prompt"]', '.settings-body [name="name"]');
+    }
     await click('.settings-content [aria-label="关闭设置"]');
   }
   async function board(name: string) {
@@ -764,7 +829,7 @@ try {
     await click(".studio-toggle");
     await wait(q(".messages") + " !== null");
   }
-  await settings("16-settings-light");
+  await settings("16-settings-light", true);
   await switchTheme("dark");
   await settings("16-settings-dark");
   await switchTheme("light");
@@ -775,8 +840,8 @@ try {
   await switchTheme("light");
   await studio("19-plugin-studio");
   await resize(960, 760);
-  await wait(q('[data-overflow-item="artifacts"]') + " !== null");
-  await settings("20-narrow-settings");
+  await wait("window.innerWidth === 960");
+  await settings("20-narrow-settings", true);
   await palette("20-narrow-command-palette");
   await board("20-narrow-board");
   await studio("20-narrow-plugin-studio", true);

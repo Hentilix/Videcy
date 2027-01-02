@@ -269,6 +269,7 @@ export class VidecyKernel implements KernelView {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly services = new Map<string, unknown>();
   private readonly scopes = new Map<string, PluginScope>();
+  private readonly mounting = new Map<string, { scope: PluginScope; cancelled: boolean }>();
   private readonly pluginStatuses = new Map<string, PluginStatus>();
   private readonly beforeRunHooks: Array<HookEntry<RunHookContext>> = [];
   private readonly afterRunHooks: Array<HookEntry<AfterRunContext>> = [];
@@ -514,14 +515,40 @@ export class VidecyKernel implements KernelView {
     plugin: VidecyPlugin, filePath?: string, options?: { config?: Record<string, unknown>; canMount?: () => boolean },
   ): Promise<PluginStatus> {
     const name = plugin.name;
-    if (this.scopes.has(name)) await this.unmountPlugin(name);
+    if (this.mounting.has(name)) {
+      return {
+        name,
+        filePath,
+        status: "error",
+        error: `Plugin "${name}" is already mounting`,
+        loadedAt: Date.now(),
+        disposablesCount: 0,
+      };
+    }
     const scope = new PluginScope(name);
+    const pending = { scope, cancelled: false };
+    this.mounting.set(name, pending);
     const stage: RegistrationStage = { checks: [], writes: [], committed: false };
     let metadata: PluginMetadata = {};
     let description: string | undefined;
     let dependencies: string[] | undefined;
+    const cancelledStatus = (): PluginStatus => ({
+      name,
+      filePath,
+      description,
+      dependencies,
+      status: "error",
+      error: `Plugin "${name}" mount cancelled during kernel disposal`,
+      loadedAt: Date.now(),
+      disposablesCount: 0,
+    });
     try {
       metadata = pluginMetadata(plugin);
+      if (this.scopes.has(name)) await this.unmountPlugin(name);
+      if (pending.cancelled) {
+        await scope.dispose(this.disposeTimeoutMs);
+        return cancelledStatus();
+      }
       description = plugin.description;
       if (description !== undefined && typeof description !== "string") {
         description = undefined;
@@ -538,9 +565,22 @@ export class VidecyKernel implements KernelView {
         const setup = plugin.setup(this.createContext(scope, options?.config, stage));
         if (setup) await setup;
       }
+      if (pending.cancelled) {
+        await scope.dispose(this.disposeTimeoutMs);
+        return cancelledStatus();
+      }
       if (options?.canMount && !options.canMount()) {
         await scope.dispose(this.disposeTimeoutMs);
         return { ...metadata, name, filePath, description, dependencies, status: "disabled", loadedAt: Date.now(), disposablesCount: 0 };
+      }
+      const status: PluginStatus = {
+        ...metadata, name, filePath, description, dependencies, defaultDisabled: plugin.defaultDisabled, configSchema: plugin.configSchema, status: "loaded",
+        loadedAt: Date.now(), disposablesCount: scope.size,
+      };
+      const clonedStatus = structuredClone(status);
+      if (pending.cancelled) {
+        await scope.dispose(this.disposeTimeoutMs);
+        return cancelledStatus();
       }
       if (dependencies) this.checkDependencies(name, dependencies);
       // Every potentially conflicting registration is checked before publishing any of them.
@@ -548,18 +588,16 @@ export class VidecyKernel implements KernelView {
       stage.committed = true;
       for (const write of stage.writes) write();
       this.scopes.set(name, scope);
-      const status: PluginStatus = {
-        ...metadata, name, filePath, description, dependencies, defaultDisabled: plugin.defaultDisabled, configSchema:plugin.configSchema, status: "loaded",
-        loadedAt: Date.now(), disposablesCount: scope.size,
-      };
-      this.pluginStatuses.set(name, structuredClone(status));
+      this.pluginStatuses.set(name, clonedStatus);
       this.emitEvent("plugin:loaded", { name, filePath });
       return status;
     } catch (err) {
       await scope.dispose(this.disposeTimeoutMs);
+      if (pending.cancelled) return cancelledStatus();
       return this.recordPluginError(name, filePath, toSafeError(err).message, description, dependencies, metadata);
     } finally {
       stage.checks.length = stage.writes.length = 0;
+      if (this.mounting.get(name) === pending) this.mounting.delete(name);
     }
   }
 
@@ -608,6 +646,14 @@ export class VidecyKernel implements KernelView {
   }
 
   async disposeAll(timeoutMs?: number): Promise<void> {
+    const pending = Array.from(this.mounting.entries()).reverse();
+    for (const [name, entry] of pending) {
+      entry.cancelled = true;
+      if (this.mounting.get(name) === entry) this.mounting.delete(name);
+    }
+    for (const [, entry] of pending) {
+      await entry.scope.dispose(timeoutMs ?? this.disposeTimeoutMs);
+    }
     const names = Array.from(this.scopes.keys()).reverse();
     for (const name of names) {
       await this.unmountPlugin(name, timeoutMs);

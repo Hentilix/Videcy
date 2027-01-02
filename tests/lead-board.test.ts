@@ -2,7 +2,7 @@ import { createVidecyApp } from "../src/server/app";
 import type { LeadService, RunRequest } from "../src/core/types";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { SessionStore } from "../src/core/store";
@@ -72,8 +72,24 @@ test("isolated context ignores even explicitly supplied pinned memories", () => 
   expect(buildSessionContext({ ...input, isolated: false }).memories?.count).toBe(2);
 });
 
-async function fixture() {
-  const cwd = process.cwd();
+function makeAlphaTempDir(prefix = "videcy-lead-") {
+  const chars = "abcdefghijklmnopqrstuvwxyz";
+  for (let i = 0; i < 32; i++) {
+    let suffix = "";
+    for (let j = 0; j < 10; j++) suffix += chars[Math.floor(Math.random() * chars.length)];
+    if (suffix.includes("title")) continue;
+    const dir = join(tmpdir(), prefix + suffix);
+    try {
+      mkdirSync(dir);
+      return dir;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  throw new Error("failed to create digit-free temp directory");
+}
+
+async function fixture(cwd = process.cwd()) {
   const app = await createVidecyApp({ cwd, pluginsDir: resolve("plugins"), dbPath: ":memory:", watchPlugins: false });
   const requests: RunRequest[] = [];
   const backendId = "test:r22";
@@ -361,7 +377,8 @@ test("worker failure without output remains visible, bounded reading and board c
 });
 
 test("short secrets cannot change API field names, IDs or numeric counts", async () => {
-  const { app, api, path, parent } = await fixture();
+  const dir = makeAlphaTempDir();
+  const { app, api, path, parent } = await fixture(dir);
   try {
     await api("settings/secrets/R22", "PUT", { value: "title" });
     const { worker } = await api(path + "/workers", "POST", { prompt: "my title", title: "title" }, 201);
@@ -376,6 +393,7 @@ test("short secrets cannot change API field names, IDs or numeric counts", async
     expect(card.id).toBe(app.store.listBoardCards()[0].id);
   } finally {
     await app.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -829,7 +847,8 @@ test("late quoted secrets and auto-title fragments do not escape through /lead h
 });
 
 test("numeric secrets keep Lead tool JSON parseable and preserve IDs, counts and keys", async () => {
-  const { app, api, parent, tool } = await fixture();
+  const dir = makeAlphaTempDir();
+  const { app, api, parent, tool } = await fixture(dir);
   try {
     await api("settings/secrets/DIGIT", "PUT", { value: "1" });
     const spawn = JSON.parse((await tool(parent.id, "lead_spawn", { prompt: "task1", title: "title1" })).output);
@@ -867,6 +886,7 @@ test("numeric secrets keep Lead tool JSON parseable and preserve IDs, counts and
     expect(JSON.parse(history.messages.at(-1).meta.toolCalls[0].output)).toEqual(expected);
   } finally {
     await app.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { VidecyKernel } from "../src/core/kernel";
 import { createOpenAiCompatBackend } from "../src/backends/api-openai";
-import type { UnifiedEvent, VidecyPlugin } from "../src/core/types";
+import type { PluginStatus, UnifiedEvent, VidecyPlugin } from "../src/core/types";
 
 describe("VidecyKernel (Microkernel & Disposable Scope)", () => {
   test("mounts plugin, executes middleware hooks in priority order, and disposes cleanly in LIFO order", async () => {
@@ -418,6 +418,228 @@ test("disposed contexts cannot publish late registrations and invalid reloads re
   const status = await kernel.mountPlugin({name:"reload",dependencies:[" "],setup() {}});
   expect(status.status).toBe("error");
   expect(kernel.getService("active")).toBeUndefined();
+});
+
+test("concurrent mountPlugin rejects overlapping mounts without leaking services or clobbering the active mount", async () => {
+  const k = new VidecyKernel();
+  const closed: string[] = [];
+  const p = (id: string): VidecyPlugin => ({
+    name: "same",
+    async setup(c) {
+      c.effect(() => () => { closed.push(id); });
+      c.provideService(id, id);
+    },
+  });
+
+  const [first, second] = await Promise.all([k.mountPlugin(p("a")), k.mountPlugin(p("b"))]);
+  expect(first.status).toBe("loaded");
+  expect(second.status).toBe("error");
+  expect(second.error).toMatch(/already mounting/);
+  expect(k.listPlugins().find((x) => x.name === "same")?.status).toBe("loaded");
+  expect(k.getService("a")).toBe("a");
+  expect(k.getService("b")).toBeUndefined();
+
+  await k.disposeAll();
+  expect(closed).toEqual(["a"]);
+  expect(k.getService("a")).toBeUndefined();
+  expect(k.getService("b")).toBeUndefined();
+});
+
+test("mountPlugin allows retry after failure and sequential remount after unmount", async () => {
+  const k = new VidecyKernel();
+  const closed: string[] = [];
+
+  const failed = await k.mountPlugin({
+    name: "retryable",
+    async setup() {
+      throw new Error("boom");
+    },
+  });
+  expect(failed.status).toBe("error");
+
+  const recovered = await k.mountPlugin({
+    name: "retryable",
+    async setup(c) {
+      c.effect(() => () => { closed.push("v1"); });
+      c.provideService("v1", 1);
+    },
+  });
+  expect(recovered.status).toBe("loaded");
+  expect(k.getService("v1")).toBe(1);
+
+  await k.unmountPlugin("retryable");
+  expect(closed).toEqual(["v1"]);
+  expect(k.getService("v1")).toBeUndefined();
+
+  const remounted = await k.mountPlugin({
+    name: "retryable",
+    async setup(c) {
+      c.effect(() => () => { closed.push("v2"); });
+      c.provideService("v2", 2);
+    },
+  });
+  expect(remounted.status).toBe("loaded");
+  expect(k.getService("v2")).toBe(2);
+
+  await k.disposeAll();
+  expect(closed).toEqual(["v1", "v2"]);
+  expect(k.getService("v2")).toBeUndefined();
+});
+
+test("disposeAll cancels in-flight async mountPlugin without resurrecting services or blocking later mounts", async () => {
+  const k = new VidecyKernel();
+  const scopes = (k as unknown as { scopes: Map<string, unknown> }).scopes;
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const closed: string[] = [];
+
+  const inFlight = k.mountPlugin({
+    name: "same",
+    async setup(c) {
+      c.effect(() => () => { closed.push("first"); });
+      c.provideService("first", "first");
+      started.resolve();
+      await gate.promise;
+    },
+  });
+
+  await started.promise;
+  await k.disposeAll();
+  expect(closed).toEqual(["first"]);
+  expect(k.getService("first")).toBeUndefined();
+
+  gate.resolve();
+  const cancelled = await inFlight;
+  expect(cancelled.status).toBe("error");
+  expect(cancelled.error).toMatch(/cancelled/);
+  expect(k.getService("first")).toBeUndefined();
+  expect(scopes.size).toBe(0);
+  expect(k.listPlugins()).toEqual([]);
+  expect(closed).toEqual(["first"]);
+
+  const next = await k.mountPlugin({
+    name: "same",
+    async setup(c) {
+      c.effect(() => () => { closed.push("second"); });
+      c.provideService("second", "second");
+    },
+  });
+  expect(next.status).toBe("loaded");
+  expect(k.getService("second")).toBe("second");
+  expect(scopes.size).toBe(1);
+
+  await k.disposeAll();
+  expect(closed).toEqual(["first", "second"]);
+  expect(k.getService("second")).toBeUndefined();
+  expect(scopes.size).toBe(0);
+});
+
+test("throwing plugin metadata getter rolls back cleanly without leaving a scope entry", async () => {
+  const k = new VidecyKernel();
+  const scopes = (k as unknown as { scopes: Map<string, unknown> }).scopes;
+  const closed: string[] = [];
+
+  const plugin: VidecyPlugin = {
+    name: "bad-meta",
+    get configSchema(): never {
+      throw new Error("broken configSchema getter");
+    },
+    setup(c) {
+      c.effect(() => () => { closed.push("bad-meta"); });
+      c.provideService("leaked", 1);
+    },
+  };
+
+  const result = await k.mountPlugin(plugin);
+  expect(result.status).toBe("error");
+  expect(result.error).toMatch(/broken configSchema getter/);
+  expect(closed).toEqual(["bad-meta"]);
+  expect(k.getService("leaked")).toBeUndefined();
+  expect(scopes.size).toBe(0);
+});
+
+test("disposeAll cancels all in-flight mounts before awaiting the first disposal", async () => {
+  const k = new VidecyKernel();
+  const scopes = (k as unknown as { scopes: Map<string, unknown> }).scopes;
+  const startedA = Promise.withResolvers<void>();
+  const startedB = Promise.withResolvers<void>();
+  const gateA = Promise.withResolvers<void>();
+  const gateB = Promise.withResolvers<void>();
+  const closed: string[] = [];
+
+  const mountA = k.mountPlugin({
+    name: "plugin-a",
+    async setup(c) {
+      c.effect(() => () => { closed.push("a"); });
+      c.provideService("svc-a", "A");
+      startedA.resolve();
+      await gateA.promise;
+    },
+  });
+
+  const mountB = k.mountPlugin({
+    name: "plugin-b",
+    async setup(c) {
+      c.effect(() => async () => {
+        closed.push("b");
+        gateA.resolve();
+        await Promise.resolve();
+      });
+      c.provideService("svc-b", "B");
+      startedB.resolve();
+      await gateB.promise;
+    },
+  });
+
+  await Promise.all([startedA.promise, startedB.promise]);
+  await k.disposeAll();
+  gateB.resolve();
+
+  const [resA, resB] = await Promise.all([mountA, mountB]);
+  expect(resA.status).toBe("error");
+  expect(resA.error).toMatch(/cancelled/);
+  expect(resB.status).toBe("error");
+  expect(resB.error).toMatch(/cancelled/);
+  expect(k.getService("svc-a")).toBeUndefined();
+  expect(k.getService("svc-b")).toBeUndefined();
+  expect(scopes.size).toBe(0);
+  expect(closed).toEqual(["b", "a"]);
+});
+
+test("reentrant mountPlugin inside metadata getter cannot bypass duplicate registration checks", async () => {
+  const k = new VidecyKernel();
+  const closed: string[] = [];
+  let mountB!: Promise<PluginStatus>;
+
+  const pluginA: VidecyPlugin = {
+    name: "plugin-a",
+    get configSchema() {
+      mountB = k.mountPlugin({
+        name: "plugin-b",
+        setup(c) {
+          c.effect(() => () => { closed.push("b"); });
+          c.provideService("shared", "B");
+        },
+      });
+      return undefined;
+    },
+    setup(c) {
+      c.effect(() => () => { closed.push("a"); });
+      c.provideService("shared", "A");
+    },
+  };
+
+  const resA = await k.mountPlugin(pluginA);
+  const resB = await mountB;
+  expect(resB.status).toBe("loaded");
+  expect(resA.status).toBe("error");
+  expect(resA.error).toMatch(/Duplicate service: shared/);
+  expect(k.getService("shared")).toBe("B");
+  expect(closed).toEqual(["a"]);
+
+  await k.disposeAll();
+  expect(k.getService("shared")).toBeUndefined();
+  expect(closed).toEqual(["a", "b"]);
 });
 
 test("registerRoute enforces namespace isolation, validates paths, rolls back duplicates, and cleans up on unload/disable", async () => {

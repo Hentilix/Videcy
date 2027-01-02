@@ -36,9 +36,11 @@ export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
   }, []);
   if (!info) return error ? <div role="alert">{error}</div> : <div className="skeleton" />;
   return (
-    <>
+    <div className="settings-stack">
       <div className="setting-row">
-        <strong>Videcy · 版本 {info.version}</strong>
+        <div>
+          <strong>Videcy</strong> <code className="settings-mono">{info.version}</code>
+        </div>
         <button
           className="btn"
           data-action="copy-version"
@@ -56,63 +58,72 @@ export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
         </button>
       </div>
       {error && <div role="alert">{error}</div>}
-      <SettingGroup title="版本更新">
+      <SettingGroup
+        title="版本更新"
+        actions={
+          <button className="btn" disabled={busy} data-action="check-update" onClick={check}>
+            {busy ? "检查中…" : "立即检查"}
+          </button>
+        }
+      >
         <SettingSelect id="updates.checkFrequency" options={{ manual: "仅手动", daily: "每天", weekly: "每周" }} />
-        <button className="btn" disabled={busy} data-action="check-update" onClick={check}>
-          {busy ? "检查中…" : "立即检查"}
-        </button>
         {release && (
-          <div className="settings-card">
-            <strong>
-              {settings.updates.skippedVersion === release.latestVersion
-                ? "已跳过"
-                : release.hasUpdate || release.skipped
-                  ? "发现新版本"
-                  : "已是最新版本"}{" "}
-              · {release.latestVersion}
-            </strong>
-            <p>{release.notes}</p>
-            <a href={release.releaseUrl} target="_blank" rel="noreferrer">
-              前往发布页
-            </a>
-            {(release.hasUpdate || release.skipped) && (
-              <button
-                className="btn"
-                data-action="skip-version"
-                onClick={() =>
-                  change("updates", {
-                    skippedVersion:
-                      settings.updates.skippedVersion === release.latestVersion ? "" : release.latestVersion,
-                  })
-                }
-              >
-                {settings.updates.skippedVersion === release.latestVersion ? "取消跳过" : "跳过此版本"}
-              </button>
-            )}
+          <div className="setting-row settings-entry">
+            <div className="settings-row">
+              <strong>
+                {settings.updates.skippedVersion === release.latestVersion
+                  ? "已跳过"
+                  : release.hasUpdate || release.skipped
+                    ? "发现新版本"
+                    : "已是最新版本"}
+                {" · "}
+                <code className="settings-mono">{release.latestVersion}</code>
+              </strong>
+              <a className="btn" href={release.releaseUrl} target="_blank" rel="noreferrer">
+                前往发布页
+              </a>
+              {(release.hasUpdate || release.skipped) && (
+                <button
+                  className="btn"
+                  data-action="skip-version"
+                  onClick={() =>
+                    change("updates", {
+                      skippedVersion:
+                        settings.updates.skippedVersion === release.latestVersion ? "" : release.latestVersion,
+                    })
+                  }
+                >
+                  {settings.updates.skippedVersion === release.latestVersion ? "取消跳过" : "跳过此版本"}
+                </button>
+              )}
+            </div>
+            {release.notes && <small>{release.notes}</small>}
           </div>
         )}
       </SettingGroup>
       <SettingGroup title="运行环境">
         <div className="setting-row">
-          Bun<span>{info.bunVersion}</span>
+          <span>Bun</span>
+          <code className="settings-row-meta settings-mono">{info.bunVersion}</code>
         </div>
         <div className="setting-row">
-          操作系统
-          <span>
+          <span>操作系统</span>
+          <code className="settings-row-meta settings-mono">
             {info.platform} · {info.arch}
-          </span>
+          </code>
         </div>
         <div className="setting-row">
-          宿主模式
-          <span>
+          <span>宿主模式</span>
+          <code className="settings-row-meta settings-mono">
             {info.mode} · {info.hostname}
-          </span>
+          </code>
         </div>
         <div className="setting-row">
-          许可<span>{info.license}</span>
+          <span>许可</span>
+          <code className="settings-row-meta settings-mono">{info.license}</code>
         </div>
       </SettingGroup>
-      <div className="settings-row">
+      <div className="settings-toolbar">
         <a href={info.repoUrl} target="_blank" rel="noreferrer">
           GitHub 仓库
         </a>
@@ -123,6 +134,6 @@ export function AboutSection({ shortcuts }: { shortcuts: () => void }) {
           查看快捷键
         </button>
       </div>
-    </>
+    </div>
   );
 }

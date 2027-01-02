@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { t } from "../../i18n";
+import { useState, useEffect, useRef, useContext } from "react";
 import type { SettingsModalProps } from "../../SettingsModal";
-import { type Ask, resource, changedFields } from "../controls";
+import { type Ask, resource, changedFields, SettingGroup, PreferenceContext } from "../controls";
 import type { LifecycleHookRecord, HookLogRecord } from "../../../core/types";
 type SectionProps = Pick<SettingsModalProps, "activeWorkspace" | "activeSessionId" | "onResourceWrite"> & {
   ask: Ask;
@@ -31,6 +32,7 @@ export function HooksSection({
     timeoutMs: "5000",
     enabled: true,
   };
+  const lang = useContext(PreferenceContext)!.settings.general.language;
   const [draft, setDraft] = useState(blank);
   const original = useRef(blank);
   const [editing, setEditing] = useState<string>();
@@ -98,34 +100,35 @@ export function HooksSection({
   }
   function HookEditorView() {
     return (
-      <>
-        <section className="settings-card">
+      <SettingGroup title={t(lang, "hookConfig")}>
+        <div className="settings-stack">
           {loadError && <div role="alert">{loadError}</div>}
           {editing && (
             <small data-hook={editing}>
               当前状态 · {hooks.find((h) => h.id === editing)?.enabled ? "启用中" : "未启用"}
             </small>
           )}
-          <label>
-            正则匹配
-            <input
-              name="matcher"
-              value={draft.matcher}
-              maxLength={256}
-              placeholder="工具名、提示词或工作区路径"
-              onChange={(e) => setDraft({ ...draft, matcher: e.target.value })}
-            />
-          </label>
-          <label>
-            名称
-            <input
-              name="name"
-              value={draft.name}
-              maxLength={120}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            />
-          </label>
-          <div className="settings-row">
+          <div className="settings-grid">
+            <label>
+              正则匹配
+              <input
+                className="settings-mono"
+                name="matcher"
+                value={draft.matcher}
+                maxLength={256}
+                placeholder="工具名、提示词或工作区路径"
+                onChange={(e) => setDraft({ ...draft, matcher: e.target.value })}
+              />
+            </label>
+            <label>
+              名称
+              <input
+                name="name"
+                value={draft.name}
+                maxLength={120}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              />
+            </label>
             <label>
               触发事件
               <select
@@ -165,6 +168,7 @@ export function HooksSection({
           <label>
             工作区目录（含子目录）
             <input
+              className="settings-mono"
               name="workspaceFilter"
               value={draft.workspaceFilter}
               placeholder="留空匹配全部工作区"
@@ -186,6 +190,7 @@ export function HooksSection({
             <label>
               命令 · 以本机权限运行，仅填写可信命令
               <textarea
+                className="settings-mono"
                 name="command"
                 value={draft.command}
                 rows={3}
@@ -224,21 +229,21 @@ export function HooksSection({
               </button>
             )}
           </div>
-        </section>
-      </>
+        </div>
+      </SettingGroup>
     );
   }
   if (editor) return HookEditorView();
   return (
-    <>
-      <div className="settings-row">
+    <div className="settings-stack">
+      <div className="settings-toolbar">
         <button className="btn btn-primary" data-action="add-hook" onClick={() => edit()}>
           添加钩子
         </button>
         <button className="btn" onClick={() => refresh((n) => n + 1)}>
           重载
         </button>
-        <a download="hooks.json" href="/api/hooks/export">
+        <a className="btn" download="hooks.json" href="/api/hooks/export">
           导出 JSON
         </a>
         <label className="btn">
@@ -263,7 +268,7 @@ export function HooksSection({
           />
         </label>
       </div>
-      <details>
+      <details className="settings-details">
         <summary>协议说明</summary>
         <p>
           命令读取 VIDECY_HOOK_EVENT、VIDECY_WORKSPACE、VIDECY_SESSION_ID 和
@@ -271,57 +276,66 @@ export function HooksSection({
         </p>
       </details>
       {loadError && <div role="alert">{loadError}</div>}
-      {hooks.map((h) => (
-        <section className="settings-card" data-hook={h.id} key={h.id}>
-          <div className="settings-row">
-            <strong>{h.name}</strong>
-            <button
-              className="btn"
-              data-action="toggle-hook"
-              onClick={() => write("PUT", h.id, { enabled: !h.enabled })}
-            >
-              {h.enabled ? "停用" : "启用"}
-            </button>
-            <button
-              className="btn"
-              data-action="test-hook"
-              onClick={() =>
-                write("POST", h.id + "/test", {
-                  sessionId: activeSessionId,
-                  workspacePath: activeWorkspace,
-                })
-              }
-            >
-              测试触发
-            </button>
-            <button className="btn" data-action="edit-hook" onClick={() => edit(h)}>
-              编辑
-            </button>
-            <button
-              className="btn btn-danger"
-              data-action="delete-hook"
-              onClick={() => ask("删除钩子「" + h.name + "」？", () => write("DELETE", h.id))}
-            >
-              删除
-            </button>
+      <SettingGroup title={t(lang, "hooks")}>
+        {!loadError && !hooks.length && <p className="settings-empty">{t(lang, "emptyHooks")}</p>}
+        {hooks.map((h) => (
+          <div className="setting-row" data-hook={h.id} key={h.id}>
+            <div>
+              <strong>{h.name}</strong>
+              <small>
+                <code>
+                  {[h.event, h.matcher, h.actionType, h.workspaceFilter || "全部工作区"].filter(Boolean).join(" · ")}
+                </code>
+              </small>
+            </div>
+            <div className="settings-toolbar">
+              <button
+                className="btn"
+                data-action="toggle-hook"
+                onClick={() => write("PUT", h.id, { enabled: !h.enabled })}
+              >
+                {h.enabled ? "停用" : "启用"}
+              </button>
+              <button
+                className="btn"
+                data-action="test-hook"
+                onClick={() =>
+                  write("POST", h.id + "/test", {
+                    sessionId: activeSessionId,
+                    workspacePath: activeWorkspace,
+                  })
+                }
+              >
+                测试触发
+              </button>
+              <button className="btn" data-action="edit-hook" onClick={() => edit(h)}>
+                编辑
+              </button>
+              <button
+                className="btn btn-danger"
+                data-action="delete-hook"
+                onClick={() => ask("删除钩子「" + h.name + "」？", () => write("DELETE", h.id))}
+              >
+                删除
+              </button>
+            </div>
           </div>
-          <small>
-            {h.event} · {h.matcher} · {h.actionType} · {h.workspaceFilter ?? "全部工作区"}
-          </small>
-        </section>
-      ))}
-      <section className="settings-card" data-hook-logs="">
-        <div className="settings-row">
-          <strong>最近执行日志</strong>
+        ))}
+      </SettingGroup>
+      <SettingGroup
+        title={t(lang, "hookLogs")}
+        data-hook-logs=""
+        actions={
           <button className="btn" data-action="refresh-logs" onClick={() => refresh((n) => n + 1)}>
             刷新
           </button>
-        </div>
-        {!logs.length && <small>暂无执行记录</small>}
+        }
+      >
+        {!loadError && !logs.length && <p className="settings-empty">{t(lang, "emptyLogs")}</p>}
         {logs.map((l) => (
-          <div key={l.id}>
+          <div className="setting-row" key={l.id}>
             <div className="settings-row">
-              <span className="pill" data-status={l.status}>
+              <span className="settings-status pill" data-status={l.status}>
                 {l.status}
               </span>
               <strong>{l.hookName}</strong>
@@ -332,7 +346,7 @@ export function HooksSection({
             {l.output && <pre>{l.output}</pre>}
           </div>
         ))}
-      </section>
-    </>
+      </SettingGroup>
+    </div>
   );
 }

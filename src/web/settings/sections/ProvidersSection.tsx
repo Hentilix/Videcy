@@ -1,4 +1,5 @@
 import type { PublicSettingsSnapshot } from "../../../core/types";
+import { Icon } from "../../icons";
 import { SettingGroup } from "../controls";
 
 export function ProvidersSection({
@@ -21,35 +22,31 @@ export function ProvidersSection({
   );
   return (
     <>
-      <div className="settings-card">
-        <div className="settings-row">
-          <label>
-            搜索提供商
-            <input
-              data-action="provider-search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="名称、协议或描述"
-            />
-          </label>
-          <button className="btn" data-action="open-plugins" onClick={plugins}>
-            插件管理
+      <div className="settings-toolbar">
+        <input
+          aria-label="搜索提供商"
+          data-action="provider-search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索提供商名称、协议或描述"
+        />
+        <button className="btn" data-action="open-plugins" onClick={plugins}>
+          插件管理
+        </button>
+      </div>
+      <div className="settings-toolbar">
+        {Object.entries({
+          api: "新建 API",
+          acp: "新建 ACP",
+          ollama: "Ollama",
+          anthropic: "Anthropic",
+          azure: "Azure OpenAI",
+          cloudflare: "Cloudflare",
+        }).map(([key, label]) => (
+          <button key={key} className="btn" data-action={"new-" + key} onClick={() => open("new-" + key)}>
+            {label}
           </button>
-        </div>
-        <div className="settings-row">
-          {Object.entries({
-            api: "新建 API",
-            acp: "新建 ACP",
-            ollama: "Ollama",
-            anthropic: "Anthropic",
-            azure: "Azure OpenAI",
-            cloudflare: "Cloudflare",
-          }).map(([key, label]) => (
-            <button key={key} className="btn" data-action={"new-" + key} onClick={() => open("new-" + key)}>
-              {label}
-            </button>
-          ))}
-        </div>
+        ))}
       </div>
       {groups.map((label, i) => {
         const items = visible.filter((p) =>
@@ -71,10 +68,10 @@ export function ProvidersSection({
                 <span>
                   {"icon" in p && p.icon} {p.name}
                   <small>
-                    {p.id} · {"format" in p ? p.format.toUpperCase() : p.command}
+                    <code>{p.id}</code> · {"format" in p ? p.format.toUpperCase() : <code>{p.command}</code>}
                   </small>
                 </span>
-                <small>
+                <span className="settings-row-meta">
                   {!p.enabled
                     ? "已停用"
                     : (
@@ -84,14 +81,14 @@ export function ProvidersSection({
                         )
                       ? "可用"
                       : "待配置"}
-                  　›
-                </small>
+                  <Icon name="forward" />
+                </span>
               </button>
             ))}
           </SettingGroup>
         ) : null;
       })}
-      {!visible.length && <p>没有匹配的提供商</p>}
+      {!visible.length && <p className="settings-empty">没有匹配的提供商</p>}
     </>
   );
 }

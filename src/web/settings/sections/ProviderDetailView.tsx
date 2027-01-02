@@ -1,7 +1,9 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useContext } from "react";
 import type { AcpProviderStatusView, ProviderStatusView, ProviderModelConfig } from "../../../core/types";
 import type { SettingsModalProps } from "../../SettingsModal";
-import { resource, type Ask } from "../controls";
+import { Icon } from "../../icons";
+import { t } from "../../i18n";
+import { SettingGroup, PreferenceContext, resource, type Ask } from "../controls";
 import type { Submit } from "../SettingsShell";
 import { ModelOptionsView } from "./ModelOptionsView";
 
@@ -49,6 +51,7 @@ function defaults(page: string, p?: Provider) {
 export function ProviderDetailView({ page, provider: p, model, open, submit, ask, saving, write }: Props) {
   const api = p && "format" in p ? p : undefined,
     acp = p && "command" in p ? p : undefined;
+  const lang = useContext(PreferenceContext)!.settings.general.language;
   const isAcp = !!acp || page === "new-acp";
   const original = defaults(page, p);
   const [draft, setDraft] = useState<Partial<typeof original>>({});
@@ -57,8 +60,8 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
   const models = draftModels ?? api?.models ?? [];
   const candidates = useRef(new Set<string>());
   function configured(items: ProviderModelConfig[]) {
-    const selected = items.filter(({ id, enabled, ...options }) =>
-      enabled || !candidates.current.has(id) || Object.keys(options).length > 0,
+    const selected = items.filter(
+      ({ id, enabled, ...options }) => enabled || !candidates.current.has(id) || Object.keys(options).length > 0,
     );
     if (selected.length > 200) throw new Error("最多保存 200 个模型。停用仍占名额，请移除旧模型或减少新选模型。");
     return selected;
@@ -99,6 +102,7 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
       {label}
       <input
         name={k}
+        className={["name", "description", "icon"].includes(k) ? undefined : "settings-mono"}
         disabled={saving}
         placeholder={placeholder}
         value={String(d[k])}
@@ -171,160 +175,188 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
     setModels([...current.values()]);
   }
   return (
-    <section className="settings-card" data-provider={page}>
-      <div className="settings-row">
-        <strong>{p?.name ?? "新建提供商"}</strong>
-        {toggle("enabled", "启用")}
-        {p && (
-          <button
-            className="btn"
-            data-action="test-provider"
-            onClick={() =>
-              void submit(async () => {
-                const r = await resource<{ ok: boolean; latencyMs: number; error?: string }>(endpoint + "/test", {
-                  method: "POST",
-                  body: "{}",
-                });
-                report(r.ok ? "连接成功 · " + r.latencyMs + " ms" : r.error!);
-              })
-            }
-          >
-            测试已保存配置
-          </button>
-        )}
-      </div>
-      {message && <small role="status">{message}</small>}
-      {!p && input("id", "提供商 ID")}
-      <div className="settings-row">
-        {input("name", "名称")}
-        {!isAcp && input("icon", "图标文字")}
-      </div>
-      {input("description", "描述")}
-      {input("defaultModel", "默认模型")}
-      {isAcp ? (
-        <>
-          {input("command", "本机命令")}
-          {input("args", "启动参数 · JSON 数组")}
-          <small>
-            仅运行可信命令。环境变量与映射按键合并，值设为 null 可删除。当前变量 {JSON.stringify(acp?.env ?? {})}
-          </small>
-          {input("env", "环境变量更新 · JSON")}
-          {input("secretKeys", "注入密钥名 · 逗号分隔")}
-          {input("linkedProviderId", "关联 API ID")}
-          <small>当前映射 {JSON.stringify(acp?.modelMapping ?? {})}</small>
-          {input("modelMapping", "模型映射更新 · JSON")}
-        </>
-      ) : (
-        <>
-          <label>
-            协议
-            <select
-              name="format"
-              value={d.format}
-              onChange={(e) => setDraft({ ...draft, format: e.target.value as typeof d.format })}
-            >
-              <option value="openai">OpenAI 兼容</option>
-              <option value="anthropic">Anthropic Messages</option>
-            </select>
-          </label>
-          {input("baseUrl", "Base URL · " + (api?.baseUrlSource ?? "仅填写可信地址"))}
-          <label>
-            API Key · {api?.apiKeySource} {api?.apiKeyMask}
-            <input
-              name="apiKey"
-              ref={password}
-              type="password"
-              disabled={saving}
-              autoComplete="off"
-              placeholder="留空保留当前 Key"
-            />
-          </label>
-          <div className="settings-row">
-            {toggle("requireApiKey", "需要 API Key")}
-            {d.format === "openai" && toggle("useMaxCompletionTokens", "max_completion_tokens")}
-          </div>
-          <details open={page === "new-azure" || page === "new-cloudflare"}>
-            <summary>自定义请求头、模型密钥与网关</summary>
-            <div className="settings-card">
-              <small>按键合并 JSON，值设为 null 删除。已保存请求头 {JSON.stringify(api?.customHeaders ?? {})}</small>
-              <label>
-                Custom Headers
-                <input name="customHeaders" type="password" ref={header} autoComplete="off" />
-              </label>
-              <small>模型密钥 {JSON.stringify(api?.modelApiKeyMasks ?? {})}</small>
-              <label>
-                按模型设置 Key
-                <input name="modelApiKeys" type="password" ref={perModel} autoComplete="off" />
-              </label>
-              {d.format === "openai" && (
-                <div className="settings-row">
-                  {input("apiVersion", "Azure API Version")}
-                  {input("deployment", "Deployment")}
-                </div>
-              )}
-              <div className="settings-row">
-                {input("accountId", "Cloudflare Account ID")}
-                {input("gatewayId", "Gateway ID")}
-                {input("providerSlug", "Provider Slug")}
-              </div>
-            </div>
-          </details>
-        </>
-      )}
-      <div className="settings-row">
-        <button
-          className="btn btn-primary"
-          data-action="save-provider"
-          disabled={saving}
-          onClick={() => void submit(save)}
-        >
-          保存
-        </button>
-        {api?.builtin && (
-          <button
-            className="btn"
-            data-action="reset-url"
-            disabled={saving}
-            onClick={() => void submit(() => change({ baseUrl: null }))}
-          >
-            恢复默认 URL
-          </button>
-        )}
-        {api && (
-          <button
-            className="btn btn-danger"
-            data-action="clear-key"
-            disabled={saving || api.apiKeySource !== "settings"}
-            onClick={() => ask("清除已保存的 API Key？", () => void submit(() => change({ apiKey: null })))}
-          >
-            清除 Key
-          </button>
-        )}
-        {p && !p.builtin && (
-          <button
-            className="btn btn-danger"
-            data-action="delete-provider"
-            onClick={() =>
-              ask(
-                "删除提供商及其配置？",
-                () =>
+    <div className="settings-stack" data-provider={page}>
+      <SettingGroup
+        title={t(lang, "basicConfig")}
+        actions={
+          <div className="settings-toolbar">
+            {toggle("enabled", "启用")}
+            {p && (
+              <button
+                className="btn"
+                data-action="test-provider"
+                onClick={() =>
                   void submit(async () => {
-                    await write("providers", "DELETE", page);
-                    open();
-                  }),
-              )
-            }
-          >
-            删除提供商
-          </button>
-        )}
-      </div>
-      {api && (
-        <>
+                    const r = await resource<{ ok: boolean; latencyMs: number; error?: string }>(endpoint + "/test", {
+                      method: "POST",
+                      body: "{}",
+                    });
+                    report(r.ok ? "连接成功 · " + r.latencyMs + " ms" : r.error!);
+                  })
+                }
+              >
+                测试已保存配置
+              </button>
+            )}
+          </div>
+        }
+      >
+        <div className="settings-stack">
+          {message && <small role="status">{message}</small>}
+          {!p && input("id", "提供商 ID")}
+          <div className="settings-grid">
+            {input("name", "名称")}
+            {input("defaultModel", "默认模型")}
+            {input("description", "描述")}
+            {!isAcp && input("icon", "图标文字")}
+          </div>
+          {isAcp ? (
+            <>
+              <div className="settings-grid">
+                {input("command", "本机命令")}
+                {input("args", "启动参数 · JSON 数组")}
+              </div>
+              <small>
+                仅运行可信命令。环境变量与映射按键合并，值设为 null 可删除。当前变量{" "}
+                <code>{JSON.stringify(acp?.env ?? {})}</code>
+              </small>
+              {input("env", "环境变量更新 · JSON")}
+              {input("secretKeys", "注入密钥名 · 逗号分隔")}
+              {input("linkedProviderId", "关联 API ID")}
+              <small>
+                当前映射 <code>{JSON.stringify(acp?.modelMapping ?? {})}</code>
+              </small>
+              {input("modelMapping", "模型映射更新 · JSON")}
+            </>
+          ) : (
+            <>
+              <label>
+                协议
+                <select
+                  name="format"
+                  value={d.format}
+                  onChange={(e) => setDraft({ ...draft, format: e.target.value as typeof d.format })}
+                >
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="anthropic">Anthropic Messages</option>
+                </select>
+              </label>
+              {input("baseUrl", "Base URL · " + (api?.baseUrlSource ?? "仅填写可信地址"))}
+              <label>
+                API Key · {api?.apiKeySource} {api?.apiKeyMask}
+                <input
+                  className="settings-mono"
+                  name="apiKey"
+                  ref={password}
+                  type="password"
+                  disabled={saving}
+                  autoComplete="off"
+                  placeholder="留空保留当前 Key"
+                />
+              </label>
+              <div className="settings-row">
+                {toggle("requireApiKey", "需要 API Key")}
+                {d.format === "openai" && toggle("useMaxCompletionTokens", "max_completion_tokens")}
+              </div>
+              <details className="settings-details" open={page === "new-azure" || page === "new-cloudflare"}>
+                <summary>自定义请求头、模型密钥与网关</summary>
+                <div className="settings-stack">
+                  <small>
+                    按键合并 JSON，值设为 null 删除。已保存请求头{" "}
+                    <code>{JSON.stringify(api?.customHeaders ?? {})}</code>
+                  </small>
+                  <label>
+                    Custom Headers
+                    <input
+                      className="settings-mono"
+                      name="customHeaders"
+                      type="password"
+                      ref={header}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <small>
+                    模型密钥 <code>{JSON.stringify(api?.modelApiKeyMasks ?? {})}</code>
+                  </small>
+                  <label>
+                    按模型设置 Key
+                    <input
+                      className="settings-mono"
+                      name="modelApiKeys"
+                      type="password"
+                      ref={perModel}
+                      autoComplete="off"
+                    />
+                  </label>
+                  {d.format === "openai" && (
+                    <div className="settings-grid">
+                      {input("apiVersion", "Azure API Version")}
+                      {input("deployment", "Deployment")}
+                    </div>
+                  )}
+                  <div className="settings-grid" data-columns="3">
+                    {input("accountId", "Cloudflare Account ID")}
+                    {input("gatewayId", "Gateway ID")}
+                    {input("providerSlug", "Provider Slug")}
+                  </div>
+                </div>
+              </details>
+            </>
+          )}
           <div className="settings-row">
-            <strong>
-              模型 · {models.filter((m) => m.enabled).length} / {models.length}
-            </strong>
+            <button
+              className="btn btn-primary"
+              data-action="save-provider"
+              disabled={saving}
+              onClick={() => void submit(save)}
+            >
+              保存
+            </button>
+            {api?.builtin && (
+              <button
+                className="btn"
+                data-action="reset-url"
+                disabled={saving}
+                onClick={() => void submit(() => change({ baseUrl: null }))}
+              >
+                恢复默认 URL
+              </button>
+            )}
+            {api && (
+              <button
+                className="btn btn-danger"
+                data-action="clear-key"
+                disabled={saving || api.apiKeySource !== "settings"}
+                onClick={() => ask("清除已保存的 API Key？", () => void submit(() => change({ apiKey: null })))}
+              >
+                清除 Key
+              </button>
+            )}
+            {p && !p.builtin && (
+              <button
+                className="btn btn-danger"
+                data-action="delete-provider"
+                onClick={() =>
+                  ask(
+                    "删除提供商及其配置？",
+                    () =>
+                      void submit(async () => {
+                        await write("providers", "DELETE", page);
+                        open();
+                      }),
+                  )
+                }
+              >
+                删除提供商
+              </button>
+            )}
+          </div>
+        </div>
+      </SettingGroup>
+      {api && (
+        <SettingGroup
+          title={`模型 · ${models.filter((m) => m.enabled).length} / ${models.length}`}
+          actions={
             <button
               className="btn"
               data-action="fetch-models"
@@ -340,9 +372,16 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
             >
               拉取模型
             </button>
-          </div>
+          }
+        >
           <div className="settings-row">
-            <input placeholder="输入模型 ID" name="manualModel" value={add} onChange={(e) => edit(e.target.value)} />
+            <input
+              placeholder="输入模型 ID"
+              className="settings-mono"
+              name="manualModel"
+              value={add}
+              onChange={(e) => edit(e.target.value)}
+            />
             <button
               disabled={!add.trim()}
               data-action="add-model"
@@ -356,7 +395,13 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
             </button>
           </div>
           <div className="settings-row">
-            <input placeholder="搜索模型" name="modelSearch" value={filter} onChange={(e) => search(e.target.value)} />
+            <input
+              placeholder="搜索模型"
+              className="settings-mono"
+              name="modelSearch"
+              value={filter}
+              onChange={(e) => search(e.target.value)}
+            />
             <button
               className="btn"
               data-action="select-models"
@@ -380,20 +425,21 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
                   checked={m.enabled}
                   onChange={() => setModels(models.map((a) => (a === m ? { ...a, enabled: !a.enabled } : a)))}
                 />
-                {m.name || m.id}
+                <code title={m.name || m.id}>{m.name || m.id}</code>
               </label>
-              <div className="settings-row">
-                <button className="btn" data-action="model-options" onClick={() => open(page, m.id)}>
-                  模型选项 ›
+              <div className="settings-toolbar">
+                <button className="btn btn-ghost" data-action="model-options" onClick={() => open(page, m.id)}>
+                  模型选项 <Icon name="forward" />
                 </button>
                 {!candidates.current.has(m.id) && (
                   <button
-                    className="btn btn-danger"
+                    className="btn btn-ghost btn-danger"
                     data-action="remove-model"
-                    onClick={() => ask(
-                      "移除模型 " + m.id + "？保存列表后将删除它的选项和定价。",
-                      () => setModels(models.filter((item) => item.id !== m.id)),
-                    )}
+                    onClick={() =>
+                      ask("移除模型 " + m.id + "？保存列表后将删除它的选项和定价。", () =>
+                        setModels(models.filter((item) => item.id !== m.id)),
+                      )
+                    }
                   >
                     移除
                   </button>
@@ -401,11 +447,15 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
               </div>
             </div>
           ))}
-          <button className="btn" data-action="save-models" onClick={() => void submit(() => change({ models: configured(models) }))}>
+          <button
+            className="btn"
+            data-action="save-models"
+            onClick={() => void submit(() => change({ models: configured(models) }))}
+          >
             保存模型列表
           </button>
-        </>
+        </SettingGroup>
       )}
-    </section>
+    </div>
   );
 }

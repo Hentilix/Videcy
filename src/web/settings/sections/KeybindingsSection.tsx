@@ -41,11 +41,20 @@ export function KeybindingsSection() {
     document.addEventListener("keydown", capture, true);
     return () => document.removeEventListener("keydown", capture, true);
   });
+  const groups = [...new Set(KeybindingRegistry.map((row) => row[2]))]
+    .map((group) => [
+      group,
+      KeybindingRegistry.filter(
+        ([id, key, g, label]) =>
+          g === group && [label, id, overrides[id] ?? key].join(" ").toLowerCase().includes(query.toLowerCase()),
+      ),
+    ] as const)
+    .filter(([, rows]) => rows.length > 0);
   return (
-    <>
+    <div className="settings-stack">
       <SendShortcutSelect />
       <p>⌘ 表示 Ctrl（macOS 为 Command），⌥ 表示 Alt，⇧ 表示 Shift。点击键位录制，Delete 清除，Esc 取消。</p>
-      <div className="settings-row">
+      <div className="settings-toolbar">
         <input
           type="search"
           placeholder="搜索动作或快捷键"
@@ -66,48 +75,41 @@ export function KeybindingsSection() {
         </button>
       </div>
       {warning && <p role="alert">{warning}</p>}
+      {!groups.length && <p className="settings-empty">未找到匹配的快捷键</p>}
       <table data-setting="keybindings.overrides">
-        {[...new Set(KeybindingRegistry.map((row) => row[2]))].map((group) => {
-          const rows = KeybindingRegistry.filter(
-            ([id, key, g, label]) =>
-              g === group && [label, id, overrides[id] ?? key].join(" ").toLowerCase().includes(query.toLowerCase()),
-          );
-          return (
-            !!rows.length && (
-              <tbody key={group}>
-                <tr>
-                  <th colSpan={3}>{group}</th>
+        {groups.map(([group, rows]) => (
+          <tbody key={group}>
+            <tr>
+              <th colSpan={3}>{group}</th>
+            </tr>
+            {rows.map(([id, key, , label]) => {
+              const value = overrides[id] ?? key;
+              return (
+                <tr key={id} data-binding={id} data-conflict={collision === id || (!!warning && recording === id)}>
+                  <td>{label}</td>
+                  <td>
+                    <button
+                      className="btn"
+                      data-action="record"
+                      aria-pressed={recording === id}
+                      onClick={() => start(recording === id ? "" : id)}
+                    >
+                      <kbd>{recording === id ? "请按键…" : display(value) || "未绑定"}</kbd>
+                    </button>
+                  </td>
+                  <td>
+                    <button className="btn btn-ghost" onClick={() => save(id, "")}>
+                      清除
+                    </button>
+                    <button className="btn btn-ghost" disabled={!Object.hasOwn(overrides, id)} onClick={() => save(id)}>
+                      恢复默认
+                    </button>
+                  </td>
                 </tr>
-                {rows.map(([id, key, , label]) => {
-                  const value = overrides[id] ?? key;
-                  return (
-                    <tr key={id} data-binding={id} data-conflict={collision === id || (!!warning && recording === id)}>
-                      <td>{label}</td>
-                      <td>
-                        <button
-                          className="btn"
-                          data-action="record"
-                          aria-pressed={recording === id}
-                          onClick={() => start(recording === id ? "" : id)}
-                        >
-                          <kbd>{recording === id ? "请按键…" : display(value) || "未绑定"}</kbd>
-                        </button>
-                      </td>
-                      <td>
-                        <button className="btn btn-ghost" onClick={() => save(id, "")}>
-                          清除
-                        </button>
-                        <button className="btn btn-ghost" disabled={!Object.hasOwn(overrides, id)} onClick={() => save(id)}>
-                          恢复默认
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            )
-          );
-        })}
+              );
+            })}
+          </tbody>
+        ))}
         <tbody>
           <tr>
             <th>固定系统键</th>
@@ -124,6 +126,6 @@ export function KeybindingsSection() {
           </tr>
         </tbody>
       </table>
-    </>
+    </div>
   );
 }

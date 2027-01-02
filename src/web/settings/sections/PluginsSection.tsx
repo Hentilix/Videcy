@@ -90,6 +90,7 @@ export function PluginsSection({
             );
           })}
         <textarea
+          className="settings-mono"
           aria-label="配置 JSON"
           style={{ width: "100%" }}
           rows={12}
@@ -146,63 +147,70 @@ export function PluginsSection({
           ))}
         </select>
       </div>
-      {data?.plugins
-        .filter(
-          (p) =>
-            !p.name.startsWith("core:") &&
-            (filter === "all" || filter === p.status || filter === (p.protected ? "builtin" : "user")) &&
-            (p.name + " " + p.description).toLowerCase().includes(q.toLowerCase()),
-        )
-        .map((p) => {
-          const file = data.files.find((f) => f.pluginName === p.name)?.filename;
-          return (
-            <div className="setting-row" key={p.name}>
-              <div>
-                {p.name}
-                <small>
-                  {p.error ?? p.status} {p.protected && "内置"}
-                </small>
-              </div>
-              <button
-                className="btn"
-                onClick={() => save(encodeURIComponent(p.name) + "/enabled", { enabled: p.status === "disabled" })}
-              >
-                {p.status === "disabled" ? "启用" : "停用"}
-              </button>
-              <button
-                className="btn"
-                onClick={() => {
-                  read("");
-                  set(JSON.stringify(data.configs[p.name] ?? {}, null, 2));
-                  open(p.name);
-                }}
-              >
-                配置
-              </button>
-              {file && (
-                <button
-                  className="btn"
-                  onClick={() =>
-                    submit(async () => {
-                      read((await resource<{ source: string }>("plugins/file/" + encodeURIComponent(file))).source);
+      {(() => {
+        const list =
+          data?.plugins.filter(
+            (p) =>
+              !p.name.startsWith("core:") &&
+              (filter === "all" || filter === p.status || filter === (p.protected ? "builtin" : "user")) &&
+              (p.name + " " + p.description).toLowerCase().includes(q.toLowerCase()),
+          ) ?? [];
+        return (
+          <>
+            {data && !list.length && <p className="settings-empty">没有匹配的插件</p>}
+            {list.map((p) => {
+              const file = data?.files.find((f) => f.pluginName === p.name)?.filename;
+              return (
+                <div className="setting-row" key={p.name}>
+                  <div>
+                    <code>{p.name}</code>
+                    <small>
+                      {p.error ?? p.status} {p.protected && "· 内置"}
+                    </small>
+                  </div>
+                  <button
+                    className="btn"
+                    onClick={() => save(encodeURIComponent(p.name) + "/enabled", { enabled: p.status === "disabled" })}
+                  >
+                    {p.status === "disabled" ? "启用" : "停用"}
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      read("");
+                      set(JSON.stringify(data?.configs[p.name] ?? {}, null, 2));
                       open(p.name);
-                    })
-                  }
-                >
-                  源码
-                </button>
-              )}
-              {file && !p.protected && (
-                <button
-                  className="btn"
-                  onClick={() => ask("卸载 " + p.name + "？", () => save("file/" + encodeURIComponent(file)))}
-                >
-                  卸载
-                </button>
-              )}
-            </div>
-          );
-        })}
+                    }}
+                  >
+                    配置
+                  </button>
+                  {file && (
+                    <button
+                      className="btn"
+                      onClick={() =>
+                        submit(async () => {
+                          read((await resource<{ source: string }>("plugins/file/" + encodeURIComponent(file))).source);
+                          open(p.name);
+                        })
+                      }
+                    >
+                      源码
+                    </button>
+                  )}
+                  {file && !p.protected && (
+                    <button
+                      className="btn"
+                      onClick={() => ask("卸载 " + p.name + "？", () => save("file/" + encodeURIComponent(file)))}
+                    >
+                      卸载
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </>
+        );
+      })()}
     </SettingGroup>
   );
 }
