@@ -3,7 +3,7 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { assertPackagePath, checkContents, checkWindowsGUI, makeZip, writeRelease } from "../scripts/package-windows";
+import { assertPackagePath, checkContents, checkWindowsGUI, isAllowedReleaseFile, makeZip, writeRelease } from "../scripts/package-windows";
 import { BUILTIN_PLUGIN_FILES } from "../src/core/plugin-host";
 
 test("ZIP uses sorted UTF-8 names, fixed DOS date, raw DEFLATE and matching central records", () => {
@@ -39,6 +39,12 @@ test("ZIP uses sorted UTF-8 names, fixed DOS date, raw DEFLATE and matching cent
 
 test("release files reject private data, dependencies and unsafe paths", () => {
   assertPackagePath("src/server/index.ts");
+  assertPackagePath("src/backends/acp-registry-snapshot.json");
+  expect(isAllowedReleaseFile("src/backends/acp-registry-snapshot.json")).toBe(true);
+  expect(isAllowedReleaseFile("src/server/index.ts")).toBe(true);
+  expect(isAllowedReleaseFile("dist/web/index.html")).toBe(true);
+  expect(isAllowedReleaseFile("plugins/extra.json")).toBe(false);
+  expect(isAllowedReleaseFile("src/backends/notes.txt")).toBe(false);
   for (const path of ["node_modules/a", "x/.videcy/a", ".git/config", "a.DB", "data/app.log",
     "master.key.dpapi", "x/master.key", "/absolute", "../a", "a\\b", "C:/a", "a/../b", "plugins/nested/extra.ts"]) {
     expect(() => assertPackagePath(path)).toThrow();

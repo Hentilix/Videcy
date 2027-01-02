@@ -65,12 +65,16 @@ export function makeZip(files: Map<string, Buffer>): Buffer {
   return Buffer.concat([...local, central, end]);
 }
 
+export function isAllowedReleaseFile(path: string) {
+  return path.startsWith("dist/web/") || path.endsWith(".ts") || (path.startsWith("src/") && path.endsWith(".json"));
+}
+
 function collect(files: Map<string, Buffer>, path: string) {
   assertPackagePath(path);
   const stat = lstatSync(path);
   if (stat.isDirectory()) {
     for (const child of readdirSync(path)) collect(files, path + "/" + child);
-  } else if (stat.isFile() && (path.startsWith("dist/web/") || path.endsWith(".ts"))) {
+  } else if (stat.isFile() && isAllowedReleaseFile(path)) {
     files.set(path, readFileSync(path));
   } else {
     throw new Error(`Unexpected release input: ${path}`);
