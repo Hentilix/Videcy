@@ -1,6 +1,14 @@
 import { BUILTIN_ACP_PROVIDERS, type SettingsManager } from "../core/settings";
-import { AcpIdlePool, createAcpBackend } from "./acp-backend";
-import type { ChatSettings, ProviderDescriptor, ProviderRuntimeOverride, VidecyPlugin } from "../core/types";
+import {
+  AcpIdlePool,
+  createAcpBackend,
+  type AcpMcpServerInput,
+  type AcpPermissionDecision,
+  type AcpPermissionRequest,
+  type AcpSessionStateStore,
+} from "./acp-backend";
+import { getAcpBinBaseDir, installManagedBinary } from "./acp-binary-manager";
+import type { ChatSettings, ProviderDescriptor, ProviderRuntimeOverride, RunRequest, VidecyPlugin } from "../core/types";
 import { createAgyBackend } from "./cli-agy";
 import { createCodexBackend } from "./cli-codex";
 import { createOpenAiCompatBackend } from "./api-openai";
@@ -35,6 +43,11 @@ export function createBuiltinBackendsPlugin(
     resolveChatSettings?: () => ChatSettings;
     getRedactionValues?: () => readonly string[];
     resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
+    dataDir?: string;
+    acpSessionState?: AcpSessionStateStore;
+    requestAcpPermission?: (req: AcpPermissionRequest) => Promise<AcpPermissionDecision>;
+    isWorkspaceUntrusted?: (cwd: string) => boolean;
+    resolveMcpServers?: (req: RunRequest) => AcpMcpServerInput[];
   } = {},
 ): VidecyPlugin & { syncProviders: (id?: string) => void; setAcpModels: (id: string, models: string[]) => void; closePool: () => Promise<void> } {
   const { settings } = options;
@@ -96,15 +109,34 @@ export function createBuiltinBackendsPlugin(
         for (const p of acp ??
           BUILTIN_ACP_PROVIDERS.map((d) => ({ ...d, command: d.defaultCommand, args: d.defaultArgs }))) {
           if (remove.has(p.id)) continue;
+          const binaryDist = "binaryDistribution" in p ? p.binaryDistribution : undefined;
+          const registryId = "registryId" in p ? p.registryId : undefined;
+          const registryVersion = "registryVersion" in p ? p.registryVersion : undefined;
           const backend = createAcpBackend({
             ...p,
             pool,
+            dataDir: options.dataDir,
             models: discoveredModels.get(p.id),
             onModelsDiscovered: (models) => {
               if (models.length) discoveredModels.set(p.id, [...models]);
             },
             resolvePoolPolicy: options.resolveChatSettings,
             resolveEnv: settings && "env" in p ? () => settings.acpEnv(p) : undefined,
+            sessionState: options.acpSessionState,
+            requestPermission: options.requestAcpPermission,
+            isWorkspaceUntrusted: options.isWorkspaceUntrusted,
+            resolveMcpServers: options.resolveMcpServers,
+            ensureManagedBinary: binaryDist
+              ? async () => {
+                  await installManagedBinary({
+                    agentId: registryId ?? p.id,
+                    version: registryVersion,
+                    binaryDistribution: binaryDist,
+                    baseDir: options.dataDir ? getAcpBinBaseDir(options.dataDir) : undefined,
+                    guardedFetch: options.guardedFetch,
+                  });
+                }
+              : undefined,
           });
           acpBackends.set(p.id, backend);
           const dispose = ctx.registerBackend(backend);

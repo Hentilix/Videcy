@@ -505,6 +505,7 @@ export function SettingsShell(props: SettingsModalProps) {
                         setQuery={setFilter}
                         plugins={props.onOpenPlugins}
                         open={open}
+                        onRefreshSettings={props.onRetry}
                       />
                     ) : provider || path[0].startsWith("new-") ? (
                       <ProviderDetailView

@@ -1,0 +1,170 @@
+{
+  "version": "1.0.0",
+  "agents": [
+    {
+      "id": "claude-acp",
+      "name": "Claude Code",
+      "version": "0.14.0",
+      "description": "Anthropic Claude Code ACP adapter (built-in as acp:claude).",
+      "repository": "https://github.com/zed-industries/claude-code-acp",
+      "distribution": {
+        "npx": {
+          "package": "acp-extension-claude",
+          "args": []
+        }
+      }
+    },
+    {
+      "id": "codex-acp",
+      "name": "Codex",
+      "version": "0.5.0",
+      "description": "OpenAI Codex ACP adapter (built-in as acp:codex).",
+      "repository": "https://github.com/agentclientprotocol/codex-acp",
+      "distribution": {
+        "npx": {
+          "package": "@agentclientprotocol/codex-acp@latest",
+          "args": []
+        }
+      }
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "version": "0.9.0",
+      "description": "Google Gemini CLI ACP mode (built-in as acp:gemini).",
+      "repository": "https://github.com/google-gemini/gemini-cli",
+      "distribution": {
+        "npx": {
+          "package": "@google/gemini-cli",
+          "args": ["--experimental-acp"]
+        }
+      }
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "version": "0.15.0",
+      "description": "开源终端 AI 编程代理，原生支持 ACP 协议与多模型接入。",
+      "repository": "https://github.com/sst/opencode",
+      "distribution": {
+        "local": {
+          "cmd": "opencode",
+          "args": ["acp"]
+        },
+        "npx": {
+          "package": "opencode-ai@latest",
+          "args": ["acp"]
+        }
+      }
+    },
+    {
+      "id": "cline",
+      "name": "Cline",
+      "version": "1.1.0",
+      "description": "自主编程 Agent Cline 的标准 ACP 适配器。",
+      "repository": "https://github.com/cline/cline",
+      "distribution": {
+        "npx": {
+          "package": "cline@latest",
+          "args": ["--acp"]
+        }
+      }
+    },
+    {
+      "id": "qwen-code",
+      "name": "Qwen Code",
+      "version": "0.5.0",
+      "description": "通义千问官方终端编程 Agent，支持实验性 ACP 协议。",
+      "repository": "https://github.com/QwenLM/qwen-code",
+      "distribution": {
+        "local": {
+          "cmd": "qwen",
+          "args": ["--experimental-acp"]
+        },
+        "npx": {
+          "package": "@qwen-code/qwen-code@latest",
+          "args": ["--experimental-acp"]
+        }
+      }
+    },
+    {
+      "id": "goose",
+      "name": "Goose",
+      "version": "1.1.0",
+      "description": "Block 开源的本地开发者 Agent，支持本机 CLI 与预编译二进制分发。",
+      "repository": "https://github.com/block/goose",
+      "distribution": {
+        "local": {
+          "cmd": "goose",
+          "args": ["acp"]
+        },
+        "binary": {
+          "linux-x64": {
+            "archive": "https://github.com/block/goose/releases/download/v1.1.0/goose-x86_64-unknown-linux-gnu.tar.gz",
+            "cmd": "./goose",
+            "args": ["acp"]
+          },
+          "linux-aarch64": {
+            "archive": "https://github.com/block/goose/releases/download/v1.1.0/goose-aarch64-unknown-linux-gnu.tar.gz",
+            "cmd": "./goose",
+            "args": ["acp"]
+          },
+          "darwin-aarch64": {
+            "archive": "https://github.com/block/goose/releases/download/v1.1.0/goose-aarch64-apple-darwin.tar.gz",
+            "cmd": "./goose",
+            "args": ["acp"]
+          },
+          "darwin-x64": {
+            "archive": "https://github.com/block/goose/releases/download/v1.1.0/goose-x86_64-apple-darwin.tar.gz",
+            "cmd": "./goose",
+            "args": ["acp"]
+          },
+          "windows-x64": {
+            "archive": "https://github.com/block/goose/releases/download/v1.1.0/goose-x86_64-pc-windows-msvc.zip",
+            "cmd": "./goose.exe",
+            "args": ["acp"]
+          }
+        }
+      }
+    },
+    {
+      "id": "auggie",
+      "name": "Auggie (Augment Code)",
+      "version": "0.6.0",
+      "description": "Augment Code 官方 CLI Agent，通过 npx 按需启动 ACP。",
+      "repository": "https://github.com/augmentcode/auggie",
+      "distribution": {
+        "npx": {
+          "package": "@augmentcode/auggie@latest",
+          "args": ["--acp"]
+        }
+      }
+    },
+    {
+      "id": "kimi-cli",
+      "name": "Kimi CLI",
+      "version": "0.4.0",
+      "description": "Moonshot Kimi 官方命令行编程 Agent，支持 uvx 分发。",
+      "repository": "https://github.com/MoonshotAI/kimi-cli",
+      "distribution": {
+        "uvx": {
+          "package": "kimi-cli",
+          "args": ["--acp"]
+        }
+      }
+    },
+    {
+      "id": "mistral-vibe",
+      "name": "Mistral Vibe",
+      "version": "0.3.0",
+      "description": "Mistral 官方开源代码 Agent，通过 uvx 启动 ACP。",
+      "repository": "https://github.com/mistralai/mistral-vibe",
+      "distribution": {
+        "uvx": {
+          "package": "mistral-vibe",
+          "args": ["acp"]
+        }
+      }
+    }
+  ]
+}

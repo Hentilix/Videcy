@@ -176,8 +176,10 @@ test("ACP registers alongside existing backends and checks PATH and absolute com
     "acp:agy",
     "acp:dsh",
     "acp:codex",
+    "acp:claude",
+    "acp:gemini",
   ]);
-  expect(backends.filter((b) => b.kind === "acp")).toHaveLength(3);
+  expect(backends.filter((b) => b.kind === "acp")).toHaveLength(5);
   expect(await agent().available()).toBe(true);
   expect(await createAcpBackend({ ...base, command: join(dir, "missing") }).available()).toBe(false);
   expect(await createAcpBackend({ ...base, command: "bun" }).available()).toBe(true);

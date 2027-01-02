@@ -11,7 +11,16 @@ import {publicModelSpec} from "../core/settings";
 import {parseSshBackendId,validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
 import {fetchProviderModels} from "../backends/api-openai";
-import { createAcpBackend, type AcpProbeResult } from "../backends/acp-backend";
+import {
+  createAcpBackend,
+  type AcpMcpServerInput,
+  type AcpPermissionDecision,
+  type AcpPermissionRequest,
+  type AcpProbeResult,
+} from "../backends/acp-backend";
+import { clearAcpCache, resolveAcpLaunch } from "../backends/acp-launcher";
+import { getAcpBinaryPlatform, getAcpBinBaseDir, getManagedBinaryStatus, installManagedBinary } from "../backends/acp-binary-manager";
+import { loadAcpRegistry, toAcpProviderPatchFromRegistry } from "../backends/acp-registry";
 import pkg from "../../package.json";
 import type { SystemAboutInfo } from "../core/types";
 import { hostname } from "node:os";
@@ -56,6 +65,7 @@ export interface VidecyAppOptions {
   watchPlugins?: boolean;
   secretKeyMaterial?:Uint8Array;
   updateCheckUrl?:string;
+  acpRegistryUrl?: string;
 }
 
 export interface VidecyApp {
@@ -213,7 +223,121 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     createHmac("sha256", redactionVersionKey).update(JSON.stringify(values)).digest("hex");
   // Concurrent side chats share a session ID but may have different context permissions.
   const isolatedSideChat = new AsyncLocalStorage<boolean>();
-  const pendingApprovals = new Map<string, (approved: boolean) => void>();
+  type ApprovalSettlement = { approved: boolean; optionId?: string; decision?: string; cancelled?: boolean };
+  const pendingApprovals = new Map<string, (result: ApprovalSettlement) => void>();
+  settings.setAcpLaunchResolver((spec) => resolveAcpLaunch(spec, { dataDir }));
+
+  async function requestAcpPermission({
+    sessionId,
+    title,
+    summary,
+    options,
+    signal,
+  }: AcpPermissionRequest): Promise<AcpPermissionDecision> {
+    if (closing || !eventStreams.size || signal.aborted) return { outcome: "cancelled" };
+    const id = crypto.randomUUID();
+    const safeTitle = redactText(title, getRedactionValues());
+    const safeSummary = redactText(summary, getRedactionValues());
+    return new Promise<AcpPermissionDecision>((resolveDecision) => {
+      const cancel = () => finish({ approved: false, cancelled: true });
+      const timer = setTimeout(cancel, 120_000);
+      function finish(settlement: ApprovalSettlement) {
+        if (!pendingApprovals.delete(id)) return;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+        kernel.emitEvent("tool:approval_resolved", {
+          id,
+          sessionId,
+          approved: settlement.approved,
+          decision: settlement.decision,
+        });
+        if (settlement.cancelled) {
+          resolveDecision({ outcome: "cancelled" });
+          return;
+        }
+        if (settlement.optionId) {
+          const matched = options.find((o) => o.optionId === settlement.optionId);
+          if (matched) {
+            resolveDecision({ outcome: "selected", optionId: matched.optionId, kind: matched.kind });
+            return;
+          }
+        }
+        if (settlement.decision) {
+          const matched = options.find((o) => o.kind === settlement.decision);
+          if (matched) {
+            resolveDecision({ outcome: "selected", optionId: matched.optionId, kind: matched.kind });
+            return;
+          }
+        }
+        const fallbackKinds = settlement.approved
+          ? ["allow_once", "allow_always"]
+          : ["reject_once", "reject_always"];
+        const picked = fallbackKinds.map((k) => options.find((o) => o.kind === k)).find(Boolean);
+        resolveDecision(
+          picked ? { outcome: "selected", optionId: picked.optionId, kind: picked.kind } : { outcome: "cancelled" },
+        );
+      }
+      pendingApprovals.set(id, finish);
+      signal.addEventListener("abort", cancel, { once: true });
+      kernel.emitEvent("tool:approval_requested", {
+        id,
+        sessionId,
+        toolName: safeTitle,
+        inputSummary: safeSummary,
+        kind: "acp",
+        options,
+      });
+    });
+  }
+
+  function resolveAcpMcpServers(req: import("../core/types").RunRequest): AcpMcpServerInput[] {
+    const cfg = pluginHost.getPluginConfig("user:mcp-client") as import("../../plugins/mcp-client").McpConfig | undefined;
+    const servers = cfg?.servers;
+    if (!servers || typeof servers !== "object") return [];
+    const allowed = req.allowedMcpServers ? new Set(req.allowedMcpServers) : null;
+    const out: AcpMcpServerInput[] = [];
+    for (const [name, server] of Object.entries(servers)) {
+      if (!server || typeof server !== "object" || server.enabled === false) continue;
+      if (allowed && !allowed.has(name)) continue;
+      let secretEnv: Record<string, string> = {};
+      if (Array.isArray(server.secretKeys) && server.secretKeys.length && secrets.isReady?.() !== false) {
+        try {
+          secretEnv = secrets.resolveEnv(server.secretKeys);
+        } catch {
+          // Skip unresolvable secret keys rather than leaking or crashing.
+        }
+      }
+      const rawType = server.type ?? (server.url ? "http" : "stdio");
+      if (rawType === "stdio") {
+        if (!server.command) continue;
+        out.push({
+          name,
+          transport: "stdio",
+          command: server.command,
+          args: Array.isArray(server.args) ? server.args : [],
+          env: { ...secretEnv, ...(server.env ?? {}) },
+        });
+      } else if (rawType === "http" || rawType === "streamable-http") {
+        if (!server.url) continue;
+        out.push({
+          name,
+          transport: "http",
+          url: server.url,
+          headers: { ...(server.headers ?? {}) },
+        });
+      } else if (rawType === "sse") {
+        if (!server.url) continue;
+        out.push({
+          name,
+          transport: "sse",
+          url: server.url,
+          headers: { ...(server.headers ?? {}) },
+        });
+      }
+    }
+    return out;
+  }
+
   const hookRunner = new HookRunner({store,getSystemSettings:()=>settings.getSystem(),defaultCwd:options.cwd,getRedactionValues,
     getPrivateEnvKeys:() => settings.collectPrivateEnvKeys()});
   const kernel: VidecyKernel = new VidecyKernel({hookRunner,
@@ -226,18 +350,18 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (closing || !eventStreams.size || signal.aborted) return false;
       const id = crypto.randomUUID();
       return new Promise<boolean>(resolve => {
-        const deny = () => finish(false);
+        const deny = () => finish({ approved: false, cancelled: true });
         const timer = setTimeout(deny, 120_000);
-        function finish(approved: boolean) {
+        function finish(result: ApprovalSettlement) {
           if (!pendingApprovals.delete(id)) return;
           clearTimeout(timer);
           signal.removeEventListener("abort", deny);
-          kernel.emitEvent("tool:approval_resolved", { id, sessionId, approved });
-          resolve(approved);
+          kernel.emitEvent("tool:approval_resolved", { id, sessionId, approved: result.approved, decision: result.decision });
+          resolve(result.approved);
         }
         pendingApprovals.set(id, finish);
         signal.addEventListener("abort", deny, { once:true });
-        kernel.emitEvent("tool:approval_requested", { id, sessionId, toolName, inputSummary });
+        kernel.emitEvent("tool:approval_requested", { id, sessionId, toolName, inputSummary, kind: "tool" });
       });
     },
   });
@@ -523,6 +647,15 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
   });
   const guardedFetch=createGuardedFetch({settings:()=>settings.getNetwork(),secrets,dataDir});
   const builtin=createBuiltinBackendsPlugin({settings,guardedFetch,
+    dataDir,
+    acpSessionState: {
+      get: (sessionId, backendId, cwd) => store.getAcpSessionId(sessionId, backendId, cwd),
+      set: (sessionId, backendId, cwd, agentSessionId) => store.setAcpSessionId(sessionId, backendId, cwd, agentSessionId),
+      clear: (sessionId, backendId, cwd) => { store.deleteAcpSessionId(sessionId, backendId, cwd); },
+    },
+    requestAcpPermission,
+    isWorkspaceUntrusted: (cwd) => store.findProjectByPath(cwd)?.trusted === false,
+    resolveMcpServers: resolveAcpMcpServers,
     selectTools:(req,prompt,signal)=>{
       const model=settings.getModels().toolModel;
       if(!model)return Promise.resolve(undefined);
@@ -1267,13 +1400,125 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     if (method === "POST" && approval) {
       const body = await readObjectBody(req);
       if (closing) return unavailable();
-      if (!body || Object.keys(body).length !== 1 || typeof body.approved !== "boolean")
+      const allowedKeys = new Set(["approved", "optionId", "decision", "cancelled"]);
+      const validDecision =
+        body?.decision === undefined ||
+        (typeof body.decision === "string" &&
+          ["allow_once", "allow_always", "reject_once", "reject_always", "cancelled"].includes(body.decision));
+      const validOptionId = body?.optionId === undefined || (typeof body.optionId === "string" && body.optionId.length <= 200);
+      const validCancelled = body?.cancelled === undefined || typeof body.cancelled === "boolean";
+      if (
+        !body ||
+        typeof body.approved !== "boolean" ||
+        Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+        !validDecision ||
+        !validOptionId ||
+        !validCancelled
+      )
         return json({error:"无效的审批结果"},400);
       const id = approval[1];
       const finish = pendingApprovals.get(id);
       if (!finish) return json({error:"审批已结束或不存在"},404);
-      finish(body.approved);
-      return json({ok:true,id,approved:body.approved});
+      finish({
+        approved: body.approved,
+        optionId: body.optionId as string | undefined,
+        decision: body.decision as string | undefined,
+        cancelled: body.cancelled as boolean | undefined,
+      });
+      return json({
+        ok: true,
+        id,
+        approved: body.approved,
+        ...(body.optionId ? { optionId: body.optionId } : {}),
+        ...(body.decision ? { decision: body.decision } : {}),
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/acp/registry") {
+      if (closing) return unavailable();
+      const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+      const configuredIds = new Set(settings.acpConfigs().map((p) => p.id));
+      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(15000)]);
+      const registry = await trackTask(
+        loadAcpRegistry({
+          dataDir,
+          refresh,
+          allowNetwork: refresh || Boolean(options.acpRegistryUrl),
+          registryUrl: options.acpRegistryUrl,
+          guardedFetch,
+          signal,
+          configuredProviderIds: configuredIds,
+        }),
+      );
+      return json(publicData(registry));
+    }
+
+    const registryInstall = pathname.match(/^\/api\/acp\/registry\/([^/]+)\/install$/);
+    if (method === "POST" && registryInstall) {
+      if (closing) return unavailable();
+      const body = await readObjectBody(req);
+      if (!body) return json({ error: "无效请求" }, 400);
+      const decodedAgentId = decodeSessionId(registryInstall[1]);
+      if (!decodedAgentId) return json({ error: "无效的 Agent ID" }, 400);
+      const agentId = decodedAgentId.toLowerCase();
+      const configuredIds = new Set(settings.acpConfigs().map((p) => p.id));
+      const registry = await loadAcpRegistry({
+        dataDir,
+        refresh: false,
+        allowNetwork: false,
+        registryUrl: options.acpRegistryUrl,
+        configuredProviderIds: configuredIds,
+        includeBuiltins: true,
+      });
+      const entry = registry.agents.find((a) => a.id === agentId);
+      if (!entry) return json({ error: `未在官方 ACP Registry 中找到 "${agentId}"` }, 404);
+      const { providerId, patch } = toAcpProviderPatchFromRegistry(entry.agent);
+      const platform = getAcpBinaryPlatform();
+      const wantsBinary =
+        Boolean(platform && entry.agent.distribution.binary?.[platform]) &&
+        (body.mode === "binary" || (!entry.localDetected && entry.preferredDistribution === "binary"));
+      let binaryStatus = entry.binaryStatus;
+      if (wantsBinary && entry.agent.distribution.binary) {
+        try {
+          const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(90_000)]);
+          await trackTask(
+            installManagedBinary({
+              agentId: entry.agent.id,
+              version: entry.agent.version,
+              binaryDistribution: entry.agent.distribution.binary,
+              baseDir: getAcpBinBaseDir(dataDir),
+              guardedFetch,
+              signal,
+            }),
+          );
+          binaryStatus = getManagedBinaryStatus({
+            agentId: entry.agent.id,
+            version: entry.agent.version,
+            binaryDistribution: entry.agent.distribution.binary,
+            baseDir: getAcpBinBaseDir(dataDir),
+            platform,
+          });
+        } catch (error) {
+          const msg = redactText(toSafeError(error).message, getRedactionValues());
+          return json({ error: `下载托管二进制失败: ${msg}` }, 502);
+        }
+      }
+      const exists = settings.acpConfigs().some((p) => p.id === providerId);
+      settings.changeProvider(providerId, patch, exists ? "update" : "create");
+      builtin.syncProviders(providerId);
+      kernel.emitEvent("settings:updated", { namespaces: ["providers"], updatedAt: Date.now() });
+      const providers = settings.listProviders();
+      const acpProviders = settings.listAcpProviders();
+      const provider = acpProviders.find((p) => p.id === providerId);
+      return json({ ok: true, provider, binaryStatus, providers, acpProviders }, exists ? 200 : 201);
+    }
+
+    if (method === "POST" && pathname === "/api/acp/cache/clear") {
+      if (closing) return unavailable();
+      const body = await readObjectBody(req);
+      if (!body || Object.keys(body).length) return json({ error: "无效请求" }, 400);
+      const cleared = clearAcpCache(dataDir);
+      return json({ ok: true, ...cleared });
     }
 
     const probe = pathname.match(/^\/api\/settings\/providers\/([^/]+)\/(test|models\/fetch)$/);
@@ -1289,16 +1534,22 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (acp && !test) return json({ error: "ACP 不支持拉取模型" }, 400);
       const start = Date.now(),
         values = new Set(getRedactionValues());
-      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(acp ? 25000 : 15000)]);
+      const acpLaunch = acp ? resolveAcpLaunch(acp, { dataDir }) : null;
+      const acpTimeoutMs = acp
+        ? acpLaunch?.isColdFallback || (!acpLaunch && acp.binaryDistribution)
+          ? 90000
+          : 25000
+        : 15000;
+      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(acpTimeoutMs)]);
       try {
         if (acp) {
           const safe = (v?: string | null) =>
             typeof v === "string" ? redactText(v, [...values, ...getRedactionValues()]) : v;
-          if (!acp.resolvedCommand) {
+          if (!acpLaunch && !acp.binaryDistribution) {
             const detail =
               acp.companionDetected && acp.companionCommand
-                ? `已检测到本机 \`${acp.companionCommand}\`，但未找到 ACP 适配器 \`${acp.command}\`。`
-                : `未在本机 PATH 或常见安装目录中找到 \`${acp.command}\`。`;
+                ? `已检测到本机 \`${acp.companionCommand}\`，但未找到 ACP 适配器 \`${acp.command}\`（且无法通过 npx/bunx 启动）。`
+                : `未在本机 PATH 或常见安装目录中找到 \`${acp.command}\`，且未检测到可用的 npx/bunx 兜底。`;
             const hint = acp.installHint ? `请在终端执行: ${acp.installHint}` : "请先安装或在高级设置中指定命令路径。";
             return json({
               ok: false,
@@ -1306,6 +1557,8 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
               authenticated: false,
               latencyMs: Date.now() - start,
               resolvedCommand: null,
+              launchMode: null,
+              launchSource: null,
               companionDetected: acp.companionDetected,
               installHint: acp.installHint,
               loginCommand: acp.loginCommand,
@@ -1316,8 +1569,21 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           const backend = createAcpBackend({
             ...acp,
             enabled: true,
-            handshakeTimeoutMs: 25000,
+            dataDir,
+            handshakeTimeoutMs: acpTimeoutMs,
             resolveEnv: () => settings.acpEnv(acp),
+            ensureManagedBinary: acp.binaryDistribution
+              ? async () => {
+                  await installManagedBinary({
+                    agentId: acp.registryId ?? acp.id,
+                    version: acp.registryVersion,
+                    binaryDistribution: acp.binaryDistribution!,
+                    baseDir: getAcpBinBaseDir(dataDir),
+                    guardedFetch,
+                    signal,
+                  });
+                }
+              : undefined,
             probe: (info) => (probeInfo = info),
           });
           const handshake = backend.run(
@@ -1338,17 +1604,24 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           for (const value of getRedactionValues()) values.add(value);
           const models = (probeInfo?.models ?? []).map((m) => safe(m) as string);
           if (models.length) builtin.setAcpModels(acp.id, models);
+          const finalLaunchMode = probeInfo?.launchMode ?? acpLaunch?.launcher ?? null;
+          const finalLaunchSource = safe(probeInfo?.launchSource ?? acpLaunch?.source ?? null);
+          const finalResolved =
+            finalLaunchMode === "local" || finalLaunchMode === "managed-binary" ? finalLaunchSource : null;
           if (probeInfo && !probeInfo.authenticated) {
             const loginGuide = acp.loginCommand
-              ? `本机 CLI 已安装但尚未登录，请在终端执行: ${acp.loginCommand}`
-              : `本机 CLI 尚未完成登录认证（${probeInfo.authError ?? "Authentication required"}）`;
+              ? `ACP 运行时已就绪但尚未登录，请在终端执行: ${acp.loginCommand}`
+              : `ACP 运行时尚未完成登录认证（${probeInfo.authError ?? "Authentication required"}）`;
             return json({
               ok: false,
               installed: true,
               authenticated: false,
               latencyMs: Date.now() - start,
               protocolVersion: probeInfo.protocolVersion,
-              resolvedCommand: safe(acp.resolvedCommand),
+              resolvedCommand: finalResolved,
+              launchMode: finalLaunchMode,
+              launchSource: finalLaunchSource,
+              diagnostics: probeInfo.diagnostics,
               agentName: safe(probeInfo.agentName),
               agentVersion: safe(probeInfo.agentVersion),
               loginCommand: acp.loginCommand,
@@ -1362,7 +1635,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
             authenticated: true,
             latencyMs: Date.now() - start,
             protocolVersion: probeInfo?.protocolVersion,
-            resolvedCommand: safe(acp.resolvedCommand),
+            resolvedCommand: finalResolved,
+            launchMode: finalLaunchMode,
+            launchSource: finalLaunchSource,
+            diagnostics: probeInfo?.diagnostics,
             agentName: safe(probeInfo?.agentName),
             agentVersion: safe(probeInfo?.agentVersion),
             accountLabel: safe(probeInfo?.accountLabel),
@@ -2697,7 +2973,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           };
           cleanup = () => {
             streams.delete(close);
-            if (!eventStreams.size) for (const finish of pendingApprovals.values()) finish(false);
+            if (!eventStreams.size) for (const finish of pendingApprovals.values()) finish({ approved: false, cancelled: true });
             req.signal.removeEventListener("abort", close);
             clearInterval(heartbeat);
             for (const off of offs) off();
@@ -2814,7 +3090,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       const idleClosed = builtin.closePool();
       shutdown.abort();
       const mcpClosed = kernel.getService<import("../../plugins/mcp-client").McpService>("mcp")?.close?.();
-      for (const finish of pendingApprovals.values()) finish(false);
+      for (const finish of pendingApprovals.values()) finish({ approved: false, cancelled: true });
       const draining = [];
       for (const [task, { abort, shutdownMs }] of sideChatTasks) {
         abort.abort();

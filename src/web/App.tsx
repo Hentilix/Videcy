@@ -3142,14 +3142,37 @@ function Workbench() {
                 </div>
               )}
               {interim && <div className="voice-interim" aria-live="polite">{interim}</div>}
-              {approvals.filter(a=>a.sessionId===activeSessionId || a.sessionId==="sidechat:"+activeSessionId).map(a=>
+              {approvals.filter(a=>a.sessionId===activeSessionId || a.sessionId==="sidechat:"+activeSessionId).map(a=>{
+                const acpOptions = a.kind === "acp" && a.options?.length ? a.options : null;
+                const allowOnce = acpOptions?.find(o=>o.kind==="allow_once");
+                const allowAlways = acpOptions?.find(o=>o.kind==="allow_always");
+                const rejectOpt = acpOptions?.find(o=>o.kind==="reject_once") ?? acpOptions?.find(o=>o.kind==="reject_always");
+                return (
                 <div data-tool-approval={a.id} key={a.id}>
                   <span><strong>{a.toolName}</strong> {a.inputSummary}</span>
-                  {[true,false].map(approved=><button key={String(approved)} className="btn"
+                  {acpOptions ? (
+                    <>
+                      {allowOnce && <button className="btn" data-action="approve-tool" onClick={()=>void api("/api/approvals/"+a.id,{
+                        method:"POST",headers:{"Content-Type":"application/json"},
+                        body:JSON.stringify({approved:true,optionId:allowOnce.optionId,decision:"allow_once"}),
+                      }).catch(reportError)}>{allowOnce.name || "允许一次"}</button>}
+                      {allowAlways && <button className="btn" data-action="approve-tool-always" onClick={()=>void api("/api/approvals/"+a.id,{
+                        method:"POST",headers:{"Content-Type":"application/json"},
+                        body:JSON.stringify({approved:true,optionId:allowAlways.optionId,decision:"allow_always"}),
+                      }).catch(reportError)}>{allowAlways.name || "本会话始终允许"}</button>}
+                      <button className="btn" data-action="reject-tool" onClick={()=>void api("/api/approvals/"+a.id,{
+                        method:"POST",headers:{"Content-Type":"application/json"},
+                        body:JSON.stringify(rejectOpt
+                          ? {approved:false,optionId:rejectOpt.optionId,decision:rejectOpt.kind}
+                          : {approved:false,cancelled:true}),
+                      }).catch(reportError)}>{rejectOpt?.name || "拒绝"}</button>
+                    </>
+                  ) : [true,false].map(approved=><button key={String(approved)} className="btn"
                     data-action={approved?"approve-tool":"reject-tool"} onClick={()=>void api("/api/approvals/"+a.id,{
                       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approved}),
                     }).catch(reportError)}>{approved?"批准":"拒绝"}</button>)}
-                </div>)}
+                </div>);
+              })}
               {activeSessionId&&selection&&!!settings?.chat.selectionActions?.length&&<div className="selection-action-bar">{settings.chat.selectionActions.map(action=><button key={action.id} className="btn" onMouseDown={e=>e.preventDefault()} onClick={()=>{
                 updateDraft(activeSessionId,selectionPrompt(action.prompt,selection,settings.general.translateTargetLanguage,lang));setSelection("");composerRef.current?.focus()
               }}>{action.label}</button>)}</div>}

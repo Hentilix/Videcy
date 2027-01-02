@@ -862,8 +862,15 @@ export interface KernelEventMap {
   "agent:report":{sessionId:string};
   "agent:approval_updated":{id:string;status:"pending"|"approved"|"rejected"};
   "settings:updated": { namespaces: string[]; updatedAt: number };
-  "tool:approval_requested": { id: string; sessionId: string; toolName: string; inputSummary: string };
-  "tool:approval_resolved": { id: string; sessionId: string; approved: boolean };
+  "tool:approval_requested": {
+    id: string;
+    sessionId: string;
+    toolName: string;
+    inputSummary: string;
+    kind?: "tool" | "acp";
+    options?: AcpPermissionOption[];
+  };
+  "tool:approval_resolved": { id: string; sessionId: string; approved: boolean; decision?: string };
   "plugin:loaded": { name: string; filePath?: string };
   "plugin:disabled": { name: string; filePath?: string };
   "plugin:unloaded": { name: string };
@@ -1544,6 +1551,32 @@ export interface ProviderStatusView extends ProviderDescriptor {
   updatedAt?: number;
 }
 
+export type AcpLaunchMode = "local" | "npx" | "bunx" | "managed-binary";
+export type AcpPermissionPolicy = "ask" | "allow_all" | "deny_all";
+export type AcpPermissionOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
+export interface AcpPermissionOption {
+  optionId: string;
+  name?: string;
+  kind: AcpPermissionOptionKind | string;
+}
+
+export type AcpBinaryPlatform =
+  | "darwin-aarch64"
+  | "darwin-x64"
+  | "linux-aarch64"
+  | "linux-x64"
+  | "windows-x64"
+  | "windows-aarch64";
+
+export interface AcpBinaryTarget {
+  archive: string;
+  cmd: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export type AcpBinaryDistribution = Partial<Record<AcpBinaryPlatform, AcpBinaryTarget>>;
+
 export interface AcpProviderDescriptor {
   id: string;
   name: string;
@@ -1554,6 +1587,13 @@ export interface AcpProviderDescriptor {
   companionCommand?: string;
   installHint?: string;
   loginCommand?: string;
+  npxPackage?: string;
+  npxArgs?: string[];
+  binaryDistribution?: AcpBinaryDistribution;
+  deprecatedPackages?: string[];
+  registryId?: string;
+  registryVersion?: string;
+  icon?: string;
 }
 
 export interface AcpProviderConfigPatch {
@@ -1567,6 +1607,13 @@ export interface AcpProviderConfigPatch {
   defaultModel?: string | null;
   linkedProviderId?: string | null;
   modelMapping?: Record<string, string | null> | null;
+  permissionPolicy?: AcpPermissionPolicy | null;
+  npxPackage?: string | null;
+  npxArgs?: string[] | null;
+  binaryDistribution?: AcpBinaryDistribution | null;
+  registryId?: string | null;
+  registryVersion?: string | null;
+  icon?: string | null;
 }
 
 export interface AcpProviderStatusView {
@@ -1582,14 +1629,24 @@ export interface AcpProviderStatusView {
   defaultModel?: string;
   linkedProviderId?: string;
   modelMapping: Record<string, string>;
+  permissionPolicy: AcpPermissionPolicy;
   available: boolean;
   resolvedCommand?: string | null;
+  launchMode?: AcpLaunchMode | null;
+  launchSource?: string | null;
   defaultCommand?: string;
   defaultArgs?: string[];
   companionCommand?: string;
   companionDetected?: boolean;
   installHint?: string;
   loginCommand?: string;
+  npxPackage?: string;
+  npxArgs?: string[];
+  binaryDistribution?: AcpBinaryDistribution;
+  deprecatedPackages?: string[];
+  registryId?: string;
+  registryVersion?: string;
+  icon?: string;
   updatedAt?: number;
 }
 

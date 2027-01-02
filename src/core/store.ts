@@ -365,6 +365,15 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
         value_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS acp_sessions (
+        session_id TEXT NOT NULL,
+        backend_id TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        agent_session_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, backend_id, cwd)
+      );
     `);
     if(!this.db.query<{name:string},[]>("PRAGMA table_info(hooks)").all().some(c=>c.name==="matcher"))
       this.db.run("ALTER TABLE hooks ADD COLUMN matcher TEXT");
@@ -1508,6 +1517,7 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
   }
 
   deleteSession(id: string): boolean {
+    this.db.query(`DELETE FROM acp_sessions WHERE session_id = ?`).run(id);
     const res = this.db.query(`DELETE FROM sessions WHERE id = ?`).run(id);
     return res.changes > 0;
   }
@@ -1752,6 +1762,33 @@ CREATE INDEX IF NOT EXISTS idx_command_savings_created ON command_savings(create
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
       .run(key, JSON.stringify(value), Date.now());
+  }
+
+  getAcpSessionId(sessionId: string, backendId: string, cwd: string): string | null {
+    const row = this.db
+      .query<{ agent_session_id: string }, [string, string, string]>(
+        `SELECT agent_session_id FROM acp_sessions WHERE session_id = ? AND backend_id = ? AND cwd = ?`,
+      )
+      .get(sessionId, backendId, cwd);
+    return row?.agent_session_id ?? null;
+  }
+
+  setAcpSessionId(sessionId: string, backendId: string, cwd: string, agentSessionId: string): void {
+    this.db
+      .query(
+        `INSERT INTO acp_sessions (session_id, backend_id, cwd, agent_session_id, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, backend_id, cwd) DO UPDATE SET agent_session_id = excluded.agent_session_id, updated_at = excluded.updated_at`,
+      )
+      .run(sessionId, backendId, cwd, agentSessionId, Date.now());
+  }
+
+  deleteAcpSessionId(sessionId: string, backendId: string, cwd: string): boolean {
+    return (
+      this.db
+        .query(`DELETE FROM acp_sessions WHERE session_id = ? AND backend_id = ? AND cwd = ?`)
+        .run(sessionId, backendId, cwd).changes > 0
+    );
   }
 
   close(): void {

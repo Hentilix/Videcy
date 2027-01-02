@@ -11,7 +11,14 @@ import { resolveExecutable } from "./process";
 import { publicBackendId, sensitiveBackendId, snapshotToolInput, redactText, secretAtModelSeparator } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
-  AcpProviderConfigPatch,AcpProviderDescriptor,AcpProviderStatusView,CloudflareGatewayConfig,
+  AcpBinaryDistribution,
+  AcpBinaryPlatform,
+  AcpLaunchMode,
+  AcpPermissionPolicy,
+  AcpProviderConfigPatch,
+  AcpProviderDescriptor,
+  AcpProviderStatusView,
+  CloudflareGatewayConfig,
   AgentsSettings,
   ChatSettings,
   GeneralSettings,
@@ -106,23 +113,82 @@ export const BUILTIN_ACP_PROVIDERS: AcpProviderDescriptor[] = [
   {
     id: "acp:dsh",
     name: "DSH ACP",
-    description: "通过本机 dsh --profile acp 接入 DSH。",
+    description: "通过本机 dsh 或按需 npx 运行 @deepseek-ai/dsh 接入 DeepSeek Harness。",
     defaultCommand: "dsh",
     defaultArgs: ["--profile", "acp"],
-    installHint: "安装 dsh 并确保其位于 PATH 中",
+    npxPackage: "@deepseek-ai/dsh@latest",
+    npxArgs: ["--profile", "acp"],
+    installHint: "npm install -g @deepseek-ai/dsh",
     loginCommand: "dsh login",
   },
   {
     id: "acp:codex",
     name: "Codex ACP",
-    description: "通过本机 codex-acp 直连 Codex 订阅，自动探测本地 CLI 与登录态。",
+    description: "通过本机 codex-acp 或按需 npx 零预装直连 Codex 订阅。",
     defaultCommand: "codex-acp",
     defaultArgs: [],
     companionCommand: "codex",
+    npxPackage: "@agentclientprotocol/codex-acp@latest",
+    deprecatedPackages: ["@zed-industries/codex-acp"],
     installHint: "npm install -g @agentclientprotocol/codex-acp",
     loginCommand: "codex login",
   },
+  {
+    id: "acp:claude",
+    name: "Claude Code ACP",
+    description: "通过本机 claude-code-acp 或按需 npx 运行 acp-extension-claude 接入 Claude Code。",
+    defaultCommand: "claude-code-acp",
+    defaultArgs: [],
+    companionCommand: "claude",
+    npxPackage: "acp-extension-claude",
+    installHint: "npm install -g acp-extension-claude",
+    loginCommand: "claude login",
+  },
+  {
+    id: "acp:gemini",
+    name: "Gemini CLI ACP",
+    description: "通过本机 gemini --experimental-acp 或按需 npx 运行 @google/gemini-cli 接入 Gemini。",
+    defaultCommand: "gemini",
+    defaultArgs: ["--experimental-acp"],
+    npxPackage: "@google/gemini-cli",
+    npxArgs: ["--experimental-acp"],
+    installHint: "npm install -g @google/gemini-cli",
+    loginCommand: "gemini",
+  },
 ];
+const ACP_BINARY_PLATFORMS = new Set<AcpBinaryPlatform>([
+  "darwin-aarch64",
+  "darwin-x64",
+  "linux-aarch64",
+  "linux-x64",
+  "windows-x64",
+  "windows-aarch64",
+]);
+function validateBinaryDistribution(value: unknown): asserts value is AcpBinaryDistribution {
+  requireValid(isRecord(value));
+  safeObject(value);
+  const entries = Object.entries(value);
+  requireValid(entries.length > 0 && entries.length <= 12);
+  for (const [platform, target] of entries) {
+    requireValid(ACP_BINARY_PLATFORMS.has(platform as AcpBinaryPlatform) && isRecord(target));
+    checkFields(target, ["archive", "cmd", "args", "env"]);
+    field(target.archive, 2048);
+    const parsed = URL.parse(target.archive);
+    requireValid(parsed && parsed.protocol === "https:" && !parsed.username && !parsed.password);
+    field(target.cmd, 256);
+    if (target.args !== undefined) {
+      requireValid(Array.isArray(target.args) && target.args.every((v) => typeof v === "string" && !v.includes("\0")));
+    }
+    if (target.env !== undefined) {
+      requireValid(isRecord(target.env));
+      safeObject(target.env);
+      for (const [k, v] of Object.entries(target.env)) {
+        requireValid(validKey(k) && !k.startsWith("VIDECY_"));
+        field(v, 4096);
+      }
+    }
+  }
+}
 type AcpRecord = Partial<Omit<AcpProviderStatusView, "available" | "builtin" | "id">> & { custom?: boolean };
 export const SENSITIVE_PROVIDER_HEADER = /auth|key|token|secret|cookie|bearer|pass|credential|sig/i;
 function requireValid(ok: unknown): asserts ok {
@@ -213,11 +279,23 @@ function mergeFields(current: ProviderRecord | AcpRecord, patch: ProviderConfigP
       continue;
     }
     if (
-      ["name", "description", "icon", "defaultModel", "apiKey", "command", "baseUrl", "linkedProviderId"].includes(key)
+      [
+        "name",
+        "description",
+        "icon",
+        "defaultModel",
+        "apiKey",
+        "command",
+        "baseUrl",
+        "linkedProviderId",
+        "npxPackage",
+        "registryId",
+        "registryVersion",
+      ].includes(key)
     ) {
       field(
         v,
-        ({ name: 80, description: 240, icon: 8, defaultModel: 160, apiKey: 512 } as Record<string, number>)[key] ??
+        ({ name: 80, description: 240, icon: 256, defaultModel: 160, apiKey: 512, npxPackage: 256, registryId: 120, registryVersion: 64 } as Record<string, number>)[key] ??
           2048,
       );
       next[key] = v.trim();
@@ -286,15 +364,30 @@ function acpPatch(current: AcpRecord, patch: AcpProviderConfigPatch) {
     "defaultModel",
     "linkedProviderId",
     "modelMapping",
+    "permissionPolicy",
+    "npxPackage",
+    "npxArgs",
+    "binaryDistribution",
+    "registryId",
+    "registryVersion",
+    "icon",
   ]);
   const next = mergeFields(current, patch) as AcpRecord;
   if (next.args !== undefined)
     requireValid(Array.isArray(next.args) && next.args.every((v) => typeof v === "string" && !v.includes("\0")));
+  if (next.npxArgs !== undefined)
+    requireValid(Array.isArray(next.npxArgs) && next.npxArgs.every((v) => typeof v === "string" && !v.includes("\0")));
   if (next.secretKeys !== undefined)
     requireValid(
       Array.isArray(next.secretKeys) && next.secretKeys.every((k) => validKey(k) && !k.startsWith("VIDECY_")),
     );
   if (next.linkedProviderId) requireValid(/^api:[a-z0-9][a-z0-9_-]{0,47}$/.test(next.linkedProviderId));
+  if (next.permissionPolicy !== undefined) {
+    requireValid(["ask", "allow_all", "deny_all"].includes(next.permissionPolicy));
+  }
+  if (next.binaryDistribution !== undefined) {
+    validateBinaryDistribution(next.binaryDistribution);
+  }
   return next;
 }
 // User-defined map keys are free text. Protocol field names and typed counters are not.
@@ -362,6 +455,35 @@ export class SettingsManager {
   }
 
   private crypto: SecretCrypto;
+  private acpLaunchResolver?: (spec: {
+    id: string;
+    command: string;
+    args: string[];
+    defaultCommand?: string;
+    npxPackage?: string;
+    npxArgs?: string[];
+    binaryDistribution?: AcpBinaryDistribution;
+    deprecatedPackages?: string[];
+    registryId?: string;
+    registryVersion?: string;
+  }) => { launcher: AcpLaunchMode; source: string; command: string } | null;
+
+  setAcpLaunchResolver(
+    resolver: (spec: {
+      id: string;
+      command: string;
+      args: string[];
+      defaultCommand?: string;
+      npxPackage?: string;
+      npxArgs?: string[];
+      binaryDistribution?: AcpBinaryDistribution;
+      deprecatedPackages?: string[];
+      registryId?: string;
+      registryVersion?: string;
+    }) => { launcher: AcpLaunchMode; source: string; command: string } | null,
+  ) {
+    this.acpLaunchResolver = resolver;
+  }
 
   // Only detached SQLite JSON or a fresh clone is transformed here.
   private mapCredentials(ns: string, rows: unknown, map: (value: string, scope: string) => string | null) {
@@ -1167,32 +1289,77 @@ export class SettingsManager {
     ];
     return items.map((p) => {
       const row = records[p.id] ?? {};
-      const command = row.command ?? p.defaultCommand,
-        enabled = row.enabled ?? true,
-        resolvedCommand = resolveExecutable(command),
-        companionDetected = p.companionCommand ? resolveExecutable(p.companionCommand) !== null : undefined;
+      const command = row.command ?? p.defaultCommand;
+      const args = row.args ?? p.defaultArgs;
+      const enabled = row.enabled ?? true;
+      const npxPackage = row.npxPackage ?? p.npxPackage;
+      const npxArgs = row.npxArgs ?? p.npxArgs;
+      const binaryDistribution = row.binaryDistribution ?? p.binaryDistribution;
+      const registryId = row.registryId ?? p.registryId;
+      const registryVersion = row.registryVersion ?? p.registryVersion;
+      const launch = this.acpLaunchResolver
+        ? this.acpLaunchResolver({
+            id: p.id,
+            command,
+            args,
+            defaultCommand: p.defaultCommand,
+            npxPackage,
+            npxArgs,
+            binaryDistribution,
+            deprecatedPackages: p.deprecatedPackages,
+            registryId,
+            registryVersion,
+          })
+        : null;
+      const localResolved = command ? resolveExecutable(command) : null;
+      const fallbackLaunch =
+        launch ??
+        (localResolved
+          ? { launcher: "local" as AcpLaunchMode, source: localResolved, command: localResolved }
+          : npxPackage && (!row.command || row.command === p.defaultCommand)
+            ? resolveExecutable("npx")
+              ? { launcher: "npx" as AcpLaunchMode, source: npxPackage, command: resolveExecutable("npx")! }
+              : resolveExecutable("bunx")
+                ? { launcher: "bunx" as AcpLaunchMode, source: npxPackage, command: resolveExecutable("bunx")! }
+                : null
+            : null);
+      const resolvedCommand =
+        fallbackLaunch?.launcher === "local" || fallbackLaunch?.launcher === "managed-binary"
+          ? fallbackLaunch.source
+          : null;
+      const companionDetected = p.companionCommand ? resolveExecutable(p.companionCommand) !== null : undefined;
       return {
         id: p.id,
         name: row.name ?? p.name,
         description: row.description ?? p.description,
         builtin: !row.custom,
         command,
-        args: row.args ?? p.defaultArgs,
+        args,
         env: row.env ?? {},
         secretKeys: row.secretKeys ?? [],
         modelMapping: row.modelMapping ?? {},
+        permissionPolicy: (row.permissionPolicy ?? "ask") as AcpPermissionPolicy,
         enabled,
         linkedProviderId: row.linkedProviderId,
         defaultModel: row.defaultModel ?? p.defaultModel,
         updatedAt: row.updatedAt,
-        available: enabled && resolvedCommand !== null,
+        available: enabled && fallbackLaunch !== null,
         resolvedCommand,
+        launchMode: fallbackLaunch?.launcher ?? null,
+        launchSource: fallbackLaunch?.source ?? null,
         defaultCommand: p.defaultCommand,
         defaultArgs: p.defaultArgs,
         companionCommand: p.companionCommand,
         companionDetected,
         installHint: p.installHint,
         loginCommand: p.loginCommand,
+        npxPackage,
+        npxArgs,
+        binaryDistribution,
+        deprecatedPackages: p.deprecatedPackages,
+        registryId,
+        registryVersion,
+        icon: row.icon ?? p.icon,
       };
     });
   }
@@ -1259,7 +1426,7 @@ export class SettingsManager {
         const next = acpPatch(current as AcpRecord, patch);
         if ("linkedProviderId" in patch && next.linkedProviderId && sensitiveBackendId(next.linkedProviderId, this.collectRedactionValues()))
           throw new SettingsError("关联后端标识符含有密钥");
-        requireValid(builtin || next.command);
+        requireValid(builtin || next.command || next.npxPackage || next.binaryDistribution);
         records[id] = next;
       } else {
         const next = providerPatch(current as ProviderRecord, patch);
