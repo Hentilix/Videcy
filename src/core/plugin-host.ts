@@ -1271,6 +1271,7 @@ export class PluginHost {
       const runtimeCmd = resolveScriptRuntime(manifest.entry, manifest.runtime);
       if (runtimeCmd.length && !Bun.which(runtimeCmd[0])) {
         throw new Error(`Runtime "${runtimeCmd[0]}" not found in PATH`);
+      }
       return { plugin: buildScriptPlugin(slug, pluginDir, entryPath, manifest, runtimeCmd), manifest };
     });
   }
