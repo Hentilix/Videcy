@@ -68,19 +68,19 @@ export function ProvidersSection({
                 <span>
                   {"icon" in p && p.icon} {p.name}
                   <small>
-                    <code>{p.id}</code> · {"format" in p ? p.format.toUpperCase() : <code>{p.command}</code>}
+                    <code>{p.id}</code> · {"format" in p ? p.format.toUpperCase() : <code>{p.resolvedCommand || p.command}</code>}
                   </small>
                 </span>
                 <span className="settings-row-meta">
                   {!p.enabled
                     ? "已停用"
-                    : (
-                          "format" in p
-                            ? p.apiKeyConfigured || !p.requireApiKey || Object.keys(p.modelApiKeyMasks ?? {}).length
-                            : p.available
-                        )
-                      ? "可用"
-                      : "待配置"}
+                    : "format" in p
+                      ? p.apiKeyConfigured || !p.requireApiKey || Object.keys(p.modelApiKeyMasks ?? {}).length
+                        ? "可用"
+                        : "待配置"
+                      : p.available
+                        ? "已就绪"
+                        : "未安装"}
                   <Icon name="forward" />
                 </span>
               </button>

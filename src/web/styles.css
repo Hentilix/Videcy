@@ -2697,6 +2697,13 @@ input[type="file"]:enabled::file-selector-button:hover {
 }
 .settings-body button.provider-row { width:100%; text-align:left; }
 .settings-body .provider-row > span:first-child { min-width:0; }
+.settings-body .provider-row > small { flex:none; }
+.acp-detect-box { display:grid; gap:8px; padding:12px 14px; background:var(--surface-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); font-size:var(--text-sm); }
+.acp-detect-row { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.acp-detect-row > span:first-child { color:var(--muted); flex:none; }
+.acp-detect-row > span:last-child { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:6px; min-width:0; }
+.acp-detect-box code { padding:2px 6px; border-radius:4px; background:var(--bg); border:1px solid var(--border); font-size:var(--text-xs); overflow-wrap:anywhere; }
+.acp-guide-line { padding-top:8px; border-top:1px solid var(--border); color:var(--text-secondary); display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
 .settings-body .settings-row > input { flex:1 1 140px; }
 .usage-panel,.settings-body input[type=number] { font-variant-numeric:tabular-nums; }
 .usage-panel { overflow-x:auto; }

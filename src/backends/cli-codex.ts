@@ -1,5 +1,5 @@
 import { contextHistory, formatAttachmentsSummary } from "../core/context";
-import { spawnCli } from "../core/process";
+import { buildSpawnCommand, resolveExecutable, spawnCli } from "../core/process";
 import type { AgentBackend, MessageRecord, RunRequest, UnifiedEvent } from "../core/types";
 
 export function formatHandoffPrompt(
@@ -44,23 +44,24 @@ export function createCodexBackend(): AgentBackend {
     kind: "cli",
     description: "Official OpenAI Codex CLI (`codex exec --json`) using your local Codex subscription.",
     available() {
-      return Bun.which("codex") !== null;
+      return resolveExecutable("codex") !== null;
     },
     async run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void> {
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });
-      const bin = Bun.which("codex");
+      const bin = resolveExecutable("codex");
       if (!bin) {
-        throw new Error("`codex` binary not found on PATH.");
+        throw new Error("未找到 `codex` 可执行文件，请先安装 Codex CLI 并确认已在 PATH 或常见安装目录中。");
       }
 
       const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt, req.attachments);
-      const args = [bin, "exec", "--json", "--skip-git-repo-check", "-C", req.cwd];
+      const cliArgs = ["exec", "--json", "--skip-git-repo-check", "-C", req.cwd];
       if (req.model) {
-        args.push("-m", req.model);
+        cliArgs.push("-m", req.model);
       }
-      if (req.sessionId.startsWith("optimize:")) args.push("--sandbox", "read-only");
-      if (req.reasoningEffort) args.push("-c", `model_reasoning_effort="${req.reasoningEffort}"`);
-      args.push(fullPrompt);
+      if (req.sessionId.startsWith("optimize:")) cliArgs.push("--sandbox", "read-only");
+      if (req.reasoningEffort) cliArgs.push("-c", `model_reasoning_effort="${req.reasoningEffort}"`);
+      cliArgs.push(fullPrompt);
+      const args = buildSpawnCommand(bin, cliArgs);
 
       emit({ type: "status", message: "Spawning official Codex CLI..." });
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });

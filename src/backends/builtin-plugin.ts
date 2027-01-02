@@ -36,16 +36,22 @@ export function createBuiltinBackendsPlugin(
     getRedactionValues?: () => readonly string[];
     resolveProviderOverride?: (id: string) => ProviderRuntimeOverride | undefined;
   } = {},
-): VidecyPlugin & { syncProviders: (id?: string) => void; closePool: () => Promise<void> } {
+): VidecyPlugin & { syncProviders: (id?: string) => void; setAcpModels: (id: string, models: string[]) => void; closePool: () => Promise<void> } {
   const { settings } = options;
   let sync: (id?: string) => void;
   const pool = new AcpIdlePool();
+  const discoveredModels = new Map<string, string[]>();
+  const acpBackends = new Map<string, ReturnType<typeof createAcpBackend>>();
   return {
     name: "core:backends",
     description: "Registers official CLI, API, ACP and diagnostic backends.",
     closePool: () => pool.close(),
     syncProviders(id) {
       sync(id);
+    },
+    setAcpModels(id, models) {
+      if (models.length) discoveredModels.set(id, [...models]);
+      acpBackends.get(id)?.setModels(models);
     },
     setup(ctx) {
       ctx.registerBackend(createLocalHarnessBackend());
@@ -93,11 +99,17 @@ export function createBuiltinBackendsPlugin(
           const backend = createAcpBackend({
             ...p,
             pool,
+            models: discoveredModels.get(p.id),
+            onModelsDiscovered: (models) => {
+              if (models.length) discoveredModels.set(p.id, [...models]);
+            },
             resolvePoolPolicy: options.resolveChatSettings,
             resolveEnv: settings && "env" in p ? () => settings.acpEnv(p) : undefined,
           });
+          acpBackends.set(p.id, backend);
           const dispose = ctx.registerBackend(backend);
           remove.set(p.id, () => {
+            acpBackends.delete(p.id);
             backend.dispose();
             dispose();
           });

@@ -6,6 +6,7 @@ import { createAcpBackend } from "../src/backends/acp-backend";
 import { builtinBackendsPlugin } from "../src/backends/builtin-plugin";
 import { buildSessionContext } from "../src/core/context";
 import { VidecyKernel } from "../src/core/kernel";
+import { buildSpawnCommand, resolveExecutable } from "../src/core/process";
 import { createVidecyApp } from "../src/server/app";
 import { SessionStore } from "../src/core/store";
 import type { RunRequest, UnifiedEvent } from "../src/core/types";
@@ -508,3 +509,203 @@ for (const cancelFirst of [false, true]) {
     }
   }, 6000);
 }
+
+test("resolveExecutable and buildSpawnCommand handle Windows npm .cmd shims, PATHEXT priority, and common install dirs", () => {
+  const winFiles = new Set([
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex-acp",
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex-acp.cmd",
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js",
+    "C:\\Program Files\\nodejs\\node.exe",
+    "C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity\\bin\\agy.exe",
+    "C:\\Tools\\custom.cmd",
+  ]);
+  const winEnv = {
+    PATH: "C:\\Program Files\\nodejs",
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    USERPROFILE: "C:\\Users\\dev",
+    APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+    LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+    ComSpec: "C:\\Windows\\System32\\cmd.exe",
+  };
+  const isFile = (p: string) => winFiles.has(p);
+
+  // Must pick codex-acp.cmd over extensionless POSIX shell shim in %APPDATA%\npm even when not in PATH
+  const codexAcp = resolveExecutable("codex-acp", { platform: "win32", env: winEnv, isFile });
+  expect(codexAcp).toBe("C:\\Users\\dev\\AppData\\Roaming\\npm\\codex-acp.cmd");
+
+  // Must discover agy.exe in %LOCALAPPDATA%\Programs\Antigravity\bin even when not in PATH
+  const agyWin = resolveExecutable("agy", { platform: "win32", env: winEnv, isFile });
+  expect(agyWin).toBe("C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity\\bin\\agy.exe");
+
+  // Must unwrap npm .cmd shim directly to node.exe + entry JS without cmd.exe
+  const unwrapped = buildSpawnCommand(codexAcp!, ["--ephemeral"], {
+    platform: "win32",
+    env: winEnv,
+    isFile,
+    readFile: () => '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js" %*\r\n',
+  });
+  expect(unwrapped).toEqual([
+    "C:\\Program Files\\nodejs\\node.exe",
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js",
+    "--ephemeral",
+  ]);
+
+  // Non-Node .cmd falls back cleanly to cmd.exe /d /c
+  const wrapped = buildSpawnCommand("C:\\Tools\\custom.cmd", ["acp"], {
+    platform: "win32",
+    env: winEnv,
+    isFile,
+    readFile: () => "@ECHO off\r\nsome-tool.exe %*\r\n",
+  });
+  expect(wrapped).toEqual(["C:\\Windows\\System32\\cmd.exe", "/d", "/c", "C:\\Tools\\custom.cmd", "acp"]);
+
+  // POSIX discovers ~/.local/bin even when omitted from PATH
+  const posixFiles = new Set(["/home/dev/.local/bin/agy"]);
+  const agyPosix = resolveExecutable("agy", {
+    platform: "linux",
+    env: { PATH: "/usr/bin", HOME: "/home/dev" },
+    isExecutable: (p) => posixFiles.has(p),
+  });
+  expect(agyPosix).toBe("/home/dev/.local/bin/agy");
+});
+
+test("ACP probe distinguishes missing CLI, unauthenticated CLI, and authenticated CLI with models", async () => {
+  const probeAgent = join(dir, "probe-agent.ts");
+  writeFileSync(
+    probeAgent,
+    String.raw`
+    import { createInterface } from "node:readline";
+    const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { method, id } = JSON.parse(line);
+      if (method === "initialize") {
+        send({ id, result: { protocolVersion: 1, agentInfo: { title: "Mock ACP", version: "2.0.0" } } });
+      } else if (method === "session/new") {
+        if (process.env.MOCK_AUTH === "none") {
+          send({ id, error: { code: -32000, message: "Authentication required" } });
+        } else {
+          send({ method: "auth/status_update", params: { state: "authenticated", accounts: [{ label: "Pro Plan", active: true, email: "u@example.com" }] } });
+          send({
+            id,
+            result: {
+              sessionId: "s1",
+              configOptions: [
+                { id: "model", category: "model", type: "select", currentValue: "m-fast", options: [{ value: "m-fast" }, { value: "m-smart" }] },
+                { id: "reasoning_effort", category: "thought_level", type: "select", currentValue: "medium", options: [{ value: "low" }, { value: "high" }] },
+              ],
+            },
+          });
+        }
+      } else if (method === "session/set_config_option") {
+        send({ id, result: {} });
+      } else if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+        send({ id, result: { stopReason: "end_turn" } });
+      }
+    }
+    `,
+  );
+
+  const app = await createVidecyApp({ cwd: dir, pluginsDir: join(dir, "plugins"), dbPath: ":memory:", watchPlugins: false });
+  try {
+    // Missing CLI returns installed:false with clear error
+    await app.fetch(new Request("http://localhost/api/settings/providers", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "acp:missing", kind: "acp", command: join(dir, "does-not-exist") }),
+    }));
+    const missingRes = await (await app.fetch(new Request("http://localhost/api/settings/providers/acp:missing/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }))).json();
+    expect(missingRes).toMatchObject({ ok: false, installed: false, authenticated: false });
+
+    // Unauthenticated CLI returns installed:true, authenticated:false (never false-positive ok:true)
+    await app.fetch(new Request("http://localhost/api/settings/providers", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "acp:unauth", kind: "acp", command: process.execPath, args: [probeAgent], env: { MOCK_AUTH: "none" } }),
+    }));
+    const unauthRes = await (await app.fetch(new Request("http://localhost/api/settings/providers/acp:unauth/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }))).json();
+    expect(unauthRes).toMatchObject({ ok: false, installed: true, authenticated: false, agentName: "Mock ACP", agentVersion: "2.0.0" });
+
+    // Authenticated CLI returns ok:true, accountLabel, models, and updates /api/backends models
+    await app.fetch(new Request("http://localhost/api/settings/providers", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "acp:ready", kind: "acp", command: process.execPath, args: [probeAgent], env: { MOCK_AUTH: "ok" } }),
+    }));
+    const readyRes = await (await app.fetch(new Request("http://localhost/api/settings/providers/acp:ready/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }))).json();
+    expect(readyRes).toMatchObject({
+      ok: true,
+      installed: true,
+      authenticated: true,
+      protocolVersion: 1,
+      agentName: "Mock ACP",
+      agentVersion: "2.0.0",
+      accountLabel: "Pro Plan · u@example.com",
+      currentModel: "m-fast",
+      models: ["m-fast", "m-smart"],
+    });
+    const backends = await (await app.fetch(new Request("http://localhost/api/backends"))).json();
+    expect(backends.backends.find((b: { id: string }) => b.id === "acp:ready")?.models).toEqual(["m-fast", "m-smart"]);
+  } finally {
+    await app.close();
+  }
+});
+
+test("ACP normalizes bracketed model effort and applies reasoningEffort config option", async () => {
+  const seen: unknown[] = [];
+  const effortAgent = join(dir, "effort-agent.ts");
+  writeFileSync(
+    effortAgent,
+    String.raw`
+    import { appendFileSync, writeFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    writeFileSync(process.env.LOG!, "");
+    const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      appendFileSync(process.env.LOG!, line + "\n");
+      const { method, id } = JSON.parse(line);
+      if (method === "initialize") send({ id, result: { protocolVersion: 1 } });
+      else if (method === "session/new") {
+        send({
+          id,
+          result: {
+            sessionId: "s",
+            configOptions: [
+              { id: "model", category: "model", type: "select", options: [{ value: "gpt-6.3-astra" }] },
+              { id: "reasoning_effort", category: "thought_level", type: "select", options: [{ value: "low" }, { value: "high" }] },
+            ],
+          },
+        });
+      } else if (method === "session/set_config_option") send({ id, result: {} });
+      else if (method === "session/prompt") send({ id, result: { stopReason: "end_turn" } });
+    }
+    `,
+  );
+  const backend = createAcpBackend({
+    ...base,
+    args: [effortAgent],
+    env: { LOG: join(dir, "effort.log") },
+  });
+  await backend.run({ ...request(), model: "gpt-6.3-astra[low]" }, (ev) => seen.push(ev));
+  const sent = readFileSync(join(dir, "effort.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  expect(sent.filter((f) => f.method === "session/set_config_option").map((f) => f.params)).toEqual([
+    { sessionId: "s", configId: "model", value: "gpt-6.3-astra" },
+    { sessionId: "s", configId: "reasoning_effort", value: "low" },
+  ]);
+  expect(seen.at(-1)).toEqual({ type: "done", finishReason: "end_turn" });
+});

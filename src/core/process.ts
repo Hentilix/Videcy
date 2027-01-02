@@ -1,7 +1,193 @@
-import { existsSync, writeSync } from "node:fs";
-import { posix, win32 } from "node:path";
+import { accessSync, constants, existsSync, readFileSync, statSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { extname, isAbsolute, posix, win32 } from "node:path";
 
 export const isWindows = process.platform === "win32";
+
+export interface ResolveExecutableOptions {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  which?: (name: string) => string | null;
+  isFile?: (path: string) => boolean;
+  isExecutable?: (path: string) => boolean;
+}
+
+const WIN_EXECUTABLE_EXTS = [".exe", ".com", ".cmd", ".bat"] as const;
+
+function defaultIsFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function defaultIsExecutable(path: string, platform: NodeJS.Platform): boolean {
+  if (!defaultIsFile(path)) return false;
+  if (platform === "win32") return true;
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function windowsPathExts(env: Record<string, string | undefined>): string[] {
+  const raw = env.PATHEXT ?? env.Pathext ?? ".EXE;.COM;.CMD;.BAT";
+  const parsed = raw
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter((ext) => ext.startsWith(".") && WIN_EXECUTABLE_EXTS.includes(ext as (typeof WIN_EXECUTABLE_EXTS)[number]));
+  return [...new Set([...parsed, ...WIN_EXECUTABLE_EXTS])];
+}
+
+function fallbackBinDirs(platform: NodeJS.Platform, env: Record<string, string | undefined>, home: string): string[] {
+  if (platform === "win32") {
+    const userProfile = env.USERPROFILE || home;
+    const appData = env.APPDATA || (userProfile ? win32.join(userProfile, "AppData", "Roaming") : "");
+    const localAppData = env.LOCALAPPDATA || (userProfile ? win32.join(userProfile, "AppData", "Local") : "");
+    return [
+      appData && win32.join(appData, "npm"),
+      localAppData && win32.join(localAppData, "npm"),
+      userProfile && win32.join(userProfile, ".bun", "bin"),
+      userProfile && win32.join(userProfile, ".local", "bin"),
+      localAppData && win32.join(localAppData, "Programs", "Antigravity", "bin"),
+      localAppData && win32.join(localAppData, "Antigravity", "bin"),
+      localAppData && win32.join(localAppData, "Programs", "agy", "bin"),
+      localAppData && win32.join(localAppData, "pnpm"),
+      userProfile && win32.join(userProfile, ".volta", "bin"),
+      userProfile && win32.join(userProfile, "scoop", "shims"),
+      localAppData && win32.join(localAppData, "Microsoft", "WinGet", "Links"),
+      userProfile && win32.join(userProfile, ".cargo", "bin"),
+    ].filter((dir): dir is string => Boolean(dir));
+  }
+  return [
+    home && posix.join(home, ".local", "bin"),
+    home && posix.join(home, ".bun", "bin"),
+    home && posix.join(home, ".npm-global", "bin"),
+    home && posix.join(home, ".volta", "bin"),
+    home && posix.join(home, ".cargo", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ].filter((dir): dir is string => Boolean(dir));
+}
+
+/**
+ * Cross-platform CLI executable resolver.
+ * Checks PATH first, then common install directories (Windows npm/bun/Antigravity/WinGet/Scoop,
+ * POSIX ~/.local/bin, ~/.bun/bin, /opt/homebrew/bin, /usr/local/bin).
+ * On Windows, prioritizes .exe/.com/.cmd/.bat over extensionless POSIX shell shims.
+ */
+export function resolveExecutable(command: string, opts: ResolveExecutableOptions = {}): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? (platform === "win32" ? env.USERPROFILE || homedir() : env.HOME || homedir());
+  const pathApi = platform === "win32" ? win32 : posix;
+  const checkExec = (candidate: string) =>
+    opts.isExecutable
+      ? opts.isExecutable(candidate)
+      : opts.isFile
+        ? opts.isFile(candidate)
+        : defaultIsExecutable(candidate, platform);
+
+  const probeCandidate = (basePath: string): string | null => {
+    if (platform !== "win32") return checkExec(basePath) ? basePath : null;
+    const lowerExt = pathApi.extname(basePath).toLowerCase();
+    if (WIN_EXECUTABLE_EXTS.includes(lowerExt as (typeof WIN_EXECUTABLE_EXTS)[number])) {
+      return checkExec(basePath) ? basePath : null;
+    }
+    for (const ext of windowsPathExts(env)) {
+      const candidate = basePath + ext;
+      if (checkExec(candidate)) return candidate;
+    }
+    return lowerExt && checkExec(basePath) ? basePath : null;
+  };
+
+  const hasPathSep = trimmed.includes("/") || trimmed.includes("\\");
+  if (hasPathSep || isAbsolute(trimmed) || (platform === "win32" && win32.isAbsolute(trimmed))) {
+    return probeCandidate(trimmed);
+  }
+
+  // Fast path on host runtime: consult Bun.which first (honors test spies and native PATH lookup),
+  // verifying via probeCandidate so Windows still prefers .exe/.cmd over extensionless npm shims.
+  if (opts.which || (!opts.platform && !opts.env && !opts.isFile && !opts.isExecutable)) {
+    const located = (opts.which ?? Bun.which)(trimmed);
+    if (located) {
+      const verified = probeCandidate(located);
+      if (verified) return verified;
+    }
+  }
+
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const pathSep = platform === "win32" ? ";" : ":";
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const dir of [...rawPath.split(pathSep), ...fallbackBinDirs(platform, env, home)]) {
+    const clean = dir.trim().replace(/^"(.*)"$/, "$1");
+    if (!clean) continue;
+    const key = platform === "win32" ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dirs.push(clean);
+  }
+
+  for (const dir of dirs) {
+    const found = probeCandidate(pathApi.join(dir, trimmed));
+    if (found) return found;
+  }
+
+  return null;
+}
+
+/**
+ * Unwrap standard npm/pnpm/yarn Windows .cmd shims to invoke Node directly without cmd.exe.
+ * Falls back to `cmd.exe /d /c` for non-Node .cmd/.bat wrappers.
+ */
+export function buildSpawnCommand(
+  resolvedPath: string,
+  args: readonly string[],
+  opts: {
+    platform?: NodeJS.Platform;
+    env?: Record<string, string | undefined>;
+    readFile?: (path: string) => string;
+    isFile?: (path: string) => boolean;
+    resolveNode?: () => string | null;
+  } = {},
+): string[] {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32") return [resolvedPath, ...args];
+  const ext = extname(resolvedPath).toLowerCase();
+  if (ext !== ".cmd" && ext !== ".bat") return [resolvedPath, ...args];
+
+  const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
+  const fileExists = opts.isFile ?? defaultIsFile;
+  const env = opts.env ?? process.env;
+  try {
+    const content = read(resolvedPath);
+    const match = content.match(/(?:"|')?%(?:~?dp0|basedir)%[\\/]([^"'\r\n]+\.(?:c|m)?js)(?:"|')?/i);
+    if (match) {
+      const dir = win32.dirname(resolvedPath);
+      const script = win32.resolve(dir, match[1]!.trim().replace(/\//g, "\\"));
+      if (fileExists(script)) {
+        const siblingNode = win32.join(dir, "node.exe");
+        const nodeBin =
+          (fileExists(siblingNode) ? siblingNode : null) ??
+          opts.resolveNode?.() ??
+          resolveExecutable("node", { platform, env, isFile: fileExists });
+        if (nodeBin) return [nodeBin, script, ...args];
+      }
+    }
+  } catch {
+    // Fall through to cmd.exe wrapper if shim cannot be inspected.
+  }
+
+  const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
+  return [comspec, "/d", "/c", resolvedPath, ...args];
+}
 
 /**
  * Write a complete frame to a child process stdin pipe.

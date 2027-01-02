@@ -1,8 +1,19 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { contextHistory, formatAttachmentsSummary } from "../core/context";
-import { isWindows, terminateProcessTree, writeStdinFrame } from "../core/process";
+import { buildSpawnCommand, isWindows, resolveExecutable, terminateProcessTree, writeStdinFrame } from "../core/process";
 import type { ChatSettings, AgentBackend, RunRequest, UnifiedEvent, UsageInfo } from "../core/types";
+
+export interface AcpProbeResult {
+  protocolVersion: number;
+  agentName?: string;
+  agentVersion?: string;
+  authenticated: boolean;
+  authError?: string;
+  accountLabel?: string;
+  currentModel?: string;
+  models: string[];
+}
 
 export interface AcpBackendConfig {
   id: string;
@@ -11,6 +22,7 @@ export interface AcpBackendConfig {
   command: string;
   args?: string[];
   defaultModel?: string;
+  models?: string[];
   env?: Record<string, string>;
   graceMs?: number;
   handshakeTimeoutMs?: number;
@@ -19,7 +31,8 @@ export interface AcpBackendConfig {
   resolveEnv?: () => Record<string, string>;
   resolvePoolPolicy?: () => PoolPolicy;
   pool?: AcpIdlePool;
-  probe?: (version: number) => void;
+  probe?: (info: AcpProbeResult) => void;
+  onModelsDiscovered?: (models: string[]) => void;
 }
 
 type Emit = (event: UnifiedEvent) => void;
@@ -228,22 +241,29 @@ export class AcpIdlePool {
     for (const k of this.idle.keys()) if (!id || k.startsWith(id + "\0")) this.retire(this.take(k));
   }
 }
-export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dispose: () => void } {
+export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dispose: () => void; setModels: (models: string[]) => void } {
   const pool = config.pool ?? new AcpIdlePool();
   let disposed = false;
+  let knownModels = config.models ? [...config.models] : undefined;
   const { id, name, description, command, defaultModel } = config;
+  const resolveCmd = () => resolveExecutable(command);
   return {
     id,
     name,
     description,
     defaultModel,
+    get models() {
+      return knownModels;
+    },
     kind: "acp",
+    setModels(models: string[]) {
+      knownModels = models.length ? [...models] : undefined;
+    },
     dispose() {
       disposed = true;
       pool.clear(id);
     },
-    available: () =>
-      config.enabled !== false && (isAbsolute(command) ? existsSync(command) : Bun.which(command) !== null),
+    available: () => config.enabled !== false && resolveCmd() !== null,
     async run(req, emit) {
       const aborted = () => emit({ type: "done", finishReason: "aborted" });
       if (req.signal.aborted) return aborted();
@@ -252,15 +272,20 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
       const policy = config.resolvePoolPolicy?.();
       const ephemeral =
         (req.scheduled ? policy?.codexEphemeralScheduled : policy?.codexEphemeralChats) &&
-        (id === "acp:codex" || /(^|[\\/])codex-acp(\.exe)?$/.test(command));
+        (id === "acp:codex" || /(^|[\\/])codex-acp(\.(exe|cmd|bat))?$/i.test(command));
       const pooled = policy && !config.probe && !ephemeral && !/^(sidechat|optimize|utility):/.test(req.sessionId);
       const key = [id, req.sessionId, cwd].join("\0");
       const idle = pooled && pool.take(key);
       if (idle) return idle.resume(req, emit);
       emit({ type: "status", message: `Starting ${name}…` });
       if (req.signal.aborted) return aborted();
+      const resolved = resolveCmd();
+      if (!resolved) {
+        throw new Error(`未找到本地 ACP 命令 "${command}"，请确认已安装或在高级设置中检查命令路径。`);
+      }
       const runId = crypto.randomUUID();
-      const proc = Bun.spawn([command, ...(config.args ?? []), ...(ephemeral ? ["--ephemeral"] : [])], {
+      const spawnArgs = [...(config.args ?? []), ...(ephemeral ? ["--ephemeral"] : [])];
+      const proc = Bun.spawn(buildSpawnCommand(resolved, spawnArgs), {
         cwd,
         env: { ...(config.resolveEnv?.() ?? process.env), ...config.env, VIDECY_ACP_RUN_ID: runId },
         detached: !isWindows,
@@ -282,6 +307,7 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
       })();
       const tools: ToolMeta = new Map();
       let sessionId: string | undefined;
+      let authAccount: string | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let forced = false;
       let stdinClosed = false;
@@ -343,6 +369,15 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
         if (frame.method) {
           if ("id" in frame) {
             if (!stdinClosed) void reverse(frame).catch(fail);
+          } else if (frame.method === "auth/status_update" || frame.method === "_auth/status_update") {
+            const status = frame.params?.authStatus ?? frame.params;
+            const activeAccount = Array.isArray(status?.accounts)
+              ? status.accounts.find((a: JsonObject) => a?.active) ?? status.accounts[0]
+              : status?.account;
+            const parts = [activeAccount?.label ?? status?.label, activeAccount?.email].filter(
+              (v): v is string => typeof v === "string" && !!v.trim(),
+            );
+            if (parts.length) authAccount = [...new Set(parts)].join(" · ");
           } else if (frame.method === "session/update" && pending?.method === "session/prompt") {
             const params = frame.params;
             if (params.sessionId === undefined || params.sessionId === sessionId) {
@@ -357,7 +392,13 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
         clearTimeout(timer);
         if (!frame.error) resolve(frame.result);
         else if (method === "session/set_config_option" && frame.error.code === -32601) resolve({});
-        else reject(new Error(`ACP ${method} (${frame.error.code}): ${frame.error.message}`));
+        else {
+          const err = new Error(`ACP ${method} (${frame.error.code}): ${frame.error.message}`) as Error & {
+            acpCode?: number;
+          };
+          err.acpCode = frame.error.code;
+          reject(err);
+        }
       }
 
       async function readStdout() {
@@ -386,7 +427,7 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
         if (failure) throw failure;
         if (stdoutEnded) throw new Error(`Unexpected EOF during ACP ${method}`);
         if (method !== "session/prompt") {
-          timer = setTimeout(() => interrupt(new Error(`ACP ${method} timeout`)), config.handshakeTimeoutMs ?? 15000);
+          timer = setTimeout(() => interrupt(new Error(`ACP ${method} timeout`)), config.handshakeTimeoutMs ?? 25000);
         }
         pending = { id, method, ...Promise.withResolvers<JsonObject>() };
         void send({ id, method, params }).catch(fail);
@@ -394,40 +435,130 @@ export function createAcpBackend(config: AcpBackendConfig): AgentBackend & { dis
       }
 
       async function exchange() {
+        let protocolVersion = 1;
+        let agentName: string | undefined;
+        let agentVersion: string | undefined;
         if (!sessionId) {
           const init = await rpc(1, "initialize", {
             protocolVersion: 1,
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
             clientInfo: { name: "videcy", version: "0.1.0" },
           });
-          if (config.probe) {
-            if (typeof init?.protocolVersion !== "number") throw new Error("Invalid ACP handshake");
-            config.probe(init.protocolVersion);
+          if (config.probe && typeof init?.protocolVersion !== "number") {
+            throw new Error("Invalid ACP handshake");
+          }
+          if (typeof init?.protocolVersion === "number") protocolVersion = init.protocolVersion;
+          if (typeof init?.agentInfo?.title === "string" || typeof init?.agentInfo?.name === "string") {
+            agentName = init.agentInfo.title || init.agentInfo.name;
+          }
+          if (typeof init?.agentInfo?.version === "string") agentVersion = init.agentInfo.version;
+        }
+        // Replay durable Videcy history in a fresh agent session on each warm process.
+        let session: JsonObject;
+        try {
+          session = await rpc(2, "session/new", {
+            cwd,
+            mcpServers: [],
+            ...(ephemeral && { _meta: { ephemeral: true } }),
+          });
+        } catch (error) {
+          const acpCode = (error as { acpCode?: number }).acpCode;
+          const msg = error instanceof Error ? error.message : String(error);
+          if (
+            config.probe &&
+            (acpCode === -32000 || /auth|login|sign[\s-]?in|unauthenticated|unauthorized|credential/i.test(msg))
+          ) {
+            config.probe({
+              protocolVersion,
+              agentName,
+              agentVersion,
+              authenticated: false,
+              authError: msg,
+              accountLabel: authAccount,
+              models: [],
+            });
             forced = true;
             return;
           }
+          throw error;
         }
-        // Replay durable Videcy history in a fresh agent session on each warm process.
-        const session = await rpc(2, "session/new", {
-          cwd,
-          mcpServers: [],
-          ...(ephemeral && { _meta: { ephemeral: true } }),
-        });
         if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
           throw new Error("ACP session/new returned an invalid sessionId");
         }
         sessionId = session.sessionId;
-        const requested = req.model?.trim() || defaultModel;
-        const model =
-          requested && config.modelMapping && Object.hasOwn(config.modelMapping, requested)
-            ? config.modelMapping[requested]
-            : requested;
+
         const option = session.configOptions?.find(
           (o: JsonObject) =>
             (o.type === "select" || o.type === undefined) && (o.category === "model" || o.id === "model"),
         );
-        if (model && option)
+        const optionModels: string[] = Array.isArray(option?.options)
+          ? option.options
+              .map((o: JsonObject) => (typeof o?.value === "string" ? o.value : ""))
+              .filter(Boolean)
+          : [];
+        const advertisedModels: string[] = Array.isArray(session.models?.availableModels)
+          ? session.models.availableModels
+              .map((m: JsonObject) => (typeof m?.modelId === "string" ? m.modelId : ""))
+              .filter(Boolean)
+          : [];
+        const discoveredModels = optionModels.length ? optionModels : advertisedModels;
+        if (discoveredModels.length) {
+          knownModels = discoveredModels;
+          config.onModelsDiscovered?.(discoveredModels);
+        }
+        const currentModel =
+          (typeof option?.currentValue === "string" && option.currentValue) ||
+          (typeof session.models?.currentModelId === "string" && session.models.currentModelId) ||
+          undefined;
+        const tierName =
+          typeof session._meta?.antigravity?.tier?.name === "string" ? session._meta.antigravity.tier.name : undefined;
+        const accountLabel = authAccount || tierName;
+
+        if (config.probe) {
+          config.probe({
+            protocolVersion,
+            agentName,
+            agentVersion,
+            authenticated: true,
+            accountLabel,
+            currentModel,
+            models: discoveredModels,
+          });
+          forced = true;
+          return;
+        }
+
+        const requested = req.model?.trim() || defaultModel;
+        let model =
+          requested && config.modelMapping && Object.hasOwn(config.modelMapping, requested)
+            ? config.modelMapping[requested]
+            : requested;
+        let effort: string | undefined = req.reasoningEffort;
+        if (model && option) {
+          if (optionModels.length && !optionModels.includes(model)) {
+            const bracket = model.match(/^(.+)\[(low|medium|high|xhigh|max)\]$/i);
+            if (bracket && optionModels.includes(bracket[1]!)) {
+              model = bracket[1]!;
+              effort ??= bracket[2]!.toLowerCase();
+            }
+          }
           await rpc(4, "session/set_config_option", { sessionId, configId: option.id, value: model });
+        }
+        const thoughtOption = session.configOptions?.find(
+          (o: JsonObject) =>
+            (o.type === "select" || o.type === undefined) &&
+            (o.category === "thought_level" || o.id === "thought_level" || o.id === "reasoning_effort"),
+        );
+        if (effort && thoughtOption) {
+          const allowedEfforts: string[] = Array.isArray(thoughtOption.options)
+            ? thoughtOption.options
+                .map((o: JsonObject) => (typeof o?.value === "string" ? o.value : ""))
+                .filter(Boolean)
+            : [];
+          if (!allowedEfforts.length || allowedEfforts.includes(effort)) {
+            await rpc(5, "session/set_config_option", { sessionId, configId: thoughtOption.id, value: effort });
+          }
+        }
         const result = await rpc(3, "session/prompt", { sessionId, prompt: [{ type: "text", text: promptText(req) }] });
         if (result.usage) emitUsage(result.usage, emit);
         return result.stopReason;

@@ -1,4 +1,4 @@
-import { useState, useRef, useContext } from "react";
+import { useState, useRef, useContext, useEffect } from "react";
 import type { AcpProviderStatusView, ProviderStatusView, ProviderModelConfig } from "../../../core/types";
 import type { SettingsModalProps } from "../../SettingsModal";
 import { Icon } from "../../icons";
@@ -8,6 +8,23 @@ import type { Submit } from "../SettingsShell";
 import { ModelOptionsView } from "./ModelOptionsView";
 
 type Provider = ProviderStatusView | AcpProviderStatusView;
+interface AcpTestResult {
+  ok: boolean;
+  installed?: boolean;
+  authenticated?: boolean;
+  latencyMs: number;
+  protocolVersion?: number;
+  resolvedCommand?: string | null;
+  agentName?: string;
+  agentVersion?: string;
+  accountLabel?: string;
+  currentModel?: string;
+  models?: string[];
+  companionDetected?: boolean;
+  installHint?: string;
+  loginCommand?: string;
+  error?: string;
+}
 type Props = {
   page: string;
   provider?: Provider;
@@ -23,6 +40,8 @@ function defaults(page: string, p?: Provider) {
     acp = p && "command" in p ? p : undefined;
   const ollama = page === "new-ollama",
     anthropic = page === "new-anthropic";
+  const isBuiltinAcp = Boolean(acp && acp.builtin);
+  const customCommand = isBuiltinAcp && acp?.defaultCommand && acp.command === acp.defaultCommand ? "" : (acp?.command ?? "");
   return {
     id: p?.id ?? (ollama ? "api:ollama" : anthropic ? "api:anthropic" : page === "new-acp" ? "acp:" : "api:"),
     name: p?.name ?? (ollama ? "Ollama" : anthropic ? "Anthropic" : ""),
@@ -39,7 +58,7 @@ function defaults(page: string, p?: Provider) {
     accountId: api?.cloudflare?.accountId ?? "",
     gatewayId: api?.cloudflare?.gatewayId ?? "",
     providerSlug: api?.cloudflare?.providerSlug ?? (page === "new-cloudflare" ? "openai" : ""),
-    command: acp?.command ?? "",
+    command: customCommand,
     args: JSON.stringify(acp?.args ?? []),
     env: "{}",
     secretKeys: acp?.secretKeys.join(", ") ?? "",
@@ -49,10 +68,12 @@ function defaults(page: string, p?: Provider) {
 }
 
 export function ProviderDetailView({ page, provider: p, model, open, submit, ask, saving, write }: Props) {
+  const prefs = useContext(PreferenceContext);
   const api = p && "format" in p ? p : undefined,
     acp = p && "command" in p ? p : undefined;
-  const lang = useContext(PreferenceContext)!.settings.general.language;
+  const lang = prefs!.settings.general.language;
   const isAcp = !!acp || page === "new-acp";
+  const isBuiltinAcp = Boolean(acp && acp.builtin);
   const original = defaults(page, p);
   const [draft, setDraft] = useState<Partial<typeof original>>({});
   const d = { ...original, ...draft };
@@ -69,10 +90,49 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
   const [filter, search] = useState("");
   const [add, edit] = useState("");
   const [message, report] = useState("");
+  const [probing, setProbing] = useState(false);
+  const [acpProbe, setAcpProbe] = useState<AcpTestResult | null>(null);
   const password = useRef<HTMLInputElement>(null);
   const header = useRef<HTMLInputElement>(null),
     perModel = useRef<HTMLInputElement>(null);
   const endpoint = "settings/providers/" + encodeURIComponent(page);
+  async function runAcpProbe(): Promise<void> {
+    setProbing(true);
+    try {
+      const r = await resource<AcpTestResult>(endpoint + "/test", { method: "POST", body: "{}" });
+      setAcpProbe(r);
+      report(r.ok ? "连接成功 · " + r.latencyMs + " ms" : (r.error ?? "连接失败"));
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!acp || !acp.resolvedCommand) return;
+    let cancelled = false;
+    setProbing(true);
+    resource<AcpTestResult>(endpoint + "/test", { method: "POST", body: "{}" })
+      .then((r) => {
+        if (!cancelled) setAcpProbe(r);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setAcpProbe({
+            ok: false,
+            installed: Boolean(acp.resolvedCommand),
+            authenticated: false,
+            latencyMs: 0,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setProbing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [endpoint, acp?.resolvedCommand, acp?.command]);
   async function change(body: object) {
     await write("providers", "PUT", page, body);
     // Release only saved overrides so the server's normalized values drive the next edit.
@@ -121,7 +181,9 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
     for (const k of ["name", "description", "defaultModel", "enabled"] as const)
       if (p ? d[k] !== original[k] : d[k] !== "") patch[k] = d[k] === "" ? null : d[k];
     if (isAcp) {
-      for (const k of ["command", "linkedProviderId"] as const) if (!p || d[k] !== original[k]) patch[k] = d[k] || null;
+      if (!p || d.command !== original.command) patch.command = d.command.trim() ? d.command.trim() : null;
+      if (!p || d.linkedProviderId !== original.linkedProviderId)
+        patch.linkedProviderId = d.linkedProviderId.trim() || null;
       if (!p || d.secretKeys !== original.secretKeys)
         patch.secretKeys = d.secretKeys
           .split(",")
@@ -174,6 +236,155 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
     }
     setModels([...current.values()]);
   }
+
+  if (isBuiltinAcp && acp) {
+    const resolvedPath = acpProbe?.resolvedCommand ?? acp.resolvedCommand ?? null;
+    const isInstalled = Boolean(resolvedPath);
+    const isDefault = prefs?.settings.general.defaultBackendId === acp.id;
+    const hasCustomCommand =
+      (acp.defaultCommand && acp.command !== acp.defaultCommand) ||
+      (acp.defaultArgs && JSON.stringify(acp.args) !== JSON.stringify(acp.defaultArgs));
+    const discoveredModels = acpProbe?.models ?? [];
+    const loginCmd = acpProbe?.loginCommand ?? acp.loginCommand;
+    const installHint = acpProbe?.installHint ?? acp.installHint;
+    const advancedDirty = Object.keys(draft).length > 0;
+    return (
+      <div className="settings-stack" data-provider={page}>
+        <SettingGroup
+          title={acp.name}
+          actions={
+            <div className="settings-toolbar">
+              <label className="settings-check">
+                <input
+                  type="checkbox"
+                  name="enabled"
+                  disabled={saving}
+                  checked={acp.enabled}
+                  onChange={(e) => void submit(() => change({ enabled: e.target.checked }))}
+                />
+                启用
+              </label>
+              <button
+                className="btn btn-primary"
+                data-action="test-provider"
+                disabled={probing || saving}
+                onClick={() => void submit(runAcpProbe)}
+              >
+                {probing ? "检测中…" : "测试连接"}
+              </button>
+              {prefs && acp.enabled && isInstalled && (
+                <button
+                  className="btn"
+                  data-action="set-default-backend"
+                  disabled={saving || isDefault}
+                  onClick={() => prefs.change("general", { defaultBackendId: acp.id })}
+                >
+                  {isDefault ? "已是默认后端" : "设为默认后端"}
+                </button>
+              )}
+            </div>
+          }
+        >
+          <div className="settings-stack">
+            {acp.description && <small>{acp.description}</small>}
+            <div className="acp-detect-box" data-acp-status={acpProbe?.ok ? "ready" : isInstalled ? "installed" : "missing"}>
+              <div className="acp-detect-row">
+                <span>本机 CLI</span>
+                <span>
+                  {isInstalled ? (
+                    <>
+                      <strong>● 已安装</strong>
+                      {acpProbe?.agentVersion && ` · v${acpProbe.agentVersion}`}
+                      <code>{resolvedPath}</code>
+                    </>
+                  ) : (
+                    <>
+                      <strong data-status="error">○ 未找到 {acp.command}</strong>
+                      {acp.companionDetected && acp.companionCommand && (
+                        <small>已检测到 {acp.companionCommand}，但缺少 ACP 适配器 {acp.command}</small>
+                      )}
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="acp-detect-row">
+                <span>登录态</span>
+                <span>
+                  {!isInstalled ? (
+                    <small>请先安装本机 CLI</small>
+                  ) : probing ? (
+                    <small>正在通过 ACP 握手验证登录态…</small>
+                  ) : acpProbe?.authenticated ? (
+                    <>
+                      <strong>● 已登录</strong>
+                      {acpProbe.accountLabel && ` · ${acpProbe.accountLabel}`}
+                      {` · ${acpProbe.latencyMs} ms`}
+                    </>
+                  ) : acpProbe && !acpProbe.authenticated ? (
+                    <strong data-status="error">○ 未登录</strong>
+                  ) : (
+                    <small>点击「测试连接」验证登录态</small>
+                  )}
+                </span>
+              </div>
+              {!isInstalled && installHint && <div className="acp-guide-line">安装命令：<code>{installHint}</code></div>}
+              {isInstalled && acpProbe && !acpProbe.authenticated && loginCmd && (
+                <div className="acp-guide-line">请在终端执行登录：<code>{loginCmd}</code></div>
+              )}
+              {isInstalled && acpProbe && !acpProbe.ok && acpProbe.error && !loginCmd && (
+                <small role="status" data-status="error">{acpProbe.error}</small>
+              )}
+            </div>
+            {message && !probing && <small role="status">{message}</small>}
+            <div className="settings-grid">
+              <label>
+                默认模型（可选）
+                <input
+                  name="defaultModel"
+                  list={"acp-models-" + acp.id}
+                  disabled={saving}
+                  placeholder={acpProbe?.currentModel ? `留空跟随 CLI 默认 (${acpProbe.currentModel})` : "留空自动跟随本机 CLI 默认模型"}
+                  value={d.defaultModel}
+                  onChange={(e) => setDraft({ ...draft, defaultModel: e.target.value })}
+                />
+                {discoveredModels.length > 0 && (
+                  <datalist id={"acp-models-" + acp.id}>
+                    {discoveredModels.map((m) => <option key={m} value={m} />)}
+                  </datalist>
+                )}
+              </label>
+              {d.defaultModel !== original.defaultModel && (
+                <button className="btn" disabled={saving} onClick={() => void submit(() => change({ defaultModel: d.defaultModel.trim() || null }))}>
+                  应用模型
+                </button>
+              )}
+            </div>
+            <details className="settings-details" open={Boolean(hasCustomCommand)}>
+              <summary>高级设置（自定义命令、参数、环境变量与映射）</summary>
+              <div className="settings-stack">
+                <small>
+                  默认留空即可自动探测本机 CLI（{acp.defaultCommand}
+                  {acp.defaultArgs?.length ? " " + acp.defaultArgs.join(" ") : ""}），仅在需要覆盖路径或注入变量时填写。
+                </small>
+                <div className="settings-grid">{input("command", "自定义命令路径", `留空自动探测 (${acp.defaultCommand})`)}{input("args", "启动参数 · JSON 数组")}</div>
+                <div className="settings-grid">{input("name", "显示名称")}{input("description", "描述")}</div>
+                <small>仅运行可信命令。环境变量与映射按键合并，值设为 null 可删除。当前变量 <code>{JSON.stringify(acp.env ?? {})}</code></small>
+                {input("env", "环境变量更新 · JSON")}
+                {input("secretKeys", "注入密钥名 · 逗号分隔")}
+                {input("linkedProviderId", "关联 API ID")}
+                <small>当前映射 <code>{JSON.stringify(acp.modelMapping ?? {})}</code></small>
+                {input("modelMapping", "模型映射更新 · JSON")}
+                <div className="settings-toolbar">
+                  <button className="btn btn-primary" data-action="save-provider" disabled={saving || !advancedDirty} onClick={() => void submit(save)}>保存高级设置</button>
+                  {hasCustomCommand && <button className="btn" data-action="reset-acp-command" disabled={saving} onClick={() => void submit(() => change({ command: null, args: null }))}>恢复自动探测</button>}
+                </div>
+              </div>
+            </details>
+          </div>
+        </SettingGroup>
+      </div>
+    );
+  }
   return (
     <div className="settings-stack" data-provider={page}>
       <SettingGroup
@@ -185,8 +396,13 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
               <button
                 className="btn"
                 data-action="test-provider"
+                disabled={probing}
                 onClick={() =>
                   void submit(async () => {
+                    if (isAcp) {
+                      await runAcpProbe();
+                      return;
+                    }
                     const r = await resource<{ ok: boolean; latencyMs: number; error?: string }>(endpoint + "/test", {
                       method: "POST",
                       body: "{}",
@@ -195,7 +411,7 @@ export function ProviderDetailView({ page, provider: p, model, open, submit, ask
                   })
                 }
               >
-                测试已保存配置
+                {probing ? "检测中…" : "测试已保存配置"}
               </button>
             )}
           </div>

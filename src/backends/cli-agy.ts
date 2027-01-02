@@ -1,4 +1,4 @@
-import { spawnCli } from "../core/process";
+import { buildSpawnCommand, resolveExecutable, spawnCli } from "../core/process";
 import type { AgentBackend, RunRequest, UnifiedEvent } from "../core/types";
 import { formatHandoffPrompt } from "./cli-codex";
 
@@ -31,20 +31,21 @@ export function createAgyBackend(): AgentBackend {
     kind: "cli",
     description: "Official Antigravity CLI (`agy -p --output-format stream-json`) using your local subscription.",
     available() {
-      return Bun.which("agy") !== null;
+      return resolveExecutable("agy") !== null;
     },
     async run(req: RunRequest, emit: (event: UnifiedEvent) => void): Promise<void> {
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });
-      const bin = Bun.which("agy");
+      const bin = resolveExecutable("agy");
       if (!bin) {
-        throw new Error("`agy` binary not found on PATH.");
+        throw new Error("未找到 `agy` 可执行文件，请先安装 Antigravity CLI 并确认已在 PATH 或 ~/.local/bin 中。");
       }
 
       const fullPrompt = formatHandoffPrompt(req.systemPrompt, req.history, req.prompt, req.attachments);
-      const args = [bin, "-p", fullPrompt, "--output-format", "stream-json"];
+      const cliArgs = ["-p", fullPrompt, "--output-format", "stream-json"];
       if (req.model) {
-        args.push("--model", req.model);
+        cliArgs.push("--model", req.model);
       }
+      const args = buildSpawnCommand(bin, cliArgs);
 
       emit({ type: "status", message: "Spawning official Antigravity CLI..." });
       if (req.signal.aborted) return emit({ type: "done", finishReason: "aborted" });

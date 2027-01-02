@@ -7,6 +7,7 @@ import { isIP } from "node:net";
 import type { SecretStorageStatus, NetworkSettings } from "./types";
 import { validateNetworkPatch,validateSystemPatch,validateDesktopPatch,validateDataPatch,validateUpdatesPatch } from "./settings-schema";
 import { readFileSync, statSync } from "node:fs";
+import { resolveExecutable } from "./process";
 import { publicBackendId, sensitiveBackendId, snapshotToolInput, redactText, secretAtModelSeparator } from "./redaction";
 import type { SessionStore } from "./store";
 import type {
@@ -96,23 +97,30 @@ export const BUILTIN_ACP_PROVIDERS: AcpProviderDescriptor[] = [
   {
     id: "acp:agy",
     name: "Antigravity ACP",
-    description: "Antigravity via agy acp.",
+    description: "通过本机 agy acp 直连 Antigravity 订阅，自动探测本地 CLI 与登录态。",
     defaultCommand: "agy",
     defaultArgs: ["acp"],
+    installHint: "安装 Antigravity CLI 并确保 agy 位于 PATH 或 ~/.local/bin",
+    loginCommand: "agy login",
   },
   {
     id: "acp:dsh",
     name: "DSH ACP",
-    description: "DSH via the ACP profile.",
+    description: "通过本机 dsh --profile acp 接入 DSH。",
     defaultCommand: "dsh",
     defaultArgs: ["--profile", "acp"],
+    installHint: "安装 dsh 并确保其位于 PATH 中",
+    loginCommand: "dsh login",
   },
   {
     id: "acp:codex",
     name: "Codex ACP",
-    description: "Codex via codex-acp.",
+    description: "通过本机 codex-acp 直连 Codex 订阅，自动探测本地 CLI 与登录态。",
     defaultCommand: "codex-acp",
     defaultArgs: [],
+    companionCommand: "codex",
+    installHint: "npm install -g @agentclientprotocol/codex-acp",
+    loginCommand: "codex login",
   },
 ];
 type AcpRecord = Partial<Omit<AcpProviderStatusView, "available" | "builtin" | "id">> & { custom?: boolean };
@@ -1160,7 +1168,9 @@ export class SettingsManager {
     return items.map((p) => {
       const row = records[p.id] ?? {};
       const command = row.command ?? p.defaultCommand,
-        enabled = row.enabled ?? true;
+        enabled = row.enabled ?? true,
+        resolvedCommand = resolveExecutable(command),
+        companionDetected = p.companionCommand ? resolveExecutable(p.companionCommand) !== null : undefined;
       return {
         id: p.id,
         name: row.name ?? p.name,
@@ -1175,7 +1185,14 @@ export class SettingsManager {
         linkedProviderId: row.linkedProviderId,
         defaultModel: row.defaultModel ?? p.defaultModel,
         updatedAt: row.updatedAt,
-        available: enabled && !!Bun.which(command),
+        available: enabled && resolvedCommand !== null,
+        resolvedCommand,
+        defaultCommand: p.defaultCommand,
+        defaultArgs: p.defaultArgs,
+        companionCommand: p.companionCommand,
+        companionDetected,
+        installHint: p.installHint,
+        loginCommand: p.loginCommand,
       };
     });
   }
@@ -1188,7 +1205,9 @@ export class SettingsManager {
     }));
   }
   acpEnv(p: AcpProviderStatusView) {
-    this.requireUnlocked();
+    if (p.secretKeys.length > 0 || Boolean(p.linkedProviderId) || Object.keys(p.env).length > 0) {
+      this.requireUnlocked();
+    }
     const privateKeys = this.collectPrivateEnvKeys();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env))

@@ -11,7 +11,7 @@ import {publicModelSpec} from "../core/settings";
 import {parseSshBackendId,validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
 import {fetchProviderModels} from "../backends/api-openai";
-import {createAcpBackend} from "../backends/acp-backend";
+import { createAcpBackend, type AcpProbeResult } from "../backends/acp-backend";
 import pkg from "../../package.json";
 import type { SystemAboutInfo } from "../core/types";
 import { hostname } from "node:os";
@@ -1289,14 +1289,36 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
       if (acp && !test) return json({ error: "ACP 不支持拉取模型" }, 400);
       const start = Date.now(),
         values = new Set(getRedactionValues());
-      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(15000)]);
+      const signal = AbortSignal.any([shutdown.signal, req.signal, AbortSignal.timeout(acp ? 25000 : 15000)]);
       try {
         if (acp) {
-          let protocolVersion: number | undefined;
+          const safe = (v?: string | null) =>
+            typeof v === "string" ? redactText(v, [...values, ...getRedactionValues()]) : v;
+          if (!acp.resolvedCommand) {
+            const detail =
+              acp.companionDetected && acp.companionCommand
+                ? `已检测到本机 \`${acp.companionCommand}\`，但未找到 ACP 适配器 \`${acp.command}\`。`
+                : `未在本机 PATH 或常见安装目录中找到 \`${acp.command}\`。`;
+            const hint = acp.installHint ? `请在终端执行: ${acp.installHint}` : "请先安装或在高级设置中指定命令路径。";
+            return json({
+              ok: false,
+              installed: false,
+              authenticated: false,
+              latencyMs: Date.now() - start,
+              resolvedCommand: null,
+              companionDetected: acp.companionDetected,
+              installHint: acp.installHint,
+              loginCommand: acp.loginCommand,
+              error: safe(`${detail} ${hint}`),
+            });
+          }
+          let probeInfo: AcpProbeResult | undefined;
           const backend = createAcpBackend({
             ...acp,
+            enabled: true,
+            handshakeTimeoutMs: 25000,
             resolveEnv: () => settings.acpEnv(acp),
-            probe: (v) => (protocolVersion = v),
+            probe: (info) => (probeInfo = info),
           });
           const handshake = backend.run(
             {
@@ -1312,7 +1334,43 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
           );
           await trackTask(handshake);
           signal.throwIfAborted();
-          return json({ ok: true, latencyMs: Date.now() - start, protocolVersion });
+          if (closing) return unavailable();
+          for (const value of getRedactionValues()) values.add(value);
+          const models = (probeInfo?.models ?? []).map((m) => safe(m) as string);
+          if (models.length) builtin.setAcpModels(acp.id, models);
+          if (probeInfo && !probeInfo.authenticated) {
+            const loginGuide = acp.loginCommand
+              ? `本机 CLI 已安装但尚未登录，请在终端执行: ${acp.loginCommand}`
+              : `本机 CLI 尚未完成登录认证（${probeInfo.authError ?? "Authentication required"}）`;
+            return json({
+              ok: false,
+              installed: true,
+              authenticated: false,
+              latencyMs: Date.now() - start,
+              protocolVersion: probeInfo.protocolVersion,
+              resolvedCommand: safe(acp.resolvedCommand),
+              agentName: safe(probeInfo.agentName),
+              agentVersion: safe(probeInfo.agentVersion),
+              loginCommand: acp.loginCommand,
+              installHint: acp.installHint,
+              error: safe(loginGuide),
+            });
+          }
+          return json({
+            ok: true,
+            installed: true,
+            authenticated: true,
+            latencyMs: Date.now() - start,
+            protocolVersion: probeInfo?.protocolVersion,
+            resolvedCommand: safe(acp.resolvedCommand),
+            agentName: safe(probeInfo?.agentName),
+            agentVersion: safe(probeInfo?.agentVersion),
+            accountLabel: safe(probeInfo?.accountLabel),
+            currentModel: safe(probeInfo?.currentModel),
+            models,
+            loginCommand: acp.loginCommand,
+            installHint: acp.installHint,
+          });
         }
         const list = await trackTask(
           fetchProviderModels(api!, settings.resolveProviderOverride(api!.id) ?? {}, signal,guardedFetch,values),

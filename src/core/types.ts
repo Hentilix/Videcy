@@ -1551,6 +1551,9 @@ export interface AcpProviderDescriptor {
   defaultCommand: string;
   defaultArgs: string[];
   defaultModel?: string;
+  companionCommand?: string;
+  installHint?: string;
+  loginCommand?: string;
 }
 
 export interface AcpProviderConfigPatch {
@@ -1580,6 +1583,13 @@ export interface AcpProviderStatusView {
   linkedProviderId?: string;
   modelMapping: Record<string, string>;
   available: boolean;
+  resolvedCommand?: string | null;
+  defaultCommand?: string;
+  defaultArgs?: string[];
+  companionCommand?: string;
+  companionDetected?: boolean;
+  installHint?: string;
+  loginCommand?: string;
   updatedAt?: number;
 }
 
