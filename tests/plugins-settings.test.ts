@@ -2,7 +2,7 @@ import { test, expect, afterEach, beforeEach } from "bun:test";
 import { mkdtempSync, rmSync, existsSync, linkSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { BUILTIN_PLUGIN_FILES } from "../src/core/plugin-host";
+import { BUILTIN_PLUGIN_FILES, isBuiltinPluginFile } from "../src/core/plugin-host";
 import { createVidecyApp, type VidecyApp } from "../src/server/app";
 let dir: string, app: VidecyApp;
 const start = () =>
@@ -55,8 +55,12 @@ test("PluginHost cannot overwrite a builtin through a file alias", async () => {
 
 test("PluginHost rejects writes and deletes for all builtins including legacy Forge configurations", async () => {
   const names = (await Array.fromAsync(new Bun.Glob("*.ts").scan("plugins"))).sort();
-  expect(names).toHaveLength(23);
   expect([...BUILTIN_PLUGIN_FILES].sort()).toEqual(names);
+  expect(isBuiltinPluginFile("Remote-Hosts.TS")).toBe(true);
+  expect(isBuiltinPluginFile("plugins/MEMORY.ts")).toBe(true);
+  expect(isBuiltinPluginFile("plugins\\MEMORY.ts")).toBe(true);
+  expect(isBuiltinPluginFile("custom-user.ts")).toBe(false);
+  expect(isBuiltinPluginFile("")).toBe(false);
   for (const name of names) {
     await expect(app.pluginHost.saveAndReloadPlugin(name, "export default {}")).rejects.toMatchObject({ status: 403 });
     await expect(app.pluginHost.deletePlugin(name)).rejects.toMatchObject({ status: 403 });

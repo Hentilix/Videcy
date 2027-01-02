@@ -821,3 +821,83 @@ test("verify reports capabilities.routes without polluting live kernel", async (
   expect(kernel.listRoutes()).toEqual([]);
   await kernel.disposeAll();
 });
+
+test("verifyDirectoryPlugin enforces self-dependency, circular-dependency, and missingDependencies parity with verifyPluginSource", async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "videcy-dir-verify-deps-"));
+  const kernel = new VidecyKernel();
+  const host = new PluginHost(kernel, tempDir);
+  try {
+    // 1. Self-dependency must be rejected
+    const selfDep = await host.verifyDirectoryPlugin(
+      "self-dep",
+      { name: "user:self-dep", entry: "index.ts", scope: "on-demand" },
+      {
+        "index.ts": `export default { name: "user:self-dep", dependencies: ["user:self-dep"], setup() {} };`,
+      },
+    );
+    expect(selfDep.ok).toBe(false);
+    expect(selfDep.error).toContain("cannot depend on itself");
+
+    // 2. Transitive circular dependency against a live loaded plugin must be rejected
+    await kernel.mountPlugin({
+      name: "user:live-a",
+      dependencies: [],
+      setup() {},
+    });
+    await kernel.mountPlugin({
+      name: "user:live-b",
+      dependencies: ["user:live-a"],
+      setup() {},
+    });
+    // Now verify a replacement for user:live-a that depends on user:live-b -> cycle!
+    const cycle = await host.verifyDirectoryPlugin(
+      "live-a",
+      { name: "user:live-a", entry: "index.ts", scope: "on-demand" },
+      {
+        "index.ts": `export default { name: "user:live-a", dependencies: ["user:live-b"], setup() {} };`,
+      },
+    );
+    expect(cycle.ok).toBe(false);
+    expect(cycle.error).toContain("Circular dependency");
+
+    // 3. Missing dependency must be reported in missingDependencies while still verifying capabilities
+    const missing = await host.verifyDirectoryPlugin(
+      "needs-missing",
+      { name: "user:needs-missing", entry: "index.ts", scope: "on-demand" },
+      {
+        "index.ts": `export default {
+          name: "user:needs-missing",
+          dependencies: ["user:not-loaded"],
+          setup(ctx) { ctx.registerCommand({ name: "dir-cmd", description: "cmd", run: () => "ok" }); },
+        };`,
+      },
+    );
+    expect(missing.ok).toBe(true);
+    expect(missing.missingDependencies).toEqual(["user:not-loaded"]);
+    expect(missing.capabilities.commands).toEqual(["dir-cmd"]);
+    expect(kernel.listCommands()).toEqual([]);
+
+    // 4. Stateful name getter must be read strictly once (cannot bypass manifest.name check)
+    const stateful = await host.verifyDirectoryPlugin(
+      "stateful-name",
+      { name: "user:stateful-name", entry: "index.ts", scope: "on-demand" },
+      {
+        "index.ts": `let reads = 0; export default { get name() { return ++reads === 1 ? "user:stateful-name" : "user:spoofed"; }, setup() {} };`,
+      },
+    );
+    expect(stateful.ok).toBe(true);
+    expect(stateful.pluginName).toBe("user:stateful-name");
+
+    // 5. Prompt directory plugin verifies cleanly through the unified lifecycle
+    const promptDir = await host.verifyDirectoryPlugin(
+      "prompt-only",
+      { name: "user:prompt-only", entry: "prompt.md", scope: "mode" },
+      { "prompt.md": "You are a concise reviewer." },
+    );
+    expect(promptDir.ok).toBe(true);
+    expect(promptDir.pluginName).toBe("user:prompt-only");
+    expect(promptDir.capabilities.presets.length).toBe(1);
+  } finally {
+    await kernel.disposeAll();
+  }
+});

@@ -593,36 +593,40 @@ export class SettingsManager {
     return copy;
   }
   getModels() {
-    return this.read("models", SETTINGS_DEFAULTS.models, (v) => ({
-      ...SETTINGS_DEFAULTS.models,
+    const defaults = structuredClone(SETTINGS_DEFAULTS.models);
+    return this.read("models", defaults, (v) => ({
+      ...defaults,
       ...validateModelsPatch(v),
     }));
   }
   getPersonalAgent() {
-    return this.read("personalAgent", SETTINGS_DEFAULTS.personalAgent, (v) =>
-      mergePersonalAgent(SETTINGS_DEFAULTS.personalAgent, v),
-    );
+    const defaults = structuredClone(SETTINGS_DEFAULTS.personalAgent);
+    return this.read("personalAgent", defaults, (v) => mergePersonalAgent(defaults, v));
   }
   getChannels() {
-    return this.read("channels", SETTINGS_DEFAULTS.channels, (v) => mergeChannels(SETTINGS_DEFAULTS.channels, v));
+    const defaults = structuredClone(SETTINGS_DEFAULTS.channels);
+    return this.read("channels", defaults, (v) => mergeChannels(defaults, v));
   }
   private publicNested<T>(value: T): T {
     const values = this.collectRedactionValues();
     return JSON.parse(JSON.stringify(value, (_, v) => (typeof v === "string" ? redactText(v, values) : v)));
   }
   getImageGen() {
-    return this.read("imageGen",SETTINGS_DEFAULTS.imageGen,v=>({...SETTINGS_DEFAULTS.imageGen,...validateImageGenPatch(v)}));
+    const defaults = structuredClone(SETTINGS_DEFAULTS.imageGen);
+    return this.read("imageGen", defaults, (v) => ({ ...defaults, ...validateImageGenPatch(v) }));
   }
   private publicImageGen() {
     const settings=this.getImageGen();
     return {...this.publicFields(settings),customEndpoints:settings.customEndpoints.map(e=>this.publicFields(e))};
   }
   getSkills() {
-    return this.read("skills", SETTINGS_DEFAULTS.skills, v => ({...SETTINGS_DEFAULTS.skills, ...validateSkillsPatch(v)}));
+    const defaults = structuredClone(SETTINGS_DEFAULTS.skills);
+    return this.read("skills", defaults, (v) => ({ ...defaults, ...validateSkillsPatch(v) }));
   }
   getMemory() {
-    return this.read("memory", SETTINGS_DEFAULTS.memory, (v) => ({
-      ...SETTINGS_DEFAULTS.memory,
+    const defaults = structuredClone(SETTINGS_DEFAULTS.memory);
+    return this.read("memory", defaults, (v) => ({
+      ...defaults,
       ...validateMemoryPatch(v),
     }));
   }
@@ -833,7 +837,7 @@ export class SettingsManager {
   }
 
   updateNamespace(ns: string, patch: Record<string, unknown>, hasBackend: (id: string) => boolean) {
-    if (["agents", "git", "projects", "webSearch", "memory"].includes(ns)) {
+    if (["agents", "git", "projects", "webSearch"].includes(ns)) {
       const values = this.collectRedactionValues();
       if (Object.entries(patch).some(([key, v]) => {
         if (typeof v !== "string" || isFixedSetting(ns, key, v)) return false;

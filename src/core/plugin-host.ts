@@ -270,9 +270,14 @@ export class PluginHostError extends Error {
   }
 }
 
+export function isBuiltinPluginFile(filename: string): boolean {
+  const name = basename(filename.trim().replace(/\\/g, "/")).toLowerCase();
+  return name.length > 0 && BUILTIN_PLUGIN_FILES.has(name);
+}
+
 function writablePluginName(filename: string) {
   const name = basename(filename);
-  if (BUILTIN_PLUGIN_FILES.has(name.trim().toLowerCase())) throw new PluginHostError(403, "内置插件已保护");
+  if (isBuiltinPluginFile(name)) throw new PluginHostError(403, "内置插件已保护");
   return name;
 }
 
@@ -936,54 +941,41 @@ export class PluginHost {
     }
   }
 
-  async verifyPluginSource(
-    filename: string,
-    source: string,
-    options?: { config?: unknown; timeoutMs?: number },
+  private async runIsolatedVerification(
+    tempPrefix: string,
+    configSnapshot: Config,
+    timeoutMs: number,
+    started: number,
+    loadPlugin: (tempRoot: string, timeoutMs: number) => Promise<{
+      plugin: VidecyPlugin | undefined;
+      expectedName?: string;
+      manifest?: DirectoryPluginManifest;
+    }>,
   ): Promise<PluginVerifyResult> {
-    if (this.closed) throw new PluginHostError(503, "Plugin host closed");
-    const config = options?.config;
-    if (config !== undefined && (!isObject(config) || !isJson(config))) {
-      throw new PluginHostError(400, "Config must be a JSON object");
-    }
-    const configSnapshot = structuredClone(config ?? {});
-    const timeoutMs = options?.timeoutMs ?? 3000;
-    const started = performance.now();
     const result: PluginVerifyResult = {
-      ok: false, capabilities: {commands: [], presets: [], widgets: [], backends: [], routes: [], tools: []}, durationMs: 0,
+      ok: false,
+      capabilities: { commands: [], presets: [], widgets: [], backends: [], routes: [], tools: [] },
+      durationMs: 0,
     };
-    const trimmed = filename.trim();
-    if (!trimmed || basename(trimmed) !== trimmed || !this.isPluginFile(trimmed)) {
-      result.error = `Invalid plugin filename "${trimmed}"`;
-      result.durationMs = performance.now() - started;
-      return result;
-    }
-
     // Isolate registrations and files, not the process. Only run trusted local code.
     const tempKernel = new VidecyKernel({ disposeTimeoutMs: 1000 });
-    const tempRoot = await mkdtemp(join(tmpdir(), "videcy-verify-"));
+    const tempRoot = await mkdtemp(join(tmpdir(), tempPrefix));
     let scope: PluginScope | undefined;
     try {
-      const tempPath = await copyVerifySource(this.pluginsDir, trimmed, source, tempRoot);
-      const specifier = `${pathToFileURL(tempPath).href}?v=${++this.reloadSeq}-${Date.now()}`;
-      const loading = import(specifier);
-      const mod = await verifyWithin(loading, "import", timeoutMs).catch(error => {
-        // A timed-out top-level await can still populate Bun's module cache later.
-        const clear = () => clearVerifyCache(tempRoot);
-        void loading.then(clear, clear);
-        throw error;
-      });
-      const plugin = mod.default as VidecyPlugin | undefined;
+      const { plugin, expectedName, manifest } = await loadPlugin(tempRoot, timeoutMs);
       const name = plugin?.name;
       if (!plugin || !localName(name)) throw new Error('Invalid local plugin name (empty or reserved "core:" prefix)');
-      const snapshot = snapshotPlugin(name, plugin);
+      if (expectedName !== undefined && name !== expectedName) {
+        throw new Error(`Plugin name mismatch: manifest has "${expectedName}", entry exports "${name}"`);
+      }
+      const snapshot = snapshotPlugin(name, plugin, manifest);
       const { description, dependencies } = snapshot;
       if (description !== undefined && typeof description !== "string") throw new Error("Invalid plugin description");
       if (dependencies !== undefined && (!Array.isArray(dependencies) ||
         !dependencies.every(d => typeof d === "string" && d.trim()))) {
         throw new Error("Plugin dependencies must be an array of non-empty strings");
       }
-      Object.assign(result, {pluginName: name, description, dependencies});
+      Object.assign(result, { pluginName: name, description, dependencies });
       const direct = [...new Set(dependencies)];
       if (direct.includes(name)) throw new Error(`Plugin "${name}" cannot depend on itself`);
       const live = new Map(this.kernel.listPlugins().map(p => [p.name, p]));
@@ -997,7 +989,7 @@ export class PluginHost {
       }
       const missing = direct.filter(dep => live.get(dep)?.status !== "loaded");
       if (missing.length) result.missingDependencies = missing;
-      for (const dep of direct) await tempKernel.mountPlugin({name: dep, setup() {}});
+      for (const dep of direct) await tempKernel.mountPlugin({ name: dep, setup() {} });
 
       // Own the draft scope so rollback errors remain visible alongside setup failures.
       scope = new PluginScope(name);
@@ -1027,11 +1019,48 @@ export class PluginHost {
         await tempKernel.disposeAll(1000);
       } finally {
         clearVerifyCache(tempRoot);
-        await rm(tempRoot, {recursive: true, force: true});
+        await rm(tempRoot, { recursive: true, force: true });
       }
     }
     result.durationMs = performance.now() - started;
     return result;
+  }
+
+  async verifyPluginSource(
+    filename: string,
+    source: string,
+    options?: { config?: unknown; timeoutMs?: number },
+  ): Promise<PluginVerifyResult> {
+    if (this.closed) throw new PluginHostError(503, "Plugin host closed");
+    const config = options?.config;
+    if (config !== undefined && (!isObject(config) || !isJson(config))) {
+      throw new PluginHostError(400, "Config must be a JSON object");
+    }
+    const configSnapshot = structuredClone(config ?? {});
+    const timeoutMs = options?.timeoutMs ?? 3000;
+    const started = performance.now();
+    const trimmed = filename.trim();
+    if (!trimmed || basename(trimmed) !== trimmed || !this.isPluginFile(trimmed)) {
+      return {
+        ok: false,
+        capabilities: { commands: [], presets: [], widgets: [], backends: [], routes: [], tools: [] },
+        error: `Invalid plugin filename "${trimmed}"`,
+        durationMs: performance.now() - started,
+      };
+    }
+
+    return this.runIsolatedVerification("videcy-verify-", configSnapshot, timeoutMs, started, async (tempRoot, limit) => {
+      const tempPath = await copyVerifySource(this.pluginsDir, trimmed, source, tempRoot);
+      const specifier = `${pathToFileURL(tempPath).href}?v=${++this.reloadSeq}-${Date.now()}`;
+      const loading = import(specifier);
+      const mod = await verifyWithin(loading, "import", limit).catch(error => {
+        // A timed-out top-level await can still populate Bun's module cache later.
+        const clear = () => clearVerifyCache(tempRoot);
+        void loading.then(clear, clear);
+        throw error;
+      });
+      return { plugin: mod.default as VidecyPlugin | undefined };
+    });
   }
 
   private async detach(path: string) {
@@ -1192,21 +1221,16 @@ export class PluginHost {
     const configSnapshot = structuredClone(config ?? {});
     const timeoutMs = options?.timeoutMs ?? 3000;
     const started = performance.now();
-    const result: PluginVerifyResult = {
-      ok: false,
-      capabilities: { commands: [], presets: [], widgets: [], backends: [], routes: [], tools: [] },
-      durationMs: 0,
-    };
     if (!DIR_SLUG_RE.test(slug)) {
-      result.error = `Invalid directory plugin slug "${slug}"`;
-      result.durationMs = performance.now() - started;
-      return result;
+      return {
+        ok: false,
+        capabilities: { commands: [], presets: [], widgets: [], backends: [], routes: [], tools: [] },
+        error: `Invalid directory plugin slug "${slug}"`,
+        durationMs: performance.now() - started,
+      };
     }
 
-    const tempKernel = new VidecyKernel({ disposeTimeoutMs: 1000 });
-    const tempRoot = await mkdtemp(join(tmpdir(), "videcy-dir-verify-"));
-    let scope: PluginScope | undefined;
-    try {
+    return this.runIsolatedVerification("videcy-dir-verify-", configSnapshot, timeoutMs, started, async (tempRoot, limit) => {
       const manifest = validateDirectoryManifest(manifestInput);
       const pluginDir = join(tempRoot, slug);
       await mkdir(pluginDir, { recursive: true });
@@ -1227,76 +1251,28 @@ export class PluginHost {
       }
 
       const ext = extname(entryPath).toLowerCase();
-      let plugin: VidecyPlugin;
       if (PROMPT_EXTS.has(ext) && !manifest.runtime) {
-        plugin = buildPromptPlugin(slug, manifest, await readFile(entryPath, "utf8"));
-      } else if (VALID_EXTS.has(ext) && !manifest.runtime) {
+        return { plugin: buildPromptPlugin(slug, manifest, await readFile(entryPath, "utf8")), manifest };
+      }
+      if (VALID_EXTS.has(ext) && !manifest.runtime) {
         const tempPlugins = join(tempRoot, basename(resolve(this.pluginsDir)));
         const copyTarget = join(tempPlugins, slug, manifest.entry);
         await mkdir(dirname(copyTarget), { recursive: true });
         await cp(pluginDir, join(tempPlugins, slug), { recursive: true });
         const specifier = `${pathToFileURL(copyTarget).href}?v=${++this.reloadSeq}-${Date.now()}`;
         const loading = import(specifier);
-        const mod = await verifyWithin(loading, "import", timeoutMs).catch(error => {
+        const mod = await verifyWithin(loading, "import", limit).catch(error => {
           const clear = () => clearVerifyCache(tempRoot);
           void loading.then(clear, clear);
           throw error;
         });
-        const loaded = mod.default as VidecyPlugin | undefined;
-        if (!loaded || !localName(loaded.name)) throw new Error('Invalid local plugin name (empty or reserved "core:" prefix)');
-        if (loaded.name !== manifest.name) {
-          throw new Error(`Plugin name mismatch: manifest has "${manifest.name}", entry exports "${loaded.name}"`);
-        }
-        plugin = loaded;
-      } else {
-        const runtimeCmd = resolveScriptRuntime(manifest.entry, manifest.runtime);
-        if (runtimeCmd.length && !Bun.which(runtimeCmd[0])) {
-          throw new Error(`Runtime "${runtimeCmd[0]}" not found in PATH`);
-        }
-        plugin = buildScriptPlugin(slug, pluginDir, entryPath, manifest, runtimeCmd);
+        return { plugin: mod.default as VidecyPlugin | undefined, expectedName: manifest.name, manifest };
       }
-
-      const snapshot = snapshotPlugin(plugin.name, plugin, manifest);
-      Object.assign(result, {
-        pluginName: snapshot.name,
-        description: snapshot.description,
-        dependencies: snapshot.dependencies,
-      });
-      const direct = [...new Set(snapshot.dependencies ?? [])];
-      for (const dep of direct) await tempKernel.mountPlugin({ name: dep, setup() {} });
-
-      scope = new PluginScope(snapshot.name);
-      const ctx = tempKernel.createContext(scope, configSnapshot);
-      await verifyWithin(Promise.resolve(snapshot.setup(ctx)), "setup", timeoutMs);
-      result.disposablesCount = scope.size;
-      result.capabilities = {
-        commands: tempKernel.listCommands().map(c => c.name),
-        presets: tempKernel.listPresets().map(p => p.id),
-        widgets: tempKernel.listWidgets().map(w => w.id),
-        backends: (await verifyWithin(tempKernel.listBackends(), "backend.available", timeoutMs)).map(b => b.id),
-        routes: tempKernel.listRoutes().map(r => `${r.method} ${r.fullPath}`),
-        tools: tempKernel.listTools().map(t => t.name),
-      };
-      result.ok = true;
-    } catch (error) {
-      result.error = toSafeError(error).message;
-    } finally {
-      try {
-        if (scope) {
-          const errors = await scope.dispose(1000);
-          if (errors.length) {
-            result.ok = false;
-            result.error = [result.error, ...errors.map(e => `Dispose failed: ${e.message}`)].filter(Boolean).join("\n");
-          }
-        }
-        await tempKernel.disposeAll(1000);
-      } finally {
-        clearVerifyCache(tempRoot);
-        await rm(tempRoot, { recursive: true, force: true });
-      }
-    }
-    result.durationMs = performance.now() - started;
-    return result;
+      const runtimeCmd = resolveScriptRuntime(manifest.entry, manifest.runtime);
+      if (runtimeCmd.length && !Bun.which(runtimeCmd[0])) {
+        throw new Error(`Runtime "${runtimeCmd[0]}" not found in PATH`);
+      return { plugin: buildScriptPlugin(slug, pluginDir, entryPath, manifest, runtimeCmd), manifest };
+    });
   }
 
   saveDirectoryPlugin(

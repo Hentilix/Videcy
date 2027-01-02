@@ -77,14 +77,25 @@ function collect(files: Map<string, Buffer>, path: string) {
   }
 }
 
-function checkContents(files: Map<string, Buffer>) {
+export function checkContents(files: Map<string, Buffer>) {
   checkWindowsGUI(files.get("Videcy.exe")!);
   for (const path of ["src/server/index.ts", "dist/web/index.html"]) {
     if (!files.get(path)?.length) throw new Error(`Missing ${path}`);
   }
   const names = [...files.keys()];
-  if (names.filter(path => /^plugins\/[^/]+\.ts$/.test(path)).length !== BUILTIN_PLUGIN_FILES.size) {
-    throw new Error(`Expected ${BUILTIN_PLUGIN_FILES.size} built-in plugins`);
+  const pluginNames = new Set(
+    names
+      .filter(path => path.startsWith("plugins/"))
+      .map(path => path.slice("plugins/".length)),
+  );
+  const missingPlugins = [...BUILTIN_PLUGIN_FILES].filter(name => !pluginNames.has(name)).sort();
+  const unexpectedPlugins = [...pluginNames].filter(name => !BUILTIN_PLUGIN_FILES.has(name)).sort();
+  if (missingPlugins.length || unexpectedPlugins.length) {
+    const details = [
+      missingPlugins.length ? `missing: ${missingPlugins.join(", ")}` : "",
+      unexpectedPlugins.length ? `unexpected: ${unexpectedPlugins.join(", ")}` : "",
+    ].filter(Boolean).join("; ");
+    throw new Error(`Built-in plugin manifest mismatch (${details})`);
   }
   const scripts = names.filter(path => path.startsWith("dist/web/") && path.endsWith(".js"));
   for (const path of scripts) {

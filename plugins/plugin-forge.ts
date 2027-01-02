@@ -21,32 +21,6 @@ const GIT_COMMIT_RE = /^([a-fA-F0-9]{6,40}|HEAD(~\d+)?)$/;
 const GIT_REMOTE_RE = /^(https:\/\/[^\s]+|git@[^\s:]+:[^\s]+)$/;
 const READ_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}\.(ts|js|mts|mjs)$/;
 
-const PROTECTED_BUILTIN_FILES = new Set([
-  "agent-presets.ts",
-  "command-compactor.ts",
-  "lead-mode.ts",
-  "local-skills.ts",
-  "mcp-client.ts",
-  "image-gen.ts",
-  "memory-maintenance.ts",
-  "memory.ts",
-  "personal-agent.ts",
-  "channel-bridge.ts",
-  "people-notes.ts",
-  "multi-opinion.ts",
-  "plugin-forge.ts",
-  "scheduler.ts",
-  "slash-commands.ts",
-  "smart-router.ts",
-  "system-prompt.ts",
-  "web-tools.ts",
-  "workspace-artifacts.ts",
-  "remote-hosts.ts",
-  "workspace-runner.ts",
-  "workspace-tools.ts",
-  "workspace-widget.ts",
-]);
-
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(value)));
@@ -415,14 +389,14 @@ const pluginForgePlugin: VidecyPlugin = {
         const payload: Record<string, unknown> = {
           pluginsDir: host.pluginsDir,
           forgeConfig,
-          protectedFiles: [...PROTECTED_BUILTIN_FILES].sort(),
+          protectedFiles: [...host.builtinPluginFiles],
           files: files
             .slice()
             .sort((a, b) => a.filename.localeCompare(b.filename))
             .map((f) => ({
               filename: f.filename,
               pluginName: f.pluginName ?? null,
-              protected: PROTECTED_BUILTIN_FILES.has(f.filename),
+              protected: host.isBuiltinPluginFile(f.filename),
               status: f.pluginName ? statusByName.get(f.pluginName) ?? "unknown" : "unloaded",
             })),
           plugins: plugins.map((p) => ({
@@ -477,7 +451,7 @@ const pluginForgePlugin: VidecyPlugin = {
         const file = await host.readPluginSource(check.filename);
         return jsonResult({
           filename: file.filename,
-          protected: PROTECTED_BUILTIN_FILES.has(file.filename),
+          protected: host.isBuiltinPluginFile(file.filename),
           bytes: Buffer.byteLength(file.source, "utf8"),
           source: file.source,
         });
@@ -572,7 +546,7 @@ const pluginForgePlugin: VidecyPlugin = {
         }
         const filename = check.filename;
         // 3. Protect built-in plugins
-        if (PROTECTED_BUILTIN_FILES.has(filename)) {
+        if (host.isBuiltinPluginFile(filename)) {
           return jsonResult(
             {
               ok: false,
@@ -1048,7 +1022,7 @@ const pluginForgePlugin: VidecyPlugin = {
               .slice()
               .sort((a, b) => a.filename.localeCompare(b.filename))
               .map((f) => {
-                const tag = PROTECTED_BUILTIN_FILES.has(f.filename) ? "[builtin]" : "[user]";
+                const tag = host.isBuiltinPluginFile(f.filename) ? "[builtin]" : "[user]";
                 const status = f.pluginName ? statusByName.get(f.pluginName) ?? "unknown" : "unloaded";
                 return `- \`${f.filename}\` ${tag} — ${f.pluginName ?? "(unnamed)"} [\`${status}\`]`;
               }),
@@ -1081,7 +1055,7 @@ const pluginForgePlugin: VidecyPlugin = {
           ? await Promise.all([host.listPluginFiles(), host.listDirectoryPlugins()])
           : [[], []];
         const userCount =
-          files.filter((f) => !PROTECTED_BUILTIN_FILES.has(f.filename)).length + dirPlugins.length;
+          files.filter((f) => !(host?.isBuiltinPluginFile(f.filename) ?? false)).length + dirPlugins.length;
         const gitReady = host ? canManageGitRepo(host) && Boolean(lstatSync(join(host.userPluginsDir, ".git"), { throwIfNoEntry: false })) : false;
         const badge = enabled ? "FORGE·SAFE" : "FORGE·READONLY";
 

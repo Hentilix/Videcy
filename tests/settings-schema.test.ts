@@ -1,4 +1,4 @@
-import {DEFAULT_UI_SETTINGS} from "../src/core/settings-schema";
+import { DEFAULT_UI_SETTINGS, SETTINGS_DEFAULTS } from "../src/core/settings-schema";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import memory from "../plugins/memory";
 import { Database } from "bun:sqlite";
@@ -312,4 +312,46 @@ test("backend IDs that become secrets after unload are masked on read, reset and
   await call("/settings/chat", "PUT", { newChatModel: id + "::model" });
   await app.kernel.unmountPlugin("temporary-backend");
   expect((await call("/settings")).chat.newChatModel.includes(id.slice(0, 12))).toBe(false);
+});
+
+test("PUT /api/settings/:namespace derives from SETTINGS_DEFAULTS and default fallbacks are mutation-isolated", async () => {
+  // Exercise the missing-row fallback path (before any PUT persists these namespaces)
+  const { SettingsManager } = await import("../src/core/settings");
+  const manager = new SettingsManager(app.store, []);
+  const pa = manager.getPersonalAgent();
+  pa.permissions.web = "deny";
+  pa.routes.push({
+    channel: "telegram",
+    allowAutoStart: true,
+  });
+  const ch = manager.getChannels();
+  ch.telegram.allowedUsers.push("mutated-user");
+  const img = manager.getImageGen();
+  img.customEndpoints.push({
+    id: "ep1",
+    protocol: "openai",
+    baseUrl: "https://example.invalid/v1",
+    model: "m1",
+    apiKeySecret: "",
+    allowLocalEndpoint: false,
+  });
+  expect(SETTINGS_DEFAULTS.personalAgent.permissions.web).toBe("allow");
+  expect(SETTINGS_DEFAULTS.personalAgent.routes).toEqual([]);
+  expect(SETTINGS_DEFAULTS.channels.telegram.allowedUsers).toEqual([]);
+  expect(SETTINGS_DEFAULTS.imageGen.customEndpoints).toEqual([]);
+  expect(manager.getPersonalAgent().routes).toEqual([]);
+  expect(manager.getChannels().telegram.allowedUsers).toEqual([]);
+  expect(manager.getImageGen().customEndpoints).toEqual([]);
+
+  for (const ns of Object.keys(SETTINGS_DEFAULTS)) {
+    const updated = await call("/settings/" + ns, "PUT", {});
+    expect(updated).toHaveProperty(ns);
+  }
+  await call("/settings/nonexistentNamespace", "PUT", {}, 404);
+  await call("/settings/toString", "PUT", {}, 404);
+
+  // Memory secret check still blocks secrets while preserving fixed enum "builtin"
+  await call("/settings/secrets/MEM_SECRET", "PUT", { value: "builtin" });
+  await call("/settings/memory", "PUT", { source: "builtin" });
+  await call("/settings/memory", "PUT", { embeddingModel: "sk-abcdefghij123456" }, 400);
 });

@@ -6,7 +6,7 @@ import {backupLimit,exportBackup,importBackup,syncBackup,diagnostics,checkUpdate
 import {proxyVoiceTts,proxyVoiceTranscribe} from "../core/voice-proxy";
 import {isValidGitRef} from "../core/settings-schema";
 import type {ProjectRecord,ManagedWorktreeRecord,AgentPreset,AgentPresetService} from "../core/types";
-import {parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
+import {SETTINGS_DEFAULTS,parseNewChatModelSpec,validateChatPatch,validateModelsPatch} from "../core/settings-schema";
 import {publicModelSpec} from "../core/settings";
 import {parseSshBackendId,validateRemoteCwd,estimateTokens,planSessionCompaction,initialSessionTitle} from "../core/context";
 import type {ImageAttachment} from "../core/types";
@@ -35,7 +35,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { publicBackendId, SettingsError, SettingsManager } from "../core/settings";
 import { BUILTIN_API_PROVIDERS, createBuiltinBackendsPlugin } from "../backends/builtin-plugin";
 import { toSafeError, VidecyKernel } from "../core/kernel";
-import { BUILTIN_PLUGIN_FILES,PluginHost, PluginHostError } from "../core/plugin-host";
+import { BUILTIN_PLUGIN_FILES, isBuiltinPluginFile, PluginHost, PluginHostError } from "../core/plugin-host";
 import { isPathInside } from "../core/process";
 import { SessionStore, usageCost } from "../core/store";
 import { validateOutboundEndpointUrl } from "../core/web-guard";
@@ -544,6 +544,10 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         get userPluginsDir() {
           return pluginHost.userPluginsDir;
         },
+        get builtinPluginFiles() {
+          return [...BUILTIN_PLUGIN_FILES].sort();
+        },
+        isBuiltinPluginFile: (filename) => isBuiltinPluginFile(filename),
         listPluginFiles: () => pluginHost.listPluginFiles(),
         readPluginSource: (filename) => pluginHost.readPluginSource(filename),
         verifyPluginSource: (filename, source, opts) => pluginHost.verifyPluginSource(filename, source, opts),
@@ -1569,7 +1573,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         if(section==="secrets" && id==="migrate" && method==="POST")
           return updated({ok:true,migratedCount:settings.migratePlaintextSecrets(),secretStorage:settings.getSecretStorageStatus()});
         if(section==="custom-themes")return updated(settings.customTheme(method,id,body),method==="POST"?201:200,["customThemes","themes"]);
-        if (method === "PUT" && !id && ["network","system","data","updates","desktop","voice","themes","tools","keybindings","agents","git","projects","webSearch","general","chat","ui","security","models","memory","skills","channels","personalAgent","imageGen"].includes(section)) {
+        if (method === "PUT" && !id && Object.hasOwn(SETTINGS_DEFAULTS, section)) {
           const result=settings.updateNamespace(section,body,["general","chat","models","memory"].includes(section)?globalBackend:hasBackend);
           if(section==="chat"&&"autoArchiveInactiveDays" in body)archiveInactive();
           if(section==="chat"&&Object.keys(body).some(k=>/^(acp|codex)/.test(k)))builtin.syncProviders();
@@ -2394,7 +2398,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
         hooks: kernel.listPluginHooks(),
         plugins: await Promise.all(kernel.listPlugins().map(async p => {
           const filename = p.filePath && basename(p.filePath);
-          const builtin = !!filename && BUILTIN_PLUGIN_FILES.has(filename.trim().toLowerCase());
+          const builtin = !!filename && isBuiltinPluginFile(filename);
           const sourceType = p.name.startsWith("core:") ? "core" : builtin ? "builtin" :
             filename === "manifest.json" ? "user-directory" : "user-file";
           const official = sourceType === "core" || builtin;
@@ -2502,7 +2506,7 @@ export async function createVidecyApp(options: VidecyAppOptions): Promise<Videcy
     const pluginFileMatch = pathname.match(/^\/api\/plugins\/file\/([^/]+)$/);
     if (pluginFileMatch) {
       const filename = decodeURIComponent(pluginFileMatch[1]!);
-      if(method!=="GET"&&BUILTIN_PLUGIN_FILES.has(basename(filename.trim()).toLowerCase()))return json({error:"内置插件已保护"},403);
+      if(method!=="GET"&&isBuiltinPluginFile(filename))return json({error:"内置插件已保护"},403);
       if (method === "GET") {
         try {
           const file = await pluginHost.readPluginSource(filename);

@@ -682,6 +682,8 @@ export interface DirectoryPluginEntry {
 export interface PluginHostService {
   readonly pluginsDir: string;
   readonly userPluginsDir: string;
+  readonly builtinPluginFiles: readonly string[];
+  isBuiltinPluginFile(filename: string): boolean;
   listPluginFiles(): Promise<Array<{ filename: string; path: string; pluginName?: string }>>;
   readPluginSource(filename: string): Promise<{ filename: string; path: string; source: string }>;
   verifyPluginSource(

@@ -34,6 +34,6 @@ bun run build:exe
 bun run package:windows
 ```
 
-前一条构建命令生成 `dist/Videcy.exe` 和 `dist/web/`。后一条重新构建并在 `dist/release/` 组装含 22 个插件的便携目录和 ZIP。包结构、校验命令及构建数据见[主 README](../README.md#验证与质量基线verification)。
+前一条构建命令生成 `dist/Videcy.exe` 和 `dist/web/`。后一条重新构建并在 `dist/release/` 组装含全部受保护内置插件（当前 23 个）的便携目录和 ZIP。包结构、校验命令及构建数据见[主 README](../README.md#验证与质量基线verification)。
 
 Windows 真机检查应包括缺少 WebView2 时的提示、深浅色任务栏、登录启动、后台任务防休眠、同账户 DPAPI 重启解锁及退出后的进程清理。
